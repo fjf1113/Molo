@@ -14,6 +14,7 @@ struct SettingsView: View {
     @ObservedObject private var watch = WatchLink.shared
     @AppStorage("finish") private var finish = "white"
     @AppStorage("pendantMode") private var pendantMode = "lanyard"
+    @AppStorage("appAppearance") private var appAppearance = "system"
     @AppStorage("push_card") private var pushCard = true
     @AppStorage("push_dev") private var pushDev = true
     @StateObject private var obs = ObsModel()
@@ -75,6 +76,15 @@ struct SettingsView: View {
                                 }.buttonStyle(.plain).frame(maxWidth: .infinity)
                             }
                         }
+                    }.padding(.vertical, 4)
+                    VStack(alignment: .leading, spacing: 10) {
+                        SettingRow(icon: "circle.lefthalf.filled", color: .indigo, title: "界面外观", value: appAppearance == "dark" ? String(localized: "深色") : appAppearance == "light" ? String(localized: "浅色") : String(localized: "跟随系统"))
+                        Picker("界面外观", selection: $appAppearance) {
+                            Text("跟随系统").tag("system")
+                            Text("浅色").tag("light")
+                            Text("深色").tag("dark")
+                        }
+                        .pickerStyle(.segmented)
                     }.padding(.vertical, 4)
                     NavigationLink(value: "lang") { SettingRow(icon: "globe", color: V5.blue, title: "语言", value: AppLanguage.name(AppLanguage.choice)) }
                     NavigationLink(value: "about") { SettingRow(icon: "info", color: .gray, title: "关于与演示", value: AboutView.version) }

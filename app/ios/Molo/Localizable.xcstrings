@@ -280,7 +280,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ won’t accept this iPhone: it is paired with another phone (unpair it in Yuyin on that phone first). Switched back to your own pendant."
+            "value": "%@ won’t accept this iPhone: it is paired with another phone (unpair it in Molo on that phone first). Switched back to your own pendant."
           }
         }
       }
@@ -290,7 +290,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ won’t accept this iPhone: it is paired with another phone (unpair it in Yuyin on that phone first), or you didn’t tap Pair. Stopped connecting to it."
+            "value": "%@ won’t accept this iPhone: it is paired with another phone (unpair it in Molo on that phone first), or you didn’t tap Pair. Stopped connecting to it."
           }
         }
       }
@@ -350,7 +350,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ didn't pair: \"Pair\" may not have been tapped, or it's bound to another phone (unpair it in Yuyin on that phone first)."
+            "value": "%@ didn't pair: \"Pair\" may not have been tapped, or it's bound to another phone (unpair it in Molo on that phone first)."
           }
         }
       }
@@ -1362,7 +1362,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apple Watch data comes from Apple Health, which asks for permission once. Change each item in Health → Sharing → Apps → Yuyin. Calendar events are sent with their titles."
+            "value": "Apple Watch data comes from Apple Health, which asks for permission once. Change each item in Health → Sharing → Apps → Molo. Calendar events are sent with their titles."
           }
         }
       }
@@ -1472,7 +1472,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yuyin"
+            "value": "Molo"
           }
         }
       }
@@ -1590,7 +1590,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yuyin notifications are off in iPhone Settings. Tap to turn them on"
+            "value": "Molo notifications are off in iPhone Settings. Tap to turn them on"
           }
         }
       }
@@ -2642,7 +2642,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yuyin"
+            "value": "Molo"
           }
         }
       }
@@ -2652,7 +2652,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yuyin DevKit 1"
+            "value": "Molo Pendant"
           }
         }
       }
@@ -2662,7 +2662,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yuyin Watch"
+            "value": "Molo Watch"
           }
         }
       }
@@ -2682,7 +2682,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yuyin notifications work"
+            "value": "Molo notifications work"
           }
         }
       }
@@ -3524,7 +3524,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Go to iPhone Settings → Yuyin → Bluetooth"
+            "value": "Go to iPhone Settings → Molo → Bluetooth"
           }
         }
       }
@@ -3988,7 +3988,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Keep the pendant next to the iPhone and keep Yuyin open. An interrupted update does no harm: tap again to continue."
+            "value": "Keep the pendant next to the iPhone and keep Molo open. An interrupted update does no harm: tap again to continue."
           }
         }
       }
@@ -5988,7 +5988,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reopen Yuyin for the change to take effect. Dates follow the interface language; what your home computer writes (transcripts, summaries) stays as it is."
+            "value": "Reopen Molo for the change to take effect. Dates follow the interface language; what your home computer writes (transcripts, summaries) stays as it is."
           }
         }
       }
@@ -7062,7 +7062,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Yuyin has no Bluetooth access."
+            "value": "Molo has no Bluetooth access."
           }
         }
       }
@@ -7444,7 +7444,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Close Yuyin now, then open it again. It does not record while it is closed."
+            "value": "Close Molo now, then open it again. It does not record while it is closed."
           }
         }
       }
@@ -8482,7 +8482,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Language changed. Tap here to reopen Yuyin."
+            "value": "Language changed. Tap here to reopen Molo."
           }
         }
       }
@@ -9208,7 +9208,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The pendant, watch and phone have no data for this stretch, so Yuyin won't guess. Fill it in, and next time there's no data at this place and time it will guess from your answer."
+            "value": "The pendant, watch and phone have no data for this stretch, so Molo won't guess. Fill it in, and next time there's no data at this place and time it will guess from your answer."
           }
         }
       }
@@ -9670,7 +9670,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reopen Yuyin to apply"
+            "value": "Reopen Molo to apply"
           }
         }
       }
@@ -10039,6 +10039,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "💬 From a chat"
+          }
+        }
+      }
+    },
+    "界面外观": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appearance"
+          }
+        }
+      }
+    },
+    "浅色": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Light"
+          }
+        }
+      }
+    },
+    "深色": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dark"
           }
         }
       }
