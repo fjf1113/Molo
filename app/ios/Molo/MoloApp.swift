@@ -3,10 +3,18 @@ import SwiftUI
 @main
 struct MoloApp: App {
     @StateObject private var app = AppModel()
+    @AppStorage("appAppearance") private var appAppearance = "system"
     init() {
         SnapTool.runIfAsked()
         if let v = Config.argText("-setlang"), AppLanguage.options.contains(v) { AppLanguage.set(v) }     // 测试用：-setlang system | zh-Hans | en，和在设置里点是一回事（下次打开生效）
         if ProcessInfo.processInfo.arguments.contains("-langclose") { DispatchQueue.main.asyncAfter(deadline: .now() + 2) { AppLanguage.closeToApply() } }   // 测试用：2 秒后走一遍「现在关掉」
+    }
+    private var preferredScheme: ColorScheme? {
+        switch appAppearance {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
     }
     var body: some Scene {
         WindowGroup {
@@ -14,6 +22,7 @@ struct MoloApp: App {
                 .environmentObject(app).environmentObject(app.pendant).environmentObject(app.store).environmentObject(app.context).environmentObject(app.dog)
                 .environmentObject(ServerLink.shared)
                 .tint(.tint)
+                .preferredColorScheme(preferredScheme)
         }
     }
 }
