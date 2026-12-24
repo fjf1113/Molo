@@ -1,0 +1,134 @@
+{
+  "molo_server": {
+    "base_url": "http://127.0.0.1:4450",
+    "token": "REPLACE_WITH_POST_V1_PAIR_TOKEN",
+    "timeout_sec": 20
+  },
+  "timezone_offset_hours": 8,
+  "paths": {
+    "state_dir": "~/.molo/review/state",
+    "output_dir": "~/.molo/review/output",
+    "mirror_dirs": [
+      "~/Library/Mobile Documents/com~apple~CloudDocs/Molo"
+    ]
+  },
+  "classification": {
+    "voice_overrides": {
+      "enabled": true,
+      "require_speaker_me": true,
+      "trigger_prefixes": ["日程", "备忘", "模式"]
+    },
+    "geofences": {
+      "max_hacc_m": 150.0,
+      "min_stay_overlap_ms": 30000,
+      "work": [
+        {
+          "name": "公司",
+          "lat": 39.9042,
+          "lon": 116.4074,
+          "radius_m": 400
+        }
+      ],
+      "life": [
+        {
+          "name": "家",
+          "lat": 39.9800,
+          "lon": 116.3200,
+          "radius_m": 250
+        }
+      ]
+    },
+    "schedule": {
+      "work_weekdays": [0, 1, 2, 3, 4],
+      "work_start": "08:30",
+      "work_end": "18:00",
+      "holidays": ["2027-01-01"],
+      "extra_workdays": []
+    }
+  },
+  "llm": {
+    "provider": "codex-cli",
+    "codex_cmd": [
+      "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+      "exec",
+      "-m", "gpt-6.3-astra",
+      "-c", "model_reasoning_effort=\"high\"",
+      "--sandbox", "read-only",
+      "--skip-git-repo-check",
+      "-"
+    ],
+    "codex_model": "gpt-6.3-astra",
+    "timeout_sec": 240,
+    "single_pass_max_bytes": 120000,
+    "map_batch_max_bytes": 42000,
+    "max_batch_output_bytes": 3500,
+    "group_reduce_max_bytes": 38000,
+    "second_opinion": {
+      "enabled": true,
+      "provider": "agy-cli",
+      "agy_cmd": [
+        "~/.local/antigravity-cli/bin/agy",
+        "--model=gemini-4-neon-high",
+        "--disable-slash-commands",
+        "--sandbox",
+        "--print-timeout=180s",
+        "--output-format=text"
+      ],
+      "model": "gemini-4-neon-high",
+      "timeout_sec": 210,
+      "max_prompt_bytes": 58000
+    },
+    "quotas": {
+      "codex_daily_logical_limit": 5,
+      "codex_daily_physical_limit": 30,
+      "gemini_daily_logical_limit": 5,
+      "gemini_daily_physical_limit": 30
+    },
+    "user_profile": "研发工程师，兼顾技术研发、项目管理与跨部门协同",
+    "allow_paid_api_fallback": false
+  },
+  "reminders": {
+    "enabled": true,
+    "use_eventkit": true,
+    "account_id": "",
+    "account_name": "",
+    "list_name": "Molo",
+    "default_hour": 7,
+    "default_minute": 30,
+    "max_per_day": 15,
+    "skip_past_reminders": true,
+    "osascript_timeout_sec": 30,
+    "auto_create_implicit": false,
+    "auto_create_object_whitelist": [
+      "报告", "测试报告", "周报", "方案", "PPT", "数据", "实验", "样品",
+      "会议", "邮件", "快递", "牛奶", "菜", "缴费", "充电", "体检", "取件"
+    ]
+  },
+  "automation": {
+    "review_start_hour": 17,
+    "review_start_minute": 0,
+    "work_settle_minutes": 15,
+    "work_delay_alert_hour": 21,
+    "work_delay_alert_minute": 0,
+    "evening_stage_hour": 22,
+    "evening_stage_minute": 20,
+    "track_grace_seconds": 180,
+    "quiet_seconds": 180,
+    "max_wait_seconds": 1200,
+    "recompute_cooldown_seconds": 3600,
+    "backfill_days": 3,
+    "require_stable_polls": 2
+  },
+  "notifications": {
+    "bark": {
+      "enabled": false,
+      "server_url": "https://api.day.app",
+      "device_key": "REPLACE_WITH_YOUR_BARK_KEY",
+      "group": "Molo",
+      "dashboard_url": "molo://review",
+      "quiet_start_hour": 23,
+      "quiet_end_hour": 7,
+      "quiet_end_minute": 30
+    }
+  }
+}
