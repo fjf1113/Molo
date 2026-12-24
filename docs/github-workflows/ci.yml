@@ -1,0 +1,33 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Python, unit tests and JSON
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python compiles
+        run: python -m compileall -q server asr review tools
+      - name: Review engine unit tests
+        run: python review/test_review_engine.py
+      - name: JSON and String Catalogs parse
+        run: |
+          python - <<'PY'
+          import json, pathlib
+          files = [p for p in pathlib.Path(".").rglob("*") if p.suffix in (".json", ".xcstrings") and ".git" not in p.parts]
+          for p in files:
+              json.loads(p.read_text(encoding="utf-8"))
+          print(f"{len(files)} files OK")
+          PY
