@@ -14,7 +14,15 @@ struct SettingsView: View {
     @ObservedObject private var watch = WatchLink.shared
     @AppStorage("finish") private var finish = "white"
     @AppStorage("pendantMode") private var pendantMode = "lanyard"
+    @AppStorage("pendantName") private var pendantName = ""
     @AppStorage("appAppearance") private var appAppearance = "system"
+    @State private var showRenameAlert = false
+    @State private var renameDraft = ""
+
+    private var pendantDisplayName: String {
+        let s = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? "Molo" : s
+    }
     @AppStorage("push_card") private var pushCard = true
     @AppStorage("push_dev") private var pushDev = true
     @StateObject private var obs = ObsModel()
@@ -53,6 +61,13 @@ struct SettingsView: View {
                 }.listRowBackground(V5.card)
                 Section {
                     NavigationLink(value: "hw") { SettingRow(icon: "dot.radiowaves.left.and.right", color: V5.accent, title: "硬件", value: watch.state == .paired ? String(localized: "吊坠 · 手表") : String(localized: "吊坠")) }
+                    Button {
+                        renameDraft = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        showRenameAlert = true
+                    } label: {
+                        SettingRow(icon: "tag.fill", color: V5.accent, title: "吊坠名称", value: pendantDisplayName)
+                    }
+                    .buttonStyle(.plain)
                     NavigationLink(value: "home") { SettingRow(icon: "house.fill", color: .gray, title: "家里的电脑", value: link.summary.0, dot: [Color.green, .orange, .red][link.summary.1]) }
                     Toggle(isOn: $link.cellularOK) { SettingRow(icon: "antenna.radiowaves.left.and.right", color: .green, title: "用流量上传") }
                     NavigationLink(value: "keep") { SettingRow(icon: "archivebox.fill", color: .brown, title: "原始声音留多久", value: link.retainDays.map { String(localized: "\($0) 天") } ?? String(localized: "一直留着")) }
@@ -94,6 +109,18 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(V5Background())
             .navigationTitle("设置")
+            .alert("自定义吊坠名称", isPresented: $showRenameAlert) {
+                TextField("默认 Molo", text: $renameDraft)
+                Button("保存") {
+                    pendantName = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                Button("恢复默认", role: .destructive) {
+                    pendantName = ""
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("显示在设备页左上角，留空则显示 Molo。")
+            }
             .navigationDestination(for: String.self) { p in
                 Group {
                     switch p {

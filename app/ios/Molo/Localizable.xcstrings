@@ -10072,6 +10072,66 @@
           }
         }
       }
+    },
+    "吊坠名称": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pendant Name"
+          }
+        }
+      }
+    },
+    "自定义吊坠名称": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Customize Pendant Name"
+          }
+        }
+      }
+    },
+    "默认 Molo": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Default: Molo"
+          }
+        }
+      }
+    },
+    "恢复默认": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset Default"
+          }
+        }
+      }
+    },
+    "显示在设备页左上角，留空则显示 Molo。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shown at the top-left of the Device tab. Leave empty for Molo."
+          }
+        }
+      }
+    },
+    "保存": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

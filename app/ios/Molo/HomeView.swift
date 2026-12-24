@@ -27,6 +27,14 @@ struct HomeView: View {
     enum Sheet: String, Identifiable { case link, transfer; var id: String { rawValue } }
     @AppStorage("finish") private var finish = "white"
     @AppStorage("pendantMode") private var pendantMode = "lanyard"
+    @AppStorage("pendantName") private var pendantName = ""
+    @State private var showRenameAlert = false
+    @State private var renameDraft = ""
+
+    private var displayName: String {
+        let s = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? "Molo" : s
+    }
 
     private var dark: Bool { scheme == .dark }
     private var on: Bool { pendant.link == .connected }
@@ -62,6 +70,18 @@ struct HomeView: View {
         .sheet(isPresented: $showRhythm) { RhythmSheet(model: rhythm).presentationDetents([.large]) }
         .sheet(isPresented: $showMarks) { MarksSheet { a in showMarks = false; app.openScene = a; app.date = Date(); app.tab = 1 }.presentationDetents([.medium, .large]) }
         .sheet(isPresented: $showMarkEditor) { MoloMarkEditorSheet(defaultDate: Date()) { Task { await refreshTodayMarksCount(); await app.refreshToday() } }.presentationDetents([.large]) }
+        .alert("自定义吊坠名称", isPresented: $showRenameAlert) {
+            TextField("默认 Molo", text: $renameDraft)
+            Button("保存") {
+                pendantName = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            Button("恢复默认", role: .destructive) {
+                pendantName = ""
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("显示在设备页左上角，留空则显示 Molo。")
+        }
         .task { await refreshTodayMarksCount(); while !Task.isCancelled { await app.refreshToday(); try? await Task.sleep(nanoseconds: 5_000_000_000) } }
         .task { while !Task.isCancelled { if app.tab == 0 { await rhythm.load() }; try? await Task.sleep(nanoseconds: 60_000_000_000) } }
         .onAppear { breathe = app.tab == 0 }
@@ -169,7 +189,18 @@ struct HomeView: View {
         let bad = r.dot == Color(red: 1, green: 0.42, blue: 0.35) || r.dot == .red
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center) {
-                Text(verbatim: "Molo").font(.custom("Georgia", size: 31)).tracking(0.6).shadow(color: Color(red: 0.06, green: 0.07, blue: 0.15).opacity(0.25), radius: 7, y: 2)
+                Button {
+                    renameDraft = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    showRenameAlert = true
+                } label: {
+                    Text(verbatim: displayName)
+                        .font(.custom("Georgia", size: 31))
+                        .tracking(0.6)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.55)
+                        .shadow(color: Color(red: 0.06, green: 0.07, blue: 0.15).opacity(0.25), radius: 7, y: 2)
+                }
+                .buttonStyle(.plain)
                 Spacer()
                 Button { sheet = .link } label: {
                     HStack(spacing: 6) {

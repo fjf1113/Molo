@@ -12,9 +12,11 @@ final class Pendant: NSObject, ObservableObject {
     static let audioData = CBUUID(string: "19B10001-E8F2-537E-4F6C-D104768A1214")
     static let batteryService = CBUUID(string: "180F")
     static let batteryLevel = CBUUID(string: "2A19")
-    /// 余音固件（1.0.5-yy 起）：加密 + 一个吊坠只认一台手机；控制特征写 0x01 = 解绑
-    static let ctrlService = CBUUID(string: "5975796E-0000-4000-8000-000000000000")
-    static let ctrlChar = CBUUID(string: "5975796E-0001-4000-8000-000000000000")
+    /// Molo 固件控制服务（4D6F6C6F = "Molo"），同时兼容旧版固件服务；控制特征写 0x01 = 解绑
+    static let ctrlService = CBUUID(string: "4D6F6C6F-0000-4000-8000-000000000000")
+    static let ctrlChar = CBUUID(string: "4D6F6C6F-0001-4000-8000-000000000000")
+    static let ctrlServiceLegacy = CBUUID(string: "5975796E-0000-4000-8000-000000000000")
+    static let ctrlCharLegacy = CBUUID(string: "5975796E-0001-4000-8000-000000000000")
     static let disService = CBUUID(string: "180A")
     static let fwRevision = CBUUID(string: "2A26")
 
@@ -24,7 +26,8 @@ final class Pendant: NSObject, ObservableObject {
 
     struct Nearby: Identifiable, Equatable { let id: UUID; var name: String; var rssi: Int; var owned: Bool; var secure: Bool }
     static func parseAdv(_ d: Data?) -> (owned: Bool, tail: String)? {
-        guard let d, d.count >= 4, d[d.startIndex] == 0xFF, d[d.startIndex + 1] == 0xFF, d[d.startIndex + 2] == 0x59 else { return nil }
+        guard let d, d.count >= 4, d[d.startIndex] == 0xFF, d[d.startIndex + 1] == 0xFF,
+              (d[d.startIndex + 2] == 0x4D || d[d.startIndex + 2] == 0x59) else { return nil }
         let b = [UInt8](d)
         return (b[3] & 1 == 1, b.dropFirst(4).map { String(format: "%02X", $0) }.joined())
     }
@@ -413,7 +416,7 @@ final class Pendant: NSObject, ObservableObject {
         let services = p.services ?? []
         let hasAudioSvc = services.contains { $0.uuid == Self.audioService }
         if !hasAudioSvc {
-            p.discoverServices([Self.audioService, Self.batteryService, Self.ctrlService, Self.disService])
+            p.discoverServices([Self.audioService, Self.batteryService, Self.ctrlService, Self.ctrlServiceLegacy, Self.disService])
             return
         }
         for s in services {
@@ -438,7 +441,7 @@ final class Pendant: NSObject, ObservableObject {
                     p.setNotifyValue(false, for: ch)
                 }
             }
-            if ch.uuid == Self.ctrlChar {
+            if ch.uuid == Self.ctrlChar || ch.uuid == Self.ctrlCharLegacy {
                 ctrl = ch
                 DispatchQueue.main.async { self.secure = true }
             }
@@ -617,7 +620,7 @@ extension Pendant: CBCentralManagerDelegate {
         DispatchQueue.main.async { self.since = Date() }
         note(String(localized: "连上了"), bad: false)
         DispatchQueue.main.async { if let n = p.name { self.name = n } }
-        p.discoverServices([Self.audioService, Self.batteryService, Self.ctrlService, Self.disService])
+        p.discoverServices([Self.audioService, Self.batteryService, Self.ctrlService, Self.ctrlServiceLegacy, Self.disService])
     }
 
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
@@ -714,7 +717,7 @@ extension Pendant: CBPeripheralDelegate {
             store.ingest(v)
         } else if ch.uuid == Self.fwRevision {
             let s = String(decoding: v, as: UTF8.self)
-            DispatchQueue.main.async { self.fw = s; if !s.contains("yy") { self.secure = false } }
+            DispatchQueue.main.async { self.fw = s; if !s.contains("molo") && !s.contains("yy") { self.secure = false } }
         } else if ch.uuid == Self.batteryLevel, let b = v.first {
             batteryInternal = Int(b)
             updateSnapshotLocked()

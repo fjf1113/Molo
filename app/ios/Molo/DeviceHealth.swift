@@ -341,7 +341,7 @@ struct DeviceCenterView: View {
             Tile(id: "sound", icon: "waveform", name: String(localized: "声音"), value: pendant.link == .connected ? (pendant.paused ? String(localized: "已暂停") : String(localized: "每秒 \(store.packetsPerSec) 包")) : "—", problem: nil, open: "link"),
             Tile(id: "perm", icon: "figure.walk", name: String(localized: "位置与移动"), value: (context.locationOn ? String(localized: "位置在记") : String(localized: "位置没开")) + " · " + (context.motionNow.map { displayName(moveName($0) ?? "静止") } ?? String(localized: "移动在记")), problem: p["perm"]?.tile),
             Tile(id: "fw", icon: FirmwareUpdater.newer(than: pendant.fw) == nil ? "lock.shield" : "arrow.down.circle", name: String(localized: "固件与加密"),
-                 value: FirmwareUpdater.newer(than: pendant.fw).map { String(localized: "可以升级到 \($0)") } ?? pendant.fw.map { $0.contains("yy") ? String(localized: "\($0) · 已加密") : String(localized: "\($0) · 没加密") } ?? pendant.name, problem: nil, open: "firmware"),
+                 value: FirmwareUpdater.newer(than: pendant.fw).map { String(localized: "可以升级到 \($0)") } ?? pendant.fw.map { ($0.contains("molo") || $0.contains("yy")) ? String(localized: "\($0) · 已加密") : String(localized: "\($0) · 没加密") } ?? pendant.name, problem: nil, open: "firmware"),
         ]
     }
 

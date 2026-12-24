@@ -19,8 +19,9 @@ targets:
     platform: iOS
     sources:
       - Molo
-      - path: ../../firmware/prebuilt      # the pendant firmware the app can install over Bluetooth (Firmware.swift)
+      - path: ../../firmware/prebuilt      # optional bundled pendant firmware for Bluetooth OTA (Firmware.swift)
         includes: ["*.zip"]
+        optional: true
         buildPhase: resources
     dependencies:
       - package: NordicDFU
