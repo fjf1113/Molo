@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Build the Yuyin pendant firmware from source (optional — prebuilt/ already has the files to flash).
-# = Omi "Friend" firmware v1.0.4 (BasedHardware/omi, tag Friend_v1.0.4, firmware/firmware_v1.0) + yuyin-on-friend-1.0.4.patch
+# Build Molo Pendant firmware (1.0.5-molo1, C+ Stealth Breathing LED) from source.
+# Base: BasedHardware/omi tag Friend_v1.0.4 (firmware/firmware_v1.0) + molo-on-omi-1.0.4.patch + molo sources.
 #
 #   ./build.sh          first run downloads Zephyr SDK 0.16.8 + nRF Connect SDK v2.7.0 (~3 GB) into $FW_HOME
 #   DEBUG=1 ./build.sh  adds Bluetooth pairing (SMP) debug logs
-# Output: firmware/out/yuyin.zip (DFU package) and firmware/out/yuyin.uf2
+# Output: firmware/out/molo-1.0.5-molo1.uf2 and firmware/out/molo-1.0.5-molo1.zip (DFU package)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-FW_HOME="${FW_HOME:-$HOME/yuyin-fw}"
+FW_HOME="${FW_HOME:-$HOME/molo-fw}"
+FW_VER="1.0.5-molo1"
 SDKV=0.16.8
 mkdir -p "$FW_HOME" && cd "$FW_HOME"
 
@@ -30,13 +31,14 @@ if [ ! -d ncs/.west ]; then
     && pip -q install -r zephyr/scripts/requirements-base.txt -r nrf/scripts/requirements-build.txt )
 fi
 
-# 2. source: upstream 1.0.4 + our patch
+# 2. source: upstream Omi Friend_v1.0.4 + Molo patch + Molo C+ LED & BLE sources
 if [ ! -d omi-1.0.4 ]; then
   git clone -q --depth 1 --branch Friend_v1.0.4 --filter=blob:none --sparse https://github.com/BasedHardware/omi omi-1.0.4
   git -C omi-1.0.4 sparse-checkout set firmware/firmware_v1.0
 fi
 rm -rf src && cp -R omi-1.0.4/firmware/firmware_v1.0 src
-( cd src && git init -q && git apply "$HERE/yuyin-on-friend-1.0.4.patch" )
+( cd src && git init -q && git apply "$HERE/molo-on-omi-1.0.4.patch" )
+cp "$HERE/molo.c" "$HERE/molo.h" "$HERE/molo_boot.c" "$HERE/main.c" src/src/
 
 # 3. build
 export ZEPHYR_SDK_INSTALL_DIR="$FW_HOME/zephyr-sdk-$SDKV" ZEPHYR_TOOLCHAIN_VARIANT=zephyr
@@ -44,6 +46,6 @@ EXTRA=(); [ -n "${DEBUG:-}" ] && EXTRA=(-DEXTRA_CONF_FILE=debug.conf)
 ( cd ncs && west build -b xiao_ble/nrf52840/sense --pristine always -d "$FW_HOME/build" "$FW_HOME/src" -- \
     -DNCS_TOOLCHAIN_VERSION=NONE -DDTC_OVERLAY_FILE="$FW_HOME/src/dts.overlay" ${EXTRA[@]+"${EXTRA[@]}"} )
 mkdir -p "$HERE/out"
-adafruit-nrfutil dfu genpkg --dev-type 0x0052 --dev-revision 0xCE68 --application "$FW_HOME/build/zephyr/zephyr.hex" "$HERE/out/yuyin.zip"
-cp "$FW_HOME/build/zephyr/zephyr.uf2" "$HERE/out/yuyin.uf2"
-echo "✓ $HERE/out/yuyin.zip (DFU) and yuyin.uf2"
+adafruit-nrfutil dfu genpkg --dev-type 0x0052 --dev-revision 0xCE68 --application "$FW_HOME/build/zephyr/zephyr.hex" "$HERE/out/molo-${FW_VER}.zip"
+cp "$FW_HOME/build/zephyr/zephyr.uf2" "$HERE/out/molo-${FW_VER}.uf2"
+echo "✓ $HERE/out/molo-${FW_VER}.zip (DFU) and molo-${FW_VER}.uf2"

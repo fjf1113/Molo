@@ -1,0 +1,172 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index bc7767d..73960b5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -13,6 +13,8 @@ target_sources(app PRIVATE
+     src/audio.c
+     src/codec.c
+     src/lib/battery/battery.c
++    src/molo.c
++    src/molo_boot.c
+ )
+ 
+ target_sources_ifdef(CONFIG_CODEC_OPUS app PRIVATE
+diff --git a/debug.conf b/debug.conf
+new file mode 100644
+index 0000000..5a0e81c
+--- /dev/null
++++ b/debug.conf
+@@ -0,0 +1,7 @@
++CONFIG_LOG=y
++CONFIG_LOG_MODE_DEFERRED=y
++CONFIG_LOG_BACKEND_UART=y
++CONFIG_LOG_BUFFER_SIZE=4096
++CONFIG_BT_SMP_LOG_LEVEL_DBG=y
++CONFIG_BT_HCI_CORE_LOG_LEVEL_DBG=n
++CONFIG_BT_KEYS_LOG_LEVEL_DBG=y
+diff --git a/prj.conf b/prj.conf
+index 6ee4a23..c9988a3 100644
+--- a/prj.conf
++++ b/prj.conf
+@@ -16,25 +16,32 @@ CONFIG_ADC=y
+ 
+ CONFIG_BT=y
+ CONFIG_BT_PERIPHERAL=y
+-CONFIG_BT_DEVICE_NAME="Friend"
++CONFIG_BT_DEVICE_NAME="Molo"
++CONFIG_BT_DEVICE_NAME_DYNAMIC=y
++CONFIG_BT_DEVICE_NAME_MAX=16
+ CONFIG_BT_MAX_CONN=1
+-CONFIG_BT_MAX_PAIRED=1
++CONFIG_BT_MAX_PAIRED=4
++CONFIG_BT_KEYS_OVERWRITE_OLDEST=y
++# Allow re-pairing if a bonded phone lost its key ("Forget This Device", restore, etc.)
++CONFIG_BT_SMP_ALLOW_UNAUTH_OVERWRITE=y
++# Never send a Security Request ourselves; iPhone encrypts/pairs on Insufficient Encryption.
++CONFIG_BT_GATT_AUTO_SEC_REQ=n
+ CONFIG_BT_DEVICE_APPEARANCE=22
+ CONFIG_BT_GATT_DYNAMIC_DB=y
+ 
+ # CONFIG_BT_L2CAP_DYNAMIC_CHANNEL=y
+-# CONFIG_BT_SMP=y
++CONFIG_BT_SMP=y
+ # CONFIG_BT_LL_SW_SPLIT=y # Alternative implementation
+ 
+ # Battery and Device Information services
+ CONFIG_BT_BAS=y
+ CONFIG_BT_DIS=y
+ CONFIG_BT_DIS_PNP=n
+-CONFIG_BT_DIS_MODEL="Friend"
+-CONFIG_BT_DIS_MANUF="Based Hardware"
++CONFIG_BT_DIS_MODEL="Molo Pendant"
++CONFIG_BT_DIS_MANUF="Molo"
+ CONFIG_BT_DIS_FW_REV=y
+ CONFIG_BT_DIS_HW_REV=y
+-CONFIG_BT_DIS_FW_REV_STR="1.0.4"
++CONFIG_BT_DIS_FW_REV_STR="1.0.5-molo1"
+ CONFIG_BT_DIS_HW_REV_STR="Seeed Xiao BLE Sense"
+ 
+ # Large packets
+@@ -83,4 +90,26 @@ CONFIG_BT_AUTO_PHY_UPDATE=y
+ # CONFIG_SEGGER_RTT_BUFFER_SIZE_UP=2048
+ # CONFIG_RTT_CONSOLE=y
+ # CONFIG_LOG_BACKEND_RTT=y
+-CONFIG_CODEC_OPUS=y
+\ No newline at end of file
++CONFIG_CODEC_OPUS=y
++
++#
++# Molo: encryption + per-device Molo-XXXX name (src/molo.c)
++#
++CONFIG_BT_SMP_SC_PAIR_ONLY=y
++CONFIG_BT_SMP_APP_PAIRING_ACCEPT=y
++# No display/keys -> Just Works
++CONFIG_BT_SMP_ENFORCE_MITM=n
++# Distribute identity key (IRK) for iOS bonding
++CONFIG_BT_PRIVACY=y
++CONFIG_BT_BONDABLE=y
++CONFIG_BT_SETTINGS=y
++CONFIG_SETTINGS=y
++CONFIG_SETTINGS_NVS=y
++CONFIG_NVS=y
++CONFIG_FLASH=y
++CONFIG_FLASH_MAP=y
++CONFIG_FLASH_PAGE_LAYOUT=y
++# USB serial at 1200 baud -> reboot into serial DFU
++CONFIG_UART_LINE_CTRL=y
++# Reboot on fatal error instead of hanging inside enclosure
++CONFIG_RESET_ON_FATAL_ERROR=y
+diff --git a/src/transport.c b/src/transport.c
+index 2d9f16d..a913b20 100644
+--- a/src/transport.c
++++ b/src/transport.c
+@@ -9,6 +9,7 @@
+ #include <zephyr/sys/atomic.h>
+ #include <zephyr/drivers/gpio.h>
+ #include "transport.h"
++#include "molo.h"
+ #include "config.h"
+ #include "utils.h"
+ #include "btutils.h"
+@@ -45,9 +46,9 @@ static struct bt_uuid_128 audio_characteristic_format_uuid = BT_UUID_INIT_128(BT
+ 
+ static struct bt_gatt_attr audio_service_attr[] = {
+     BT_GATT_PRIMARY_SERVICE(&audio_service_uuid),
+-    BT_GATT_CHARACTERISTIC(&audio_characteristic_data_uuid.uuid, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_READ, audio_data_read_characteristic, NULL, NULL),
+-    BT_GATT_CCC(audio_ccc_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
+-    BT_GATT_CHARACTERISTIC(&audio_characteristic_format_uuid.uuid, BT_GATT_CHRC_READ, BT_GATT_PERM_READ, audio_codec_read_characteristic, NULL, NULL),
++    BT_GATT_CHARACTERISTIC(&audio_characteristic_data_uuid.uuid, BT_GATT_CHRC_READ | BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_READ_ENCRYPT, audio_data_read_characteristic, NULL, NULL),
++    BT_GATT_CCC(audio_ccc_config_changed_handler, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT),
++    BT_GATT_CHARACTERISTIC(&audio_characteristic_format_uuid.uuid, BT_GATT_CHRC_READ, BT_GATT_PERM_READ_ENCRYPT, audio_codec_read_characteristic, NULL, NULL),
+ };
+ 
+ static struct bt_gatt_service audio_service = BT_GATT_SERVICE(audio_service_attr);
+@@ -60,21 +61,21 @@ static struct bt_uuid_128 dfu_control_point_uuid = BT_UUID_INIT_128(BT_UUID_128_
+ 
+ static struct bt_gatt_attr dfu_service_attr[] = {
+     BT_GATT_PRIMARY_SERVICE(&dfu_service_uuid),
+-    BT_GATT_CHARACTERISTIC(&dfu_control_point_uuid.uuid, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_WRITE, NULL, dfu_control_point_write_handler, NULL),
+-    BT_GATT_CCC(dfu_ccc_config_changed_handler, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
++    BT_GATT_CHARACTERISTIC(&dfu_control_point_uuid.uuid, BT_GATT_CHRC_WRITE | BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_WRITE_ENCRYPT, NULL, dfu_control_point_write_handler, NULL),
++    BT_GATT_CCC(dfu_ccc_config_changed_handler, BT_GATT_PERM_READ_ENCRYPT | BT_GATT_PERM_WRITE_ENCRYPT),
+ };
+ 
+ static struct bt_gatt_service dfu_service = BT_GATT_SERVICE(dfu_service_attr);
+ 
+ // Advertisement data
+-static const struct bt_data bt_ad[] = {
++static const struct bt_data __unused bt_ad[] = {
+     BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
+     BT_DATA(BT_DATA_UUID128_ALL, audio_service_uuid.val, sizeof(audio_service_uuid.val)),
+     BT_DATA(BT_DATA_NAME_COMPLETE, "Friend", sizeof("Friend") - 1),
+ };
+ 
+ // Scan response data
+-static const struct bt_data bt_sd[] = {
++static const struct bt_data __unused bt_sd[] = {
+     BT_DATA_BYTES(BT_DATA_UUID16_ALL, BT_UUID_16_ENCODE(BT_UUID_DIS_VAL)),
+     BT_DATA(BT_DATA_UUID128_ALL, dfu_service_uuid.val, sizeof(dfu_service_uuid.val)),
+ };
+@@ -408,7 +409,7 @@ void pusher(void)
+         }
+         else
+         {
+-            valid = bt_gatt_is_subscribed(conn, &audio_service.attrs[1], BT_GATT_CCC_NOTIFY); // Check if subscribed
++            valid = molo_link_secure(conn) && bt_gatt_is_subscribed(conn, &audio_service.attrs[1], BT_GATT_CCC_NOTIFY); // Check if subscribed
+         }
+ 
+         // If no valid mode exists - discard whole buffer
+@@ -452,11 +453,12 @@ int transport_start()
+         return err;
+     }
+     printk("Bluetooth initialized\n");
++    molo_after_bt_enable();
+ 
+     // Start advertising
+     bt_gatt_service_register(&audio_service);
+     bt_gatt_service_register(&dfu_service);
+-    err = bt_le_adv_start(BT_LE_ADV_CONN, bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
++    err = molo_adv_start();
+     if (err)
+     {
+         printk("Advertising failed to start (err %d)\n", err);
