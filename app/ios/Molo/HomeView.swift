@@ -193,12 +193,13 @@ struct HomeView: View {
                     renameDraft = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
                     showRenameAlert = true
                 } label: {
+                    let isASCII = displayName.unicodeScalars.allSatisfy { $0.isASCII }
                     Text(verbatim: displayName)
-                        .font(.custom("Georgia", size: 31))
-                        .tracking(0.6)
+                        .font(.system(size: isASCII ? 26 : 22, weight: .semibold, design: isASCII ? .serif : .rounded))
+                        .tracking(isASCII ? 0.6 : 0.4)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.55)
-                        .shadow(color: Color(red: 0.06, green: 0.07, blue: 0.15).opacity(0.25), radius: 7, y: 2)
+                        .minimumScaleFactor(0.65)
+                        .shadow(color: Color(red: 0.06, green: 0.07, blue: 0.15).opacity(0.22), radius: 6, y: 2)
                 }
                 .buttonStyle(.plain)
                 Spacer()

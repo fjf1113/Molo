@@ -4385,23 +4385,39 @@ function mkBraidTex(){
 }
 var braidTex=mkBraidTex();
 
-// High-DPI laser-etched M O L O front engraving texture
-function mkLogoTex(isDark){
+// Luxury brushed champagne-gold inlaid M O L O metallic nameplate
+function mkGoldPlaqueTex(){
   var cv=document.createElement("canvas");cv.width=1024;cv.height=256;
-  var ctx=cv.getContext("2d");ctx.clearRect(0,0,1024,256);
-  ctx.font="600 94px -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif";
+  var ctx=cv.getContext("2d");
+  // Subtle horizontal brushed satin champagne-gold gradient
+  var grd=ctx.createLinearGradient(0,0,1024,256);
+  grd.addColorStop(0,"#e9cf96");grd.addColorStop(.35,"#d8b36a");grd.addColorStop(.68,"#ebd29c");grd.addColorStop(1,"#c89e52");
+  ctx.fillStyle=grd;ctx.fillRect(0,0,1024,256);
+  // Fine horizontal hairline brush strokes
+  for(var y=0;y<256;y+=2){
+    ctx.fillStyle=(y%4===0)?"rgba(255,250,235,0.09)":"rgba(90,62,18,0.06)";
+    ctx.fillRect(0,y,1024,1);
+  }
+  // Inner hairline frame
+  ctx.strokeStyle="rgba(85,58,18,0.32)";ctx.lineWidth=4;
+  ctx.strokeRect(14,14,996,228);
+  ctx.strokeStyle="rgba(255,248,225,0.45)";ctx.lineWidth=2;
+  ctx.strokeRect(18,18,988,220);
+  // Recessed dark bronze-ebony M O L O lettering with subtle top catchlight
+  ctx.font="700 108px -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif";
   ctx.textAlign="center";ctx.textBaseline="middle";
-  var chars=["M","O","L","O"],xs=[246,416,586,756];
-  // Subtle laser recess highlight/shadow
-  ctx.fillStyle=isDark?"rgba(0,0,0,0.45)":"rgba(255,255,255,0.55)";
-  for(var idx=0;idx<4;idx++)ctx.fillText(chars[idx],xs[idx],132);
-  ctx.fillStyle=isDark?"rgba(226,232,244,0.44)":"rgba(30,36,48,0.34)";
-  for(var idx2=0;idx2<4;idx2++)ctx.fillText(chars[idx2],xs[idx2],128);
+  var chars=["M","O","L","O"],xs=[236,412,588,764];
+  ctx.fillStyle="rgba(255,248,228,0.58)";
+  for(var i1=0;i1<4;i1++)ctx.fillText(chars[i1],xs[i1],136);
+  ctx.fillStyle="#241a0a";
+  for(var i2=0;i2<4;i2++)ctx.fillText(chars[i2],xs[i2],131);
   var tx=new vr(cv);tx.colorSpace=gt;tx.anisotropy=8;tx.needsUpdate=!0;
   return tx;
 }
-var logoTexDark=mkLogoTex(!0),logoTexLight=mkLogoTex(!1);
-var logoMat=new an({map:logoTexLight,transparent:!0,depthWrite:!1,polygonOffset:!0,polygonOffsetFactor:-2,polygonOffsetUnits:-2,toneMapped:!1});
+var goldPlaqueTex=mkGoldPlaqueTex();
+var goldPlaqueFaceMat=new Ft({map:goldPlaqueTex,metalness:.86,roughness:.24,clearcoat:.55,clearcoatRoughness:.12,envMap:u,envMapIntensity:1.35});
+var goldPlaqueBodyMat=new Ft({color:new De("#d9b468"),metalness:.94,roughness:.22,clearcoat:.45,clearcoatRoughness:.12,envMap:u,envMapIntensity:1.4});
+var goldPlaqueBezelMat=new Ft({color:new De("#16181f"),metalness:.35,roughness:.55,envMap:u,envMapIntensity:.6});
 var logoMesh=null;
 
 // Subtle breathing ice-blue LED pill inside the real front LED cutout
@@ -4479,7 +4495,6 @@ function N(k){
   });
   var ac=y(te.c).multiplyScalar(.88);
   M.acc.color.copy(ac),M.acc.metalness=Math.min(1,te.m*.92),M.acc.roughness=Math.min(.62,te.r+.06),M.acc.clearcoat=(te.cc||0)*.65,M.acc.clearcoatRoughness=.14,M.acc.anisotropy=te.aniso||0,M.acc.envMapIntensity=1.15,M.acc.needsUpdate=!0;
-  logoMat.map=te.dark?logoTexDark:logoTexLight;logoMat.needsUpdate=!0;
 }
 
 function G(k){
@@ -4548,9 +4563,12 @@ function X(k){
   if(lidNode){
     // Find actual outer front lid (mesh 27 "上盖" with max Z=6.0)
     V.traverse(function(W){if(W.name==="上盖"&&W.parent)lidNode=W.parent});
-    logoMesh=new vt(new Ti(20.5,5.125),logoMat);
-    logoMesh.position.set(0,-19.2,6.05);
-    logoMesh.renderOrder=4;
+    logoMesh=new xn;logoMesh.name="molo_gold_plaque";
+    var bezel=new vt(new Cs(18.6,4.8,0.28),goldPlaqueBezelMat);bezel.position.z=6.02;
+    var plate=new vt(new Cs(17.8,4.2,0.34),goldPlaqueBodyMat);plate.position.z=6.08;
+    var face=new vt(new Ti(17.6,4.05),goldPlaqueFaceMat);face.position.z=6.26;
+    logoMesh.add(bezel,plate,face);
+    logoMesh.position.set(0,-19.0,0);
     lidNode.add(logoMesh);
 
     ledGrp=new xn;
