@@ -1,0 +1,6 @@
+// Copy to Config.xcconfig (or run ./configure.sh). Config.xcconfig is git-ignored.
+MOLO_TEAM = YOUR_10_CHAR_TEAM_ID
+MOLO_BUNDLE_ID = com.molo.app
+MOLO_URL =
+MOLO_TOKEN =
+MOLO_ENTITLEMENTS = Molo/Molo-NoHealth.entitlements
