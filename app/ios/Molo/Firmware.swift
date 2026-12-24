@@ -9,7 +9,7 @@ import NordicDFU
 /// 名字叫 AdaDFU → 把安装包传过去 → 它校验、启动新固件 → 我们等它用新版本号重新连上。
 /// 传到一半断了不会坏：它会一直停在升级模式，再点一次「继续升级」就行。
 ///
-/// 安装包跟着 App 走：`firmware/prebuilt/yuyin-<版本>.zip` 编译时放进 App 里，App 更新就带来新固件。
+/// 安装包跟着 App 走：`firmware/prebuilt/molo-<版本>.zip` 编译时放进 App 里，App 更新就带来新固件。
 final class FirmwareUpdater: NSObject, ObservableObject {
     enum Phase: Equatable {
         case idle
@@ -25,7 +25,7 @@ final class FirmwareUpdater: NSObject, ObservableObject {
     static let shared = FirmwareUpdater()
     static let dfuService = CBUUID(string: "00001530-1212-EFDE-1523-785FEABCD123")
 
-    /// App 里带的安装包和它的版本号（兼容 molo-1.0.4-yy5.zip 与 yuyin-1.0.4-yy5.zip）
+    /// App 里带的安装包和它的版本号（优先 molo-<版本>.zip，兼容旧包名）
     static let package: (url: URL, version: String)? = {
         let all = Bundle.main.urls(forResourcesWithExtension: "zip", subdirectory: nil) ?? []
         let mine = all.compactMap { url -> (url: URL, version: String)? in
@@ -37,14 +37,14 @@ final class FirmwareUpdater: NSObject, ObservableObject {
         return mine.max { order($0.version).lexicographicallyPrecedes(order($1.version)) }
     }()
 
-    /// 「1.0.4-yy4」→ [1, 0, 4, 4]，用来比新旧
+    /// 「1.0.5-molo1」→ [1, 0, 5, 1]，用来比新旧
     static func order(_ v: String) -> [Int] {
         v.split(whereSeparator: { !$0.isNumber }).map { Int($0) ?? 0 }
     }
 
-    /// 吊坠现在是 current，App 里带的更新就返回新版本号。只管余音固件（带 yy）：原版 Friend 固件不在这里升。
+    /// 吊坠现在是 current，App 里带的更新就返回新版本号。只管 Molo 加密固件（兼容旧版）：原版 Friend 固件不在这里升。
     static func newer(than current: String?) -> String? {
-        guard let current, current.contains("yy"), let p = package else { return nil }
+        guard let current, (current.contains("molo") || current.contains("yy")), let p = package else { return nil }
         return order(current).lexicographicallyPrecedes(order(p.version)) ? p.version : nil
     }
 
@@ -154,12 +154,12 @@ final class FirmwareUpdater: NSObject, ObservableObject {
     }
 }
 
-/// 升级模式下的吊坠长什么样：广播里有 DFU 服务，但不是平时的余音吊坠（那些也带 DFU 服务号，名字是 Yuyin-XXXX、带声音服务）
+/// 升级模式下的吊坠长什么样：广播里有 DFU 服务，但不是平时的 Molo 吊坠（那些也带 DFU 服务号，名字是 Molo-XXXX、带声音服务）
 private final class BootloaderSelector: NSObject, DFUPeripheralSelectorDelegate {
     static func isBootloader(_ p: CBPeripheral, _ adv: [String: Any], _ rssi: NSNumber) -> Bool {
         let name = adv[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? ""
         let services = adv[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
-        return rssi.intValue < 0 && rssi.intValue > -90 && !name.hasPrefix("Yuyin") && name != "Friend" && !services.contains(Pendant.audioService)
+        return rssi.intValue < 0 && rssi.intValue > -90 && !name.hasPrefix("Molo") && !name.hasPrefix("Yuyin") && name != "Friend" && !services.contains(Pendant.audioService)
     }
     func select(_ peripheral: CBPeripheral, advertisementData: [String: AnyObject], RSSI: NSNumber, hint name: String?) -> Bool {
         Self.isBootloader(peripheral, advertisementData, RSSI)
@@ -252,10 +252,11 @@ struct FirmwareSheet: View {
             } footer: {
                 Text(lowBattery ? "电量太低，先充一会儿电再升级。" : "大约 3 分钟。吊坠放在手机旁边，别切到别的 App。升级时不录音，配对不用重做。")
             }
-        } else if pendant.link == .connected, pendant.fw != nil {
-            Section { Label(pendant.fw?.contains("yy") == true ? "已经是最新的" : "这个吊坠是原版固件，不在这里升级", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
+        } else if pendant.link == .connected, let cur = pendant.fw {
+            let isMolo = cur.contains("molo") || cur.contains("yy")
+            Section { Label(isMolo ? "已经是最新的" : "这个吊坠是原版固件，不在这里升级", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
         }
-        if pendant.link != .connected {
+        if pendant.link != .connected, FirmwareUpdater.package != nil {
             Section {
                 Button(up.searching ? "正在找…" : "找一找停在升级模式的吊坠") { up.resume(pendant) }.disabled(up.searching)
                 if up.notFound { Text("附近没有停在升级模式的吊坠。").font(.footnote).foregroundStyle(.secondary) }
