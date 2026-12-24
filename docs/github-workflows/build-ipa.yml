@@ -1,0 +1,41 @@
+name: Build Unsigned Molo IPA
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen & generate project
+        working-directory: app/ios
+        run: |
+          brew install xcodegen
+          printf '%s\n' \
+            'MOLO_TEAM =' \
+            'MOLO_BUNDLE_ID = com.molo.app' \
+            'MOLO_URL =' \
+            'MOLO_TOKEN =' \
+            'MOLO_ENTITLEMENTS = Molo/Molo-NoHealth.entitlements' \
+            > Config.xcconfig
+          xcodegen generate
+      - name: Build unsigned iOS app
+        working-directory: app/ios
+        run: |
+          rm -rf ~/Library/Caches/org.swift.swiftpm
+          xcodebuild -project Molo.xcodeproj -scheme Molo -configuration Debug \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build -clonedSourcePackagesDirPath build/SourcePackages \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package Molo.ipa
+        working-directory: app/ios
+        run: |
+          mkdir -p build/Payload
+          cp -R build/Build/Products/Debug-iphoneos/Molo.app build/Payload/
+          (cd build && zip -qry Molo.ipa Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Molo-ipa
+          path: app/ios/build/Molo.ipa
+          retention-days: 14
