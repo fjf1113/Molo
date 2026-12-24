@@ -78,17 +78,6 @@
         }
       }
     },
-    "余音产品": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Molo product"
-          }
-        }
-      }
-    },
     "做饭": {
       "extractionState": "manual",
       "localizations": {
