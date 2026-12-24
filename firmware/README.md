@@ -10,13 +10,16 @@
   - **未连接/断连提醒**：每 `2 s` 轻闪一次红灯 `80 ms`，提醒检查手机连接。
 - **启动保护与自救**（`molo_boot.c`）：OTA 升级后软复位确保外设干净启动；若连续异常重启超过 6 次，自动退回蓝牙 DFU 升级模式防变砖。
 
-## 云端编译（推荐，免本机装 3GB SDK）
+## 直接刷机（免编译，已内置预编译包）
 
-1. 将 [`docs/github-workflows/build-firmware.yml`](../docs/github-workflows/build-firmware.yml) 复制到仓库 `.github/workflows/build-firmware.yml`；
+- **USB 拖放刷入（推荐）**：直接下载 [`prebuilt/molo-1.0.5-molo1.uf2`](prebuilt/molo-1.0.5-molo1.uf2)，USB 连电脑后快速双击 XIAO 主板复位键，弹出 `XIAO-SENSE` U 盘直接拖入即可（约 5 秒完成）。
+- **蓝牙 OTA 升级**：[`prebuilt/molo-1.0.5-molo1.zip`](prebuilt/molo-1.0.5-molo1.zip) 已自动随 iOS App 打包，可在 App「设备中心 → 固件与加密」直接无线升级。
+
+## 云端自行编译（可选）
+
+1. 仓库已内置 [`.github/workflows/build-firmware.yml`](../.github/workflows/build-firmware.yml)；
 2. 在 GitHub 仓库 **Actions → Build Molo Firmware (LED C+)** 点击 **Run workflow**；
-3. 约 4 分钟后在产物 `molo-firmware-1.0.5-molo1` 中下载：
-   - `molo-1.0.5-molo1.uf2`：USB 连电脑，快速双击主板复位键出现 `XIAO-SENSE` U 盘后直接拖入，约 5 秒刷完重启；
-   - `molo-1.0.5-molo1.zip`：放入 `firmware/prebuilt/` 可随 iOS App 通过蓝牙 OTA 升级。
+3. 约 4 分钟后在产物 `molo-firmware-1.0.5-molo1` 中下载 `.uf2` 与 `.zip`。
 
 > 如果之前刷过旧版固件，刷完新固件后请在 iPhone「设置 → 蓝牙」中先**忽略旧设备**，再打开 Molo 重新搜索并配对 **`Molo-XXXX`**。
 
