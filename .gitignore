@@ -1,0 +1,55 @@
+# Python & local environments
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Secrets, private configs & personal runtime data (live in ~/.molo/)
+.molo/
+.env
+*.env
+server/.env
+review/config.json
+config.json
+token
+.token
+admin_password
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+state/
+output/
+logs/
+backups/
+chunks/
+raw/
+speakers/
+
+# Audio recordings, tracks & downloaded ML models
+*.wav
+*.opus
+*.opk
+*.pcm
+*.m4a
+*.mp3
+*.jsonl
+models/
+*.onnx
+
+# Compiled binaries & Xcode / iOS artifacts
+review/bin/
+app/ios/Config.xcconfig
+app/ios/Molo.xcodeproj/
+app/ios/Yuyin.xcodeproj/
+app/ios/build/
+DerivedData/
+*.ipa
+*.xcarchive
+*.mobileprovision
+*.p12
+
+# macOS / editors
+.DS_Store
+.vscode/
+.idea/
