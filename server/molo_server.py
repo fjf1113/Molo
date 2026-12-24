@@ -4280,7 +4280,7 @@ create table if not exists insights(id integer primary key, gen integer, created
 db.commit()
 
 SPARK_HI, SPARK_LO = 0.75, 0.45
-FOCUS_DEFAULT = {"topics": [{"label": "余音产品", "on": True}, {"label": "内容选题", "on": True}, {"label": "生活思考", "on": True},
+FOCUS_DEFAULT = {"topics": [{"label": "内容选题", "on": True}, {"label": "生活思考", "on": True},
                             {"label": "健康与体态", "on": False}, {"label": "独立开发", "on": False}],
                  "insight_cap": 3, "spark_ttl_h": 48, "filter_media": True, "today_focus_only": False, "default_xray": False}
 
