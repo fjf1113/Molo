@@ -16,6 +16,8 @@ struct MoloMarkEditorSheet: View {
     @State private var startTime: Date
     @State private var endTime: Date
     @State private var useRange: Bool
+    @State private var userEditedEnd: Bool
+    @State private var lastAutoEnd: Date?
     @State private var title: String
     @State private var note: String
     @State private var excludeFromReview: Bool
@@ -40,8 +42,7 @@ struct MoloMarkEditorSheet: View {
         if let mk = editingMark {
             let baseDate = MoloMeta.date(from: mk.date)
             let sDate = Date(timeIntervalSince1970: Double(mk.start_ms) / 1000.0)
-            let dayEnd = cal.date(bySettingHour: 23, minute: 59, second: 0, of: baseDate) ?? sDate
-            let fallbackEnd = min(dayEnd, cal.date(byAdding: .minute, value: 45, to: sDate) ?? sDate)
+            let fallbackEnd = Self.smartDefaultEnd(for: baseDate, start: sDate)
             let eDate = mk.end_ms.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? fallbackEnd
             _selectedDate = State(initialValue: baseDate)
             _tag = State(initialValue: mk.tag)
@@ -49,6 +50,8 @@ struct MoloMarkEditorSheet: View {
             _startTime = State(initialValue: sDate)
             _endTime = State(initialValue: eDate)
             _useRange = State(initialValue: mk.end_ms != nil)
+            _userEditedEnd = State(initialValue: mk.end_ms != nil)
+            _lastAutoEnd = State(initialValue: mk.end_ms == nil ? eDate : nil)
             _title = State(initialValue: mk.title)
             _note = State(initialValue: mk.note)
             _excludeFromReview = State(initialValue: mk.isExcluded)
@@ -57,12 +60,15 @@ struct MoloMarkEditorSheet: View {
             let dayStart = cal.startOfDay(for: now)
             let back45 = cal.date(byAdding: .minute, value: -45, to: now) ?? now
             let safeStart = max(dayStart, back45)
+            let initEnd = defaultEnd ?? now
             _selectedDate = State(initialValue: defaultDate)
             _tag = State(initialValue: "meeting")
             _locationText = State(initialValue: "")
             _startTime = State(initialValue: defaultStart ?? safeStart)
-            _endTime = State(initialValue: defaultEnd ?? now)
+            _endTime = State(initialValue: initEnd)
             _useRange = State(initialValue: true)
+            _userEditedEnd = State(initialValue: defaultEnd != nil)
+            _lastAutoEnd = State(initialValue: defaultEnd == nil ? initEnd : nil)
             _title = State(initialValue: "")
             _note = State(initialValue: "")
             _excludeFromReview = State(initialValue: false)
@@ -81,6 +87,13 @@ struct MoloMarkEditorSheet: View {
                 }
                 Section("场景类型与日期") {
                     DatePicker("日期", selection: $selectedDate, in: ...Date(), displayedComponents: .date)
+                        .onChange(of: selectedDate) { _, newDate in
+                            if useRange, !userEditedEnd {
+                                let autoEnd = Self.smartDefaultEnd(for: newDate, start: startTime)
+                                lastAutoEnd = autoEnd
+                                endTime = autoEnd
+                            }
+                        }
                     Picker("场景标签", selection: $tag) {
                         ForEach(MoloMeta.markTags, id: \.0) { item in
                             Label(item.1, systemImage: item.2).tag(item.0)
@@ -112,9 +125,28 @@ struct MoloMarkEditorSheet: View {
                 }
                 Section("时间范围") {
                     Toggle("标注起止时间段", isOn: $useRange)
+                        .onChange(of: useRange) { _, on in
+                            if on, !userEditedEnd {
+                                let autoEnd = Self.smartDefaultEnd(for: selectedDate, start: startTime)
+                                lastAutoEnd = autoEnd
+                                endTime = autoEnd
+                            }
+                        }
                     DatePicker(useRange ? "开始时间" : "打点时刻", selection: $startTime, displayedComponents: .hourAndMinute)
+                        .onChange(of: startTime) { _, newStart in
+                            if useRange, !userEditedEnd {
+                                let autoEnd = Self.smartDefaultEnd(for: selectedDate, start: newStart)
+                                lastAutoEnd = autoEnd
+                                endTime = autoEnd
+                            }
+                        }
                     if useRange {
                         DatePicker("结束时间", selection: $endTime, displayedComponents: .hourAndMinute)
+                            .onChange(of: endTime) { _, newVal in
+                                if newVal != lastAutoEnd {
+                                    userEditedEnd = true
+                                }
+                            }
                     }
                 }
                 Section("主题与上下文（AI 复盘最高优先级依据）") {
@@ -156,6 +188,25 @@ struct MoloMarkEditorSheet: View {
         }
     }
 
+    /// 未保存过结束时间时：当天且当前时刻晚于等于开始时刻则默认用“现在”（贴合开会结束补录场景），历史日期或未来开始时刻兜底用开始 + 45 分钟（不超过所选日期 23:59）
+    private static func smartDefaultEnd(for selectedDate: Date, start: Date, now: Date = Date()) -> Date {
+        let cal = Calendar.current
+        let sComps = cal.dateComponents([.hour, .minute], from: start)
+        let sH = sComps.hour ?? 0
+        let sM = sComps.minute ?? 0
+        let anchoredStart = cal.date(bySettingHour: sH, minute: sM, second: 0, of: selectedDate) ?? selectedDate
+        let dayEnd = cal.date(bySettingHour: 23, minute: 59, second: 0, of: selectedDate) ?? anchoredStart
+        if cal.isDateInToday(selectedDate) {
+            let nComps = cal.dateComponents([.hour, .minute], from: now)
+            let sMin = sH * 60 + sM
+            let nMin = (nComps.hour ?? 0) * 60 + (nComps.minute ?? 0)
+            if nMin >= sMin {
+                return now
+            }
+        }
+        return min(dayEnd, cal.date(byAdding: .minute, value: 45, to: anchoredStart) ?? anchoredStart)
+    }
+
     private func hmPair(_ d: Date) -> (Int, Int) {
         let c = Calendar.current.dateComponents([.hour, .minute], from: d)
         return (c.hour ?? 0, c.minute ?? 0)
@@ -177,7 +228,12 @@ struct MoloMarkEditorSheet: View {
                 let orig = Date(timeIntervalSince1970: Double(origE) / 1000.0)
                 if hmPair(orig) == hmPair(endTime) { return origE }
             }
-            return MoloMeta.combineDate(dateStr, time: endTime)
+            var ms = MoloMeta.combineDate(dateStr, time: endTime)
+            if hmPair(startTime) == hmPair(endTime) && ms < sMs {
+                let exactEndMs = Int(endTime.timeIntervalSince1970 * 1000.0)
+                ms = (MoloMeta.dateKey(endTime) == dateStr && exactEndMs >= sMs) ? exactEndMs : sMs
+            }
+            return ms
         }()
         let finalS = rawEMs.map { min(sMs, $0) } ?? sMs
         let finalE = rawEMs.map { max(sMs, $0) }
