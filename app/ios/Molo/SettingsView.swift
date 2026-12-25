@@ -12,6 +12,7 @@ struct SettingsView: View {
     @EnvironmentObject var context: ContextCollector
     @EnvironmentObject var pendant: Pendant
     @ObservedObject private var watch = WatchLink.shared
+    @ObservedObject private var remPrefs = MoloReminderPrefsStore.shared
     @AppStorage("finish") private var finish = "white"
     @AppStorage("pendantMode") private var pendantMode = "lanyard"
     @AppStorage("pendantName") private var pendantName = ""
@@ -51,6 +52,7 @@ struct SettingsView: View {
                 }
                 Section("专注与 AI") {
                     NavigationLink(value: "ai") { SettingRow(icon: "sparkles", color: V5.accent, title: "AI 与专注规则", value: String(localized: "≤3 条 · 48h")) }
+                    NavigationLink(value: "reminders") { SettingRow(icon: "checklist.checked", color: .orange, title: "提醒事项时间", value: remPrefs.summaryLabel) }
                     NavigationLink(value: "push") { SettingRow(icon: "bell.fill", color: .red, title: "通知", value: pushCard || pushDev ? String(localized: "要紧的才推") : String(localized: "关了")) }
                 }.listRowBackground(V5.card)
                 Section("采集与识别") {
@@ -127,6 +129,7 @@ struct SettingsView: View {
                     case "src": SourcesView()
                     case "push": PushView()
                     case "ai": FocusRulesView()
+                    case "reminders": ReminderPrefsView()
                     case "voice": VoiceView()
                     case "personas": MoloPersonasView()
                     case "asr": EngineView()
@@ -139,7 +142,10 @@ struct SettingsView: View {
                 }.scrollContentBackground(.hidden).background(V5Background())
             }
             .sheet(isPresented: $showObs) { ObservabilitySheet(m: obs).presentationDetents([.large]) }
-            .task { await link.refreshConfig() }
+            .task {
+                await link.refreshConfig()
+                await remPrefs.refresh()
+            }
             .task { while !Task.isCancelled { if app.tab == 3 { await obs.load() }; try? await Task.sleep(nanoseconds: 60_000_000_000) } }
         }
     }
@@ -887,5 +893,136 @@ struct PendingFooter: View {
     @EnvironmentObject var store: ChunkStore
     var body: some View {
         Text((store.pendingMs > 0 ? String(localized: "手机里还有 \(dur(store.pendingMs)) 声音没传。") : "") + String(localized: "关着「用流量上传」时，出门先存在手机里，连上 Wi-Fi 再传。"))
+    }
+}
+
+/// 自定义次日提醒时间（支持 Apple 提醒事项原生「到期 + 提前提醒」二次提醒）
+struct ReminderPrefsView: View {
+    @ObservedObject private var store = MoloReminderPrefsStore.shared
+    @State private var firstTime: Date = Self.makeDate(hour: 7, minute: 30)
+    @State private var secondEnabled: Bool = true
+    @State private var secondTime: Date = Self.makeDate(hour: 8, minute: 0)
+    @State private var statusMsg: String?
+    @State private var isError = false
+
+    private static func makeDate(hour: Int, minute: Int) -> Date {
+        var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        comps.hour = hour
+        comps.minute = minute
+        comps.second = 0
+        return Calendar.current.date(from: comps) ?? Date()
+    }
+
+    private func hm(_ d: Date) -> (Int, Int) {
+        let c = Calendar.current.dateComponents([.hour, .minute], from: d)
+        return (c.hour ?? 7, c.minute ?? 30)
+    }
+
+    private var diffMinutes: Int {
+        let (h1, m1) = hm(firstTime)
+        let (h2, m2) = hm(secondTime)
+        return (h2 * 60 + m2) - (h1 * 60 + m1)
+    }
+
+    private var canSave: Bool {
+        !secondEnabled || diffMinutes >= 5
+    }
+
+    private var previewText: String {
+        let (h1, m1) = hm(firstTime)
+        let (h2, m2) = hm(secondTime)
+        let s1 = String(format: "%02d:%02d", h1, m1)
+        let s2 = String(format: "%02d:%02d", h2, m2)
+        if !secondEnabled {
+            return "将写入 Apple 提醒事项：到期 \(s1)（单次提醒）"
+        }
+        if diffMinutes < 5 {
+            return "第二次提醒需至少晚于第一次 5 分钟"
+        }
+        return "将写入 Apple 提醒事项：到期 \(s2) · 提前 \(diffMinutes) 分钟（\(s1)）提醒"
+    }
+
+    var body: some View {
+        List {
+            Section {
+                DatePicker("第一次提醒（出门前）", selection: $firstTime, displayedComponents: .hourAndMinute)
+                Toggle("开启二次提醒", isOn: $secondEnabled)
+                if secondEnabled {
+                    DatePicker("第二次提醒（到公司）", selection: $secondTime, displayedComponents: .hourAndMinute)
+                }
+            } header: {
+                Text("次日 iCloud 提醒时间")
+            } footer: {
+                Text(previewText)
+                    .foregroundStyle(canSave ? Color.secondary : Color.red)
+            }
+            .listRowBackground(V5.card)
+
+            Section {
+                Button {
+                    save()
+                } label: {
+                    HStack {
+                        Spacer()
+                        if store.saving { ProgressView().controlSize(.small) }
+                        Text(store.saving ? "保存中…" : "保存提醒时间")
+                            .fontWeight(.semibold)
+                        Spacer()
+                    }
+                }
+                .disabled(!canSave || store.saving)
+
+                Button("恢复默认（07:30 · 08:00）") {
+                    firstTime = Self.makeDate(hour: 7, minute: 30)
+                    secondEnabled = true
+                    secondTime = Self.makeDate(hour: 8, minute: 0)
+                    statusMsg = nil
+                    isError = false
+                }
+                .foregroundStyle(V5.sub)
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let statusMsg {
+                        Text(statusMsg).foregroundStyle(isError ? Color.red : V5.green)
+                    }
+                    Text("仅对新生成或新加入的提醒生效，不会改动你之前已经同步好的历史提醒。")
+                }
+            }
+            .listRowBackground(V5.card)
+        }
+        .navigationTitle("提醒事项时间")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await store.refresh()
+            let p = store.prefs
+            firstTime = Self.makeDate(hour: p.default_hour, minute: p.default_minute)
+            secondEnabled = p.second_enabled
+            secondTime = Self.makeDate(hour: p.second_hour, minute: p.second_minute)
+        }
+    }
+
+    private func save() {
+        guard canSave else { return }
+        let (h1, m1) = hm(firstTime)
+        let (h2, m2) = hm(secondTime)
+        statusMsg = nil
+        isError = false
+        Task {
+            do {
+                try await store.save(
+                    defaultHour: h1,
+                    defaultMinute: m1,
+                    secondEnabled: secondEnabled,
+                    secondHour: h2,
+                    secondMinute: m2
+                )
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                statusMsg = "已保存到家里的 Mac（\(store.summaryLabel)）"
+                isError = false
+            } catch {
+                statusMsg = error.localizedDescription
+                isError = true
+            }
+        }
     }
 }

@@ -6,20 +6,32 @@ import SwiftUI
 final class MoloReviewsVM: ObservableObject {
     @Published var reviews: [MoloReviewListItem] = MoloAPI.cached("/v1/molo/reviews?limit=30", as: MoloReviewsListResp.self)?.reviews ?? []
     @Published var quotas: MoloQuotas? = MoloAPI.cached("/v1/molo/reviews?limit=30", as: MoloReviewsListResp.self)?.quotas
-    @Published var pendingInboxTotal: Int = 0
+    @Published var pendingInboxTotal: Int = MoloAPI.cached("/v1/molo/reviews?limit=30", as: MoloReviewsListResp.self)?.pending_inbox_total ?? 0
     @Published var selectedDate: String = MoloMeta.dateKey(Date())
-    @Published var detail: MoloReviewDetailResp?
-    @Published var dayMarks: [MoloContextMark] = []
+    @Published var detail: MoloReviewDetailResp? = MoloAPI.cached("/v1/molo/review?date=\(MoloMeta.dateKey(Date()))", as: MoloReviewDetailResp.self)
+    @Published var dayMarks: [MoloContextMark] = MoloAPI.cached("/v1/molo/review?date=\(MoloMeta.dateKey(Date()))", as: MoloReviewDetailResp.self)?.context_marks ?? []
     @Published var playbooks: MoloPlaybookBuckets = MoloAPI.cached("/v1/molo/playbooks", as: MoloPlaybooksResp.self)?.playbooks
         ?? MoloPlaybookBuckets(work: [], social: [], relationship: [], relationship_inbox: [])
-    @Published var periodicItems: [MoloPeriodicItem] = []
-    @Published var recordedDays: Set<String> = []
+    @Published var periodicItems: [MoloPeriodicItem] = MoloAPI.cached("/v1/molo/periodic?type=weekly", as: MoloPeriodicResp.self)?.periodic ?? []
+    @Published var recordedDays: Set<String> = {
+        guard let d = MoloReviewCache.loadRaw("recorded_days"),
+              let arr = try? JSONDecoder().decode([String].self, from: d) else { return [] }
+        return Set(arr)
+    }()
     @Published var jobs: [MoloJobItem] = []
     @Published var loading = false
+    @Published var isOffline = false
+    @Published var offlineSyncedAt: Date? = MoloReviewCache.lastSyncedAt
+    @Published var cachedDayCount: Int = MoloReviewCache.cachedDailyDates().count
+    @Published var prefetchTargetCount: Int = 0
     @Published var toast: String?
     @Published var errorMsg: String?
 
     private var idemCache: [String: String] = [:]
+    private var requestedPeriodicType: String = "weekly"
+    private var lastPrefetchAt: Date?
+    private var lastPrefetchKey: String = ""
+    private var prefetchTask: Task<Void, Never>?
 
     private func idemKey(_ prefix: String, _ id: String, _ action: String, _ ver: Int) -> (String, String) {
         let k = "\(prefix):\(id):\(action):\(ver)"
@@ -39,30 +51,62 @@ final class MoloReviewsVM: ObservableObject {
         loading = true
         defer { loading = false }
         if let d = selectDate, !d.isEmpty { selectedDate = d }
+        // 离线优先：先立刻回显本地已缓存日期详情；若切到了未缓存日期则清空旧日详情避免串日展示
+        let dPath = "/v1/molo/review?date=\(selectedDate)"
+        if detail?.date != selectedDate {
+            if let hit = MoloAPI.cached(dPath, as: MoloReviewDetailResp.self) {
+                detail = hit
+                dayMarks = hit.context_marks ?? []
+            } else {
+                detail = nil
+                dayMarks = []
+            }
+        }
+        // 未连上家里 Mac 时直接离线可读，不等待多个 12 秒网络超时
+        if ServerLink.shared.active == nil {
+            isOffline = true
+            offlineSyncedAt = MoloReviewCache.lastSyncedAt
+            cachedDayCount = MoloReviewCache.cachedDailyDates().count
+            errorMsg = nil
+            return
+        }
         async let rList = try? MoloAPI.get("/v1/molo/reviews?limit=30", as: MoloReviewsListResp.self, timeout: 12)
         async let rPb = try? MoloAPI.get("/v1/molo/playbooks", as: MoloPlaybooksResp.self, timeout: 12)
         async let rJobs = try? MoloAPI.get("/v1/molo/jobs", as: MoloJobsResp.self, timeout: 8)
         async let rDays = try? Server.call("/v1/days")
         let (l, p, j, dObj) = await (rList, rPb, rJobs, rDays)
         if let daysMap = dObj?["days"] as? [String: [String: Any]] {
-            recordedDays = Set(daysMap.compactMap { (k, v) in
+            let set = Set(daysMap.compactMap { (k, v) in
                 let rec = (v["recorded_ms"] as? Int) ?? 0
                 let sents = (v["sentences"] as? Int) ?? 0
                 return (rec > 0 || sents > 0) ? k : nil
             })
+            recordedDays = set
+            if let encoded = try? JSONEncoder().encode(Array(set).sorted()) {
+                MoloReviewCache.saveRaw("recorded_days", data: encoded)
+            }
         }
         if let l {
+            isOffline = false
             reviews = l.reviews ?? []
             quotas = l.quotas
             pendingInboxTotal = l.pending_inbox_total ?? 0
+            MoloReviewCache.markSyncedNow()
+            offlineSyncedAt = MoloReviewCache.lastSyncedAt
             errorMsg = nil
         } else {
-            errorMsg = "暂未连上家里 M1 电脑，先显示上次缓存"
+            isOffline = true
+            offlineSyncedAt = MoloReviewCache.lastSyncedAt
+            errorMsg = nil
         }
         if let p, let buckets = p.playbooks { playbooks = buckets }
         if let j, let list = j.jobs { jobs = list }
         await loadDetail(for: selectedDate)
-        await MoloPersonaStore.shared.refresh()
+        cachedDayCount = MoloReviewCache.cachedDailyDates().count
+        if !isOffline {
+            scheduleOfflinePrefetch()
+            await MoloPersonaStore.shared.refresh()
+        }
     }
 
     func loadDetail(for dateStr: String) async {
@@ -77,10 +121,16 @@ final class MoloReviewsVM: ObservableObject {
                 dayMarks = []
             }
         }
+        guard ServerLink.shared.active != nil else {
+            isOffline = true
+            return
+        }
         if let resp = try? await MoloAPI.get(path, as: MoloReviewDetailResp.self, timeout: 12) {
             guard selectedDate == dateStr else { return }
+            isOffline = false
             detail = resp
             dayMarks = resp.context_marks ?? []
+            cachedDayCount = MoloReviewCache.cachedDailyDates().count
         } else {
             guard selectedDate == dateStr else { return }
             if detail?.date != dateStr { detail = nil; dayMarks = [] }
@@ -92,17 +142,63 @@ final class MoloReviewsVM: ObservableObject {
     }
 
     func loadPeriodic(type: String) async {
+        requestedPeriodicType = type
         let path = "/v1/molo/periodic?type=\(type)"
         if let cached = MoloAPI.cached(path, as: MoloPeriodicResp.self)?.periodic {
             periodicItems = cached
+        } else {
+            periodicItems = []
+        }
+        guard ServerLink.shared.active != nil else {
+            isOffline = true
+            return
         }
         if let resp = try? await MoloAPI.get(path, as: MoloPeriodicResp.self, timeout: 12),
            let list = resp.periodic {
+            guard requestedPeriodicType == type else { return }
             periodicItems = list
         }
     }
 
+    /// 连上家里 Mac 时低并发（最多 2 路）后台预缓存最近 14 天复盘 + 周报 + 月报，确保出门离线秒开
+    private func scheduleOfflinePrefetch() {
+        let recentDates = Array(reviews.map(\.date).prefix(14))
+        prefetchTargetCount = recentDates.count
+        let sig = recentDates.joined(separator: ",")
+        if let last = lastPrefetchAt, Date().timeIntervalSince(last) < 600, sig == lastPrefetchKey {
+            return
+        }
+        lastPrefetchAt = Date()
+        lastPrefetchKey = sig
+        prefetchTask?.cancel()
+        prefetchTask = Task { [weak self] in
+            guard let self else { return }
+            // 串行/2路限流，避免打满服务端复盘读线程池
+            _ = try? await MoloAPI.get("/v1/molo/periodic?type=weekly", as: MoloPeriodicResp.self, timeout: 12)
+            if Task.isCancelled { return }
+            _ = try? await MoloAPI.get("/v1/molo/periodic?type=monthly", as: MoloPeriodicResp.self, timeout: 12)
+            for chunkStart in stride(from: 0, to: recentDates.count, by: 2) {
+                if Task.isCancelled || ServerLink.shared.active == nil { return }
+                let pair = Array(recentDates[chunkStart..<min(chunkStart + 2, recentDates.count)])
+                await withTaskGroup(of: Void.self) { grp in
+                    for d in pair {
+                        grp.addTask {
+                            _ = try? await MoloAPI.get("/v1/molo/review?date=\(d)", as: MoloReviewDetailResp.self, timeout: 12)
+                        }
+                    }
+                }
+                self.cachedDayCount = MoloReviewCache.cachedDailyDates().count
+            }
+            MoloReviewCache.markSyncedNow()
+            self.offlineSyncedAt = MoloReviewCache.lastSyncedAt
+        }
+    }
+
     func rerun(date: String, stage: String) async {
+        guard ServerLink.shared.active != nil else {
+            toast = "当前处于离线模式，回家连 Wi-Fi（或按需开启 Tailscale）后再补跑"
+            return
+        }
         do {
             let r = try await MoloAPI.post("/v1/molo/reviews/rerun", json: ["date": date, "stage": stage], as: MoloSimpleResp.self)
             toast = r.already_running == true ? "\(date) 正在后台补跑中…" : "已触发 \(date) 后台补跑，稍后自动刷新"
@@ -113,6 +209,10 @@ final class MoloReviewsVM: ObservableObject {
     }
 
     func generatePeriodic(type: String) async {
+        guard ServerLink.shared.active != nil else {
+            toast = "当前处于离线模式，回家连 Wi-Fi（或按需开启 Tailscale）后再生成"
+            return
+        }
         do {
             _ = try await MoloAPI.post("/v1/molo/periodic/generate", json: ["period_type": type, "date": selectedDate], as: MoloSimpleResp.self)
             toast = "已开始生成\(type == "weekly" ? "周" : "月")复盘，完成后自动同步 iCloud"
@@ -123,6 +223,10 @@ final class MoloReviewsVM: ObservableObject {
     }
 
     func todoAction(_ td: MoloTodoItem, action: String) async {
+        guard ServerLink.shared.active != nil else {
+            toast = "当前处于离线模式，回家连 Wi-Fi 后再操作提醒事项"
+            return
+        }
         let (ck, ik) = idemKey("todo", td.todo_id, action, td.version)
         do {
             let r = try await MoloAPI.post("/v1/molo/todos/action", json: [
@@ -132,7 +236,7 @@ final class MoloReviewsVM: ObservableObject {
                 "idempotency_key": ik,
             ], as: MoloSimpleResp.self, timeout: 30)
             idemCache.removeValue(forKey: ck)
-            toast = r.message ?? (action == "promote" ? "已加入明早 07:30 iCloud 提醒" : "已撤销提醒")
+            toast = r.message ?? (action == "promote" ? "已加入次日 iCloud 提醒" : "已撤销提醒")
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             await loadDetail(for: selectedDate)
         } catch {
@@ -141,6 +245,10 @@ final class MoloReviewsVM: ObservableObject {
     }
 
     func playbookAction(_ card: MoloPlaybookCard, action: String, edits: [String: Any]? = nil) async {
+        guard ServerLink.shared.active != nil else {
+            toast = "当前处于离线模式，回家连 Wi-Fi 后再修改经验库"
+            return
+        }
         let (ck, ik) = idemKey("pb", card.card_id, action, card.version)
         var body: [String: Any] = [
             "card_id": card.card_id,
@@ -182,6 +290,7 @@ struct MoloReviewsView: View {
     @EnvironmentObject var app: AppModel
     @StateObject private var vm = MoloReviewsVM()
     @ObservedObject private var markQ = MoloMarkQueue.shared
+    @ObservedObject private var remPrefs = MoloReminderPrefsStore.shared
 
     @State private var topTab: Int = 0          // 0 每日 · 1 周月 · 2 经验库（人物画像统一放「设置」栏）
     @State private var dailyType: Int = 0       // 0 工作 · 1 生活 · 2 待办 · 3 标记
@@ -251,6 +360,7 @@ struct MoloReviewsView: View {
             let seed = app.openReviewDate
             if seed != nil { app.openReviewDate = nil; topTab = 0; dailyType = 0 }
             await vm.loadOverview(selectDate: seed)
+            await remPrefs.refresh()
         }
         .onChange(of: app.openReviewDate) { _, d in
             guard let d, !d.isEmpty else { return }
@@ -302,6 +412,27 @@ struct MoloReviewsView: View {
 
     @ViewBuilder
     private var banners: some View {
+        if vm.isOffline {
+            HStack(spacing: 8) {
+                Image(systemName: "icloud.slash").font(.system(size: 12, weight: .semibold)).foregroundStyle(V5.amber)
+                let tsText: String = {
+                    guard let d = vm.offlineSyncedAt else { return "暂无本地缓存" }
+                    let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm"
+                    return "更新于 \(f.string(from: d))"
+                }()
+                Text("离线模式 · \(tsText)（已缓存 \(vm.cachedDayCount) 天复盘，回家连 Wi-Fi 自动刷新）")
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(V5.sub)
+            }
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(V5.amberSoft, in: RoundedRectangle(cornerRadius: 12))
+        } else if vm.cachedDayCount > 0 {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.icloud.fill").font(.system(size: 11)).foregroundStyle(V5.green)
+                let denom = max(vm.cachedDayCount, vm.prefetchTargetCount)
+                Text("离线可读已就绪 · 已缓存 \(vm.cachedDayCount)/\(denom) 天复盘与周月报")
+                    .font(.system(size: 11.5)).foregroundStyle(V5.faint)
+            }
+        }
         if let err = vm.errorMsg {
             Text(err).font(.system(size: 12)).foregroundStyle(V5.amber)
         }
@@ -441,7 +572,7 @@ struct MoloReviewsView: View {
     private var todosCard: some View {
         let items = vm.detail?.todos ?? []
         return VStack(alignment: .leading, spacing: 10) {
-            Text("次日 07:30 提醒与候选待办（\(items.count)）")
+            Text("次日提醒与候选待办（\(remPrefs.summaryLabel) · \(items.count)）")
                 .font(.system(size: 16, weight: .bold)).foregroundStyle(V5.ink)
             if items.isEmpty {
                 Text("当天暂无提取到的待办事项").font(.system(size: 13.5)).foregroundStyle(V5.sub)
@@ -780,7 +911,7 @@ struct MoloTodoRowView: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     let synced = td.status == "synced"
-                    Text(synced ? "已入 07:30 提醒" : td.status == "revoked" ? "已撤销" : "待确认候选")
+                    Text(synced ? "已入提醒" : td.status == "revoked" ? "已撤销" : "待确认候选")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(synced ? V5.green : V5.accent)
                         .padding(.horizontal, 7).padding(.vertical, 2)

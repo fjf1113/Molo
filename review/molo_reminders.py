@@ -259,6 +259,55 @@ def _target_list_applescript_preamble() -> str:
     )
 
 
+def resolve_reminder_schedule(cfg: dict[str, Any]) -> dict[str, Any]:
+    """解析用户自定义提醒时间（支持原生「到期 + 提前提醒」双响逻辑）。
+
+    - 未开二次提醒：Apple 提醒事项到期时间 = 第一次时间（如 07:30），early_offset_min = 0；
+    - 开启二次提醒（且第二次晚于第一次至少 5 分钟）：Apple 提醒事项到期时间 = 第二次时间（如 08:00），
+      并附加负偏移 early_offset_min = 30（07:30 提前提醒 + 08:00 到期提醒，对应 iOS 原生「提前提醒」）。
+    """
+    rem_cfg = cfg.get("reminders") or {}
+    h1 = max(0, min(23, int(rem_cfg.get("default_hour", 7))))
+    m1 = max(0, min(59, int(rem_cfg.get("default_minute", 30))))
+    sec_on = bool(rem_cfg.get("second_enabled", False))
+    h2 = max(0, min(23, int(rem_cfg.get("second_hour", 8))))
+    m2 = max(0, min(59, int(rem_cfg.get("second_minute", 0))))
+    first_str = f"{h1:02d}:{m1:02d}"
+    second_str = f"{h2:02d}:{m2:02d}"
+    diff = (h2 * 60 + m2) - (h1 * 60 + m1)
+    if sec_on and diff >= 5:
+        return {
+            "enabled": bool(rem_cfg.get("enabled", True)),
+            "default_hour": h1,
+            "default_minute": m1,
+            "first_time": first_str,
+            "second_enabled": True,
+            "second_hour": h2,
+            "second_minute": m2,
+            "second_time": second_str,
+            "apple_due_hour": h2,
+            "apple_due_minute": m2,
+            "apple_due_time": second_str,
+            "early_offset_min": diff,
+            "summary_label": f"{first_str} · {second_str}",
+        }
+    return {
+        "enabled": bool(rem_cfg.get("enabled", True)),
+        "default_hour": h1,
+        "default_minute": m1,
+        "first_time": first_str,
+        "second_enabled": False,
+        "second_hour": h2,
+        "second_minute": m2,
+        "second_time": second_str,
+        "apple_due_hour": h1,
+        "apple_due_minute": m1,
+        "apple_due_time": first_str,
+        "early_offset_min": 0,
+        "summary_label": first_str,
+    }
+
+
 def _eventkit_bin_path(cfg: dict[str, Any]) -> Optional[str]:
     rem_cfg = cfg.get("reminders") or {}
     if not rem_cfg.get("use_eventkit", True):
@@ -279,6 +328,7 @@ def apple_create_reminder(
     hour: int,
     minute: int,
     cfg: dict[str, Any],
+    early_offset_min: int = 0,
     exec_fn: Optional[Callable[[list[str], int], tuple[int, str, str]]] = None,
 ) -> dict[str, Any]:
     if exec_fn is None and platform.system() != "Darwin":
@@ -329,6 +379,7 @@ def apple_create_reminder(
         "end run\n"
     )
     ek_bin = _eventkit_bin_path(cfg) if exec_fn is None else None
+    early_min = max(0, int(early_offset_min or 0))
     if ek_bin:
         argv = [
             ek_bin, "create",
@@ -336,7 +387,11 @@ def apple_create_reminder(
             str(due_date.year), str(due_date.month), str(due_date.day),
             str(hour), str(minute), acct_id, acct_name,
         ]
+        if early_min > 0:
+            argv.append(str(early_min))
     else:
+        if early_min > 0 and exec_fn is None:
+            return {"status": "error", "error": "eventkit_required_for_early_reminder"}
         argv = [
             "osascript", "-e", script,
             list_name, title, full_body, tag,
@@ -482,6 +537,7 @@ def apple_reschedule_reminder(
     new_hour: int,
     new_minute: int,
     cfg: dict[str, Any],
+    early_offset_min: int = 0,
     exec_fn: Optional[Callable[[list[str], int], tuple[int, str, str]]] = None,
 ) -> dict[str, Any]:
     """P0-06 FIX: Real in-place reschedule with duplicate-tag & user-edit protection (NEVER deletes!)."""
@@ -549,6 +605,7 @@ def apple_reschedule_reminder(
         "end run\n"
     )
     ek_bin = _eventkit_bin_path(cfg) if exec_fn is None else None
+    early_min = max(0, int(early_offset_min or 0))
     if ek_bin:
         argv = [
             ek_bin, "reschedule",
@@ -556,7 +613,11 @@ def apple_reschedule_reminder(
             str(new_due_date.year), str(new_due_date.month), str(new_due_date.day),
             str(new_hour), str(new_minute), acct_id, acct_name,
         ]
+        if early_min > 0:
+            argv.append(str(early_min))
     else:
+        if early_min > 0 and exec_fn is None:
+            return {"status": "error", "error": "eventkit_required_for_early_reminder"}
         argv = [
             "osascript", "-e", script,
             list_name, apple_reminder_id, tag, expected_title, expected_due,
@@ -941,14 +1002,18 @@ def sync_pending_apple_ops(
                 snap["due_time"] = f"{hh:02d}:{mm:02d}"
 
             assert snap is not None
-            due_str = f"{snap['due_date']} {hh:02d}:{mm:02d}"
+            sched = resolve_reminder_schedule(cfg)
+            due_hhmm = f"{hh:02d}:{mm:02d}"
+            early_min = sched["early_offset_min"] if (sched["second_enabled"] and due_hhmm == sched["apple_due_time"]) else 0
+            due_str = f"{snap['due_date']} {due_hhmm}"
             body = f"来源原话（{snap.get('date', '')} / {snap.get('category', '')}）：{snap.get('source_quote', '')}"
             if dry_run:
                 res = {"status": "created", "apple_reminder_id": f"dryrun-{tid}"}
             else:
                 res = apple_create_reminder(
                     title=snap["title"], body=body, dedup_key=snap["dedup_key"],
-                    due_date=due_d, hour=hh, minute=mm, cfg=cfg, exec_fn=exec_fn,
+                    due_date=due_d, hour=hh, minute=mm, cfg=cfg,
+                    early_offset_min=early_min, exec_fn=exec_fn,
                 )
 
             ts2 = now_ms()
@@ -977,7 +1042,8 @@ def sync_pending_apple_ops(
                         _bump_daily_outbox_in_tx(store, conn, row_date)
                         results.append({"todo_id": tid, "date": row_date, "status": "reconcile_required", "ok": False, "apple_reminder_id": res["apple_reminder_id"]})
                         continue
-                    _record_api_op_outcome_in_tx(store, conn, snap, "promote", status_code=200, ok=True, message="已加入次日 07:30 提醒")
+                    ok_msg = f"已加入提醒（{sched['summary_label']}）" if early_min > 0 else f"已加入提醒（{due_hhmm}）"
+                    _record_api_op_outcome_in_tx(store, conn, snap, "promote", status_code=200, ok=True, message=ok_msg)
                     _bump_daily_outbox_in_tx(store, conn, row_date)
                 results.append({"todo_id": tid, "date": row_date, "status": "synced", "apple_reminder_id": res["apple_reminder_id"]})
             elif res["status"] == "conflict_duplicate_tags":
@@ -1157,6 +1223,9 @@ def sync_pending_apple_ops(
                 snap = dict(cur_r)
 
             assert snap is not None and new_d is not None
+            sched = resolve_reminder_schedule(cfg)
+            new_hhmm = f"{nhh:02d}:{nmm:02d}"
+            early_min = sched["early_offset_min"] if (sched["second_enabled"] and new_hhmm == sched["apple_due_time"]) else 0
             if dry_run:
                 res = {"status": "rescheduled"}
             else:
@@ -1169,6 +1238,7 @@ def sync_pending_apple_ops(
                     new_hour=nhh,
                     new_minute=nmm,
                     cfg=cfg,
+                    early_offset_min=early_min,
                     exec_fn=exec_fn,
                 )
 

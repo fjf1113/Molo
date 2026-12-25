@@ -247,14 +247,38 @@ def save_config(cfg):
 
 DEVICES = {}                                          # 每台手机自己那把钥匙的指纹 → 手机编号（钥匙本身不存）
 DEVICES_META = {}                                     # 指纹 → {"id", "role", "bound_client_device"}
+_DEVICES_DATA_VER = None
 def load_devices():
-    DEVICES.clear()
-    DEVICES_META.clear()
-    for i, h, role, bound in db.execute(
-        "select id, token_hash, coalesce(role, 'capture'), bound_client_device from devices where revoked=0"
-    ).fetchall():
-        DEVICES[h] = i
-        DEVICES_META[h] = {"id": i, "role": role or "capture", "bound_client_device": bound}
+    global _DEVICES_DATA_VER
+    # 读前后两次校验 PRAGMA data_version，避免外部进程在查询与记录版本之间撤销令牌造成竞态漏刷
+    for _ in range(4):
+        r1 = db.execute("PRAGMA data_version").fetchone()
+        v1 = r1[0] if r1 else None
+        rows = db.execute(
+            "select id, token_hash, coalesce(role, 'capture'), bound_client_device from devices where revoked=0"
+        ).fetchall()
+        r2 = db.execute("PRAGMA data_version").fetchone()
+        v2 = r2[0] if r2 else None
+        if v1 == v2:
+            new_dev = {}
+            new_meta = {}
+            for i, h, role, bound in rows:
+                new_dev[h] = i
+                new_meta[h] = {"id": i, "role": role or "capture", "bound_client_device": bound}
+            DEVICES.clear()
+            DEVICES.update(new_dev)
+            DEVICES_META.clear()
+            DEVICES_META.update(new_meta)
+            _DEVICES_DATA_VER = v2
+            return
+    # 若连续并发写入仍未稳定，不缓存版本，下一次请求立即重载
+    _DEVICES_DATA_VER = None
+
+def maybe_reload_devices():
+    row = db.execute("PRAGMA data_version").fetchone()
+    ver = row[0] if row else None
+    if _DEVICES_DATA_VER is None or ver != _DEVICES_DATA_VER:
+        load_devices()
 load_devices()
 
 
@@ -539,6 +563,7 @@ MOLO_ADMIN_OR_MASTER_ONLY = frozenset({
     "/v1/molo/speakers/enroll",
     "/v1/molo/periodic",
     "/v1/molo/periodic/generate",
+    "/v1/molo/reminder_prefs",
 })
 READONLY_AGENT_ALLOWED = frozenset({
     ("GET", "/v1/day"),
@@ -547,6 +572,14 @@ READONLY_AGENT_ALLOWED = frozenset({
     ("GET", "/v1/status"),
     ("GET", "/v1/molo/readiness"),
 })
+HEALTH_SHORTCUT_ALLOWED = frozenset({
+    ("POST", "/v1/health"),
+    ("POST", "/v1/hr"),
+})
+HEALTH_SHORTCUT_MAX_BYTES = 512 * 1024
+HEALTH_SHORTCUT_MAX_SAMPLES = 2000
+HEALTH_TS_MIN_MS = 1577836800_000   # 2020-01-01
+HEALTH_TS_MAX_MS = 4102444800_000   # 2100-01-01
 
 
 @web.middleware
@@ -557,9 +590,18 @@ async def guard(req, handler):
         ip = client_ip(req)
         if blocked(ip):
             return TOO_MANY()
+        got = req.headers.get("Authorization", "")
+        if got.startswith("Bearer "):
+            maybe_reload_devices()
+        # 严格限制 health_shortcut 专用钥匙：即便访问原本免鉴权的 /v1/pair、/admin 等路由也拒绝，只放行两项写入
+        if got.startswith("Bearer "):
+            _hs_hash = hashlib.sha256(got[7:].encode()).hexdigest()
+            _hs_meta = DEVICES_META.get(_hs_hash)
+            if _hs_meta and _hs_meta.get("role") == "health_shortcut":
+                if (req.method, req.path) not in HEALTH_SHORTCUT_ALLOWED:
+                    return web.json_response({"error": "forbidden_health_shortcut_only"}, status=403)
         if req.path == "/v1/pair" or req.path.startswith("/v1/ota/") or req.path in ADMIN_OPEN or req.path.startswith("/admin/vendor/"):     # 这几个口自己验：配对码 / 那串随机字符 / 后台密码
             return await handler(req)
-        got = req.headers.get("Authorization", "")
         if not got and COOKIE in req.cookies:              # 后台网页：认登录后发的 cookie，改东西的请求带 X-Molo: 1（兼容 X-Yuyin: 1）
             allowed = (req.method, req.path) in ADMIN_API or (req.method == "DELETE" and req.path.startswith("/v1/labels/"))
             csrf_ok = (req.method == "GET") or (req.headers.get("X-Molo") == "1") or (req.headers.get("X-Yuyin") == "1")
@@ -586,8 +628,12 @@ async def guard(req, handler):
             bound = meta["bound_client_device"]
             req["principal_role"] = role
             req["principal_bound_device"] = bound
-            if role not in ("capture", "readonly_agent"):
+            if role not in ("capture", "readonly_agent", "health_shortcut"):
                 return web.json_response({"error": "invalid_principal_role"}, status=403)
+            if role == "health_shortcut":
+                if (req.method, req.path) not in HEALTH_SHORTCUT_ALLOWED:
+                    return web.json_response({"error": "forbidden_health_shortcut_only"}, status=403)
+                return await handler(req)
             if req.path in MOLO_ADMIN_OR_MASTER_ONLY:
                 # 隐私边界：仅允许本机 Master、密码登录的网页 Admin、以及明确绑定设备 ID 的主人 iPhone (capture) 访问；严禁 readonly_agent 或未绑定设备访问
                 if not (role == "capture" and bool(bound)):
@@ -616,7 +662,8 @@ ADMIN_API = {("GET", "/v1/day"), ("GET", "/v1/days"), ("GET", "/v1/audio"), ("GE
              ("GET", "/v1/molo/jobs"), ("GET", "/v1/molo/playbooks"), ("POST", "/v1/molo/playbooks/action"), ("POST", "/v1/molo/todos/action"),
              ("GET", "/v1/molo/marks"), ("POST", "/v1/molo/marks"), ("POST", "/v1/molo/marks/delete"),
              ("GET", "/v1/molo/speakers"), ("POST", "/v1/molo/speakers"), ("POST", "/v1/molo/speakers/delete"), ("POST", "/v1/molo/speakers/enroll"),
-             ("GET", "/v1/molo/periodic"), ("POST", "/v1/molo/periodic/generate")}
+             ("GET", "/v1/molo/periodic"), ("POST", "/v1/molo/periodic/generate"),
+             ("GET", "/v1/molo/reminder_prefs"), ("POST", "/v1/molo/reminder_prefs")}
 ADMIN_HEADERS = {"Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
                  "X-Robots-Tag": "noindex", "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'"}
 
@@ -2099,17 +2146,63 @@ async def post_health(req: web.Request):
     """手表的其他数据：{"device", "samples": [{"kind", "t", "end", "v", "s", "src"}]}，重传不会重复。
     kind：sleep（v 是阶段：0 在床上 1 睡着 2 醒着 3 核心 4 深睡 5 快速眼动）、workout（v 是苹果的锻炼类型编号，s 是 {"name","kcal","km"}）、
     noise（环境噪音 dB）、temp（睡觉时手腕温度 ℃）、sun（日照分钟）、spo2（血氧 %）。"""
+    is_shortcut = req.get("principal_role") == "health_shortcut"
+    if is_shortcut and req.content_length and req.content_length > HEALTH_SHORTCUT_MAX_BYTES:
+        return web.json_response({"error": "payload_too_large"}, status=413)
     body = await req.read()
+    if is_shortcut and len(body) > HEALTH_SHORTCUT_MAX_BYTES:
+        return web.json_response({"error": "payload_too_large"}, status=413)
     try:
         o = json.loads(body)
-        device = str(o.get("device") or "phone")
+        samples = o["samples"]
+        if not isinstance(samples, list):
+            raise ValueError("samples")
+        if is_shortcut and len(samples) > HEALTH_SHORTCUT_MAX_SAMPLES:
+            return web.json_response({"error": "too_many_samples"}, status=400)
+        dev_id = req.get("device_id")
+        device = f"shortcut_{dev_id}" if is_shortcut else str(o.get("device") or "phone")
+        forced_src = f"ios_shortcut_{dev_id}" if is_shortcut else None
         rows = []
-        for x in o["samples"]:
-            if x["kind"] not in HEALTH_KINDS:
+        for x in samples:
+            if not isinstance(x, dict):
+                raise ValueError("sample")
+            kind = x["kind"]
+            if kind not in HEALTH_KINDS:
                 raise ValueError("kind")
+            t_ms = int(x["t"])
+            end_ms = int(x.get("end") or t_ms)
+            if is_shortcut and (t_ms < HEALTH_TS_MIN_MS or t_ms > HEALTH_TS_MAX_MS or end_ms < t_ms or end_ms > HEALTH_TS_MAX_MS):
+                raise ValueError("ts")
             v, sx = x.get("v"), x.get("s")
-            rows.append((device, x["kind"], int(x["t"]), int(x.get("end") or x["t"]), None if v is None else float(v),
-                         json.dumps(sx, ensure_ascii=False) if isinstance(sx, (dict, list)) else sx, str(x.get("src") or "")))
+            if isinstance(v, bool):
+                raise ValueError("val")
+            fv = None if v is None else float(v)
+            if fv is not None and not math.isfinite(fv):
+                raise ValueError("val")
+            if is_shortcut:
+                if kind == "sleep":
+                    if fv is None or fv != int(fv) or int(fv) not in (0, 1, 2, 3, 4, 5):
+                        raise ValueError("sleep_stage")
+                elif kind == "workout":
+                    if sx is not None and not isinstance(sx, dict):
+                        raise ValueError("workout_meta")
+                    if fv is not None and fv < 0:
+                        raise ValueError("workout_val")
+                elif kind == "spo2":
+                    if fv is None or not (50.0 <= fv <= 100.0):
+                        raise ValueError("spo2_range")
+                elif kind == "temp":
+                    if fv is None or not (25.0 <= fv <= 45.0):
+                        raise ValueError("temp_range")
+                elif kind == "noise":
+                    if fv is None or not (0.0 <= fv <= 150.0):
+                        raise ValueError("noise_range")
+                elif kind == "sun":
+                    if fv is None or not (0.0 <= fv <= 1440.0):
+                        raise ValueError("sun_range")
+            rows.append((device, kind, t_ms, end_ms, fv,
+                         json.dumps(sx, ensure_ascii=False) if isinstance(sx, (dict, list)) else sx,
+                         forced_src if forced_src is not None else str(x.get("src") or "")))
         db.executemany("insert or replace into health values(?,?,?,?,?,?,?)", rows)
     except (KeyError, ValueError, TypeError):
         db.rollback()
@@ -2168,7 +2261,13 @@ async def post_calendar(req: web.Request):
 def sleep_runs(a, b):
     """和 [a, b) 有交叠的一觉一觉：睡着的样本连起来，中间醒着不到 30 分钟算同一觉，满 20 分钟才算。
     回 [{a, b, asleep_min, stages: {深睡: 分钟…}, wake_n}]（a、b 是整觉的起止，不裁到这一天）。手表的阶段（核心 / 深睡 / 快速眼动）优先，没有才用手机的「睡着」。"""
-    rows = db.execute("select t_ms, end_ms, v from health where kind='sleep' and end_ms>? and t_ms<? order by t_ms", (a - 16 * 3600_000, b + 16 * 3600_000)).fetchall()
+    rows = [
+        (t, e, int(v))
+        for t, e, v in db.execute(
+            "select t_ms, end_ms, v from health where kind='sleep' and v is not null and end_ms>? and t_ms<? order by t_ms",
+            (a - 16 * 3600_000, b + 16 * 3600_000),
+        ).fetchall()
+    ]
     staged = any(int(v) in (3, 4, 5) for _, _, v in rows)
     asleep = (3, 4, 5) if staged else (1, 3, 4, 5)
     runs = []
@@ -2201,7 +2300,8 @@ def workouts(a, b):
     out = []
     for t, e, v, sx in db.execute("select t_ms, end_ms, v, s from health where kind='workout' and end_ms>? and t_ms<? order by t_ms", (a, b)).fetchall():
         try:
-            info = json.loads(sx) if sx else {}
+            parsed = json.loads(sx) if sx else {}
+            info = parsed if isinstance(parsed, dict) else {}
         except ValueError:
             info = {}
         out.append({"a": t, "b": e, "name": info.get("name") or "锻炼", "kcal": info.get("kcal"), "km": info.get("km")})
@@ -3286,11 +3386,27 @@ def put_track(device, pts):
     return len(rows)
 
 
-def put_hr(samples):
-    rows = [(x.get("kind", "hr"), int(x["t"]), int(x.get("end") or x["t"]), float(x["v"]), x.get("motion"), x.get("src") or "") for x in samples]
-    if any(r[0] not in ("hr", "hrv") for r in rows):
-        raise ValueError("kind")
-    db.executemany("delete from hr where kind=? and t_ms=? and src=''", [(r[0], r[1]) for r in rows if r[5]])     # 老版本传过的同一条，换成带来源的
+def put_hr(samples, *, forced_src=None, allow_legacy_delete=True, strict_bounds=False):
+    rows = []
+    for x in samples:
+        k = x.get("kind", "hr")
+        if k not in ("hr", "hrv"):
+            raise ValueError("kind")
+        t_ms = int(x["t"])
+        end_ms = int(x.get("end") or t_ms)
+        fv = float(x["v"])
+        if not math.isfinite(fv):
+            raise ValueError("val")
+        if strict_bounds:
+            if t_ms < HEALTH_TS_MIN_MS or t_ms > HEALTH_TS_MAX_MS or end_ms < t_ms or end_ms > HEALTH_TS_MAX_MS:
+                raise ValueError("ts")
+            if k == "hr" and not (20.0 <= fv <= 260.0):
+                raise ValueError("hr_range")
+            if k == "hrv" and not (0.0 <= fv <= 500.0):
+                raise ValueError("hrv_range")
+        rows.append((k, t_ms, end_ms, fv, x.get("motion"), forced_src if forced_src is not None else (x.get("src") or "")))
+    if allow_legacy_delete:
+        db.executemany("delete from hr where kind=? and t_ms=? and src=''", [(r[0], r[1]) for r in rows if r[5]])     # 老版本传过的同一条，换成带来源的
     db.executemany("insert or replace into hr values(?,?,?,?,?,?)", rows)
     return len(rows)
 
@@ -3373,14 +3489,31 @@ def motion_mode(runs, a, b):
 
 async def post_hr(req: web.Request):
     """心率单独传：{"device", "samples": [{"kind": "hr"|"hrv", "t", "end", "v", "motion", "src"}]}，重传不会重复。"""
+    is_shortcut = req.get("principal_role") == "health_shortcut"
+    if is_shortcut and req.content_length and req.content_length > HEALTH_SHORTCUT_MAX_BYTES:
+        return web.json_response({"error": "payload_too_large"}, status=413)
     body = await req.read()
+    if is_shortcut and len(body) > HEALTH_SHORTCUT_MAX_BYTES:
+        return web.json_response({"error": "payload_too_large"}, status=413)
     try:
         o = json.loads(body)
-        n = put_hr(o["samples"])
+        samples = o["samples"]
+        if not isinstance(samples, list):
+            raise ValueError("samples")
+        if is_shortcut and len(samples) > HEALTH_SHORTCUT_MAX_SAMPLES:
+            return web.json_response({"error": "too_many_samples"}, status=400)
+        dev_id = req.get("device_id")
+        device = f"shortcut_{dev_id}" if is_shortcut else str(o.get("device") or "phone")
+        n = put_hr(
+            samples,
+            forced_src=f"ios_shortcut_{dev_id}" if is_shortcut else None,
+            allow_legacy_delete=not is_shortcut,
+            strict_bounds=is_shortcut,
+        )
     except (KeyError, ValueError, TypeError):
         db.rollback()
         return web.json_response({"error": "格式不对"}, status=400)
-    keep_raw("hr", str(o.get("device") or "phone"), body, n)
+    keep_raw("hr", device, body, n)
     db.commit()
     return web.json_response({"ok": True, "n": n})
 
@@ -3632,6 +3765,16 @@ async def get_molo_periodic(req: web.Request):
 async def post_molo_periodic_generate(req: web.Request):
     import molo_review_api
     return await molo_review_api.handle_generate_periodic(req)
+
+
+async def get_molo_reminder_prefs(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_get_reminder_prefs(req)
+
+
+async def post_molo_reminder_prefs(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_update_reminder_prefs(req)
 
 
 async def get_status(req: web.Request):
@@ -5009,13 +5152,32 @@ def cli(argv):
                 db.rollback()
             sys.exit(f"client_device {cdev} already bound concurrently")
         print(f"Bound token id={tid} role={role} client_device={cdev}")
+    elif cmd == "health-token":
+        name = (argv[1].strip() if len(argv) > 1 else "iOS Health Shortcut")[:64]
+        raw_tok = secrets.token_hex(32)
+        h = hashlib.sha256(raw_tok.encode()).hexdigest()
+        now = int(time.time() * 1000)
+        cur = db.execute(
+            "insert into devices(name, token_hash, created_ms, last_ms, revoked, role, bound_client_device) values(?,?,?,?,0,'health_shortcut',NULL)",
+            (name, h, now, now),
+        )
+        db.commit()
+        print(f"Created health_shortcut token id={cur.lastrowid} name={name}")
+        print(f"Bearer token (shown once, write-only POST /v1/health & /v1/hr):\n{raw_tok}")
+    elif cmd == "revoke-device":
+        if len(argv) < 2:
+            sys.exit("usage: molo_server.py revoke-device <id>")
+        tid = int(argv[1])
+        db.execute("update devices set revoked=1 where id=?", (tid,))
+        db.commit()
+        print(f"Revoked device id={tid}")
     elif cmd == "list-devices":
         for i, n, r, role, bound in db.execute(
             "select id, name, revoked, coalesce(role, 'capture'), bound_client_device from devices order by id"
         ).fetchall():
             print(f"id={i} name={n} revoked={r} role={role} bound_client_device={bound}")
     else:
-        sys.exit("usage: molo_server.py [set-password | pair [url] | doctor | list-devices | bind-device <id> <role> [client_device]]")
+        sys.exit("usage: molo_server.py [set-password | pair [url] | doctor | list-devices | bind-device <id> <role> [client_device] | health-token [name] | revoke-device <id>]")
 
 
 def main():
@@ -5067,7 +5229,9 @@ def main():
                     web.post("/v1/molo/speakers/delete", post_molo_speakers_delete),
                     web.post("/v1/molo/speakers/enroll", post_molo_speaker_enroll),
                     web.get("/v1/molo/periodic", get_molo_periodic),
-                    web.post("/v1/molo/periodic/generate", post_molo_periodic_generate)])
+                    web.post("/v1/molo/periodic/generate", post_molo_periodic_generate),
+                    web.get("/v1/molo/reminder_prefs", get_molo_reminder_prefs),
+                    web.post("/v1/molo/reminder_prefs", post_molo_reminder_prefs)])
     log(f"Molo 服务 {VERSION} 启动：0.0.0.0:{PORT}，数据在 {DATA}，转写走 {ASR}（备用 {VOICE}）")
     web.run_app(app, host="0.0.0.0", port=PORT, print=None)
 
