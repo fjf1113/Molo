@@ -1573,7 +1573,7 @@ class Phase1CTests(unittest.TestCase):
             store.upsert_context_mark(
                 mark_id=None, date_str="2099-02-02",
                 start_ms=to_ms(2099, 2, 2, 10, 0), end_ms=to_ms(2099, 2, 2, 11, 0),
-                tag="meeting", title="Q4 硬件续航方案评审", note="张总参会", exclude_from_review=False,
+                tag="meeting", title="Q4 硬件续航方案评审", note="周明参会", exclude_from_review=False,
             )
             store.upsert_context_mark(
                 mark_id=None, date_str="2099-02-02",
@@ -1581,7 +1581,7 @@ class Phase1CTests(unittest.TestCase):
                 tag="entertainment", title="刷短视频", note="", exclude_from_review=True,
             )
             store.upsert_speaker_persona(
-                speaker_id="boss_zhou", display_name="张总", relation="exec_boss",
+                speaker_id="boss_zhou", display_name="周明", relation="exec_boss",
                 persona_note="看重结论先行与数据资产估值", voice_enrolled=True,
             )
 
@@ -1593,8 +1593,8 @@ class Phase1CTests(unittest.TestCase):
                     return 1, "", "429 too many requests: usage limit reached"
                 seen_prompts.append(prompt_text)
                 return 0, json.dumps({
-                    "headline": "完成Q4 续航方案评审",
-                    "highlights": ["向张总汇报跨表方案"],
+                    "headline": "完成 Q4 续航方案评审",
+                    "highlights": ["向周明汇报功耗实测方案"],
                     "tech_and_project": [],
                     "communication_and_org": [],
                     "growth_insights": ["结论先行更高效"],
@@ -1605,7 +1605,7 @@ class Phase1CTests(unittest.TestCase):
                         "insight": "高层关注全局收益",
                         "actionable_rule": "前 30 秒先讲核心结论",
                         "source_key": f"iphone-a:{to_ms(2099,2,2,10,15)}:{to_ms(2099,2,2,10,16)}",
-                        "source_quote": "张总我们先看结论",
+                        "source_quote": "周总我们先看结论",
                     }],
                     "todos": [],
                     "reminder_actions": [],
@@ -1618,7 +1618,7 @@ class Phase1CTests(unittest.TestCase):
                 "segments": [{
                     "start_ms": to_ms(2099, 2, 2, 10, 15), "end_ms": to_ms(2099, 2, 2, 12, 20), "device": "iphone-a",
                     "lines": [
-                        {"t": to_ms(2099, 2, 2, 10, 15), "end_ms": to_ms(2099, 2, 2, 10, 16), "who": "me", "text": "张总我们先看结论", "ver": "1"},
+                        {"t": to_ms(2099, 2, 2, 10, 15), "end_ms": to_ms(2099, 2, 2, 10, 16), "who": "me", "text": "周总我们先看结论", "ver": "1"},
                         {"t": to_ms(2099, 2, 2, 10, 17), "end_ms": to_ms(2099, 2, 2, 10, 18), "who": "boss_zhou", "text": "好的重点讲估值", "ver": "1"},
                         {"t": to_ms(2099, 2, 2, 12, 10), "end_ms": to_ms(2099, 2, 2, 12, 11), "who": "other", "text": "搞笑短视频背景台词不应进复盘", "ver": "1"},
                     ],
@@ -1640,7 +1640,7 @@ class Phase1CTests(unittest.TestCase):
             # Prompt injected meeting mark + speaker persona + mapped speaker name AND excluded entertainment span!
             self.assertTrue(seen_prompts)
             self.assertIn("Q4 硬件续航方案评审", seen_prompts[0])
-            self.assertIn("张总", seen_prompts[0])
+            self.assertIn("周明", seen_prompts[0])
             self.assertIn("看重结论先行", seen_prompts[0])
             self.assertNotIn("搞笑短视频背景台词不应进复盘", seen_prompts[0])
 

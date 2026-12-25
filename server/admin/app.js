@@ -1586,8 +1586,8 @@
     const renderSpeakersSection = () => {
       const personas = speakersData.personas || [];
       const ed = reviewEditingSpeaker;
-      const nameInp = h('input', { class: 'molo-inp', value: ed ? (ed.display_name || '') : '', placeholder: '称呼（如：女朋友、张总、林工）' });
-      const idInp = h('input', { class: 'molo-inp', value: ed ? (ed.speaker_id || '') : '', disabled: !!ed, placeholder: '英文ID（选填，如 gf / boss_zhou）' });
+      const nameInp = h('input', { class: 'molo-inp', value: ed ? (ed.display_name || '') : '', placeholder: '称呼（如：苏晚、周明、林航）' });
+      const idInp = h('input', { class: 'molo-inp', value: ed ? (ed.speaker_id || '') : '', disabled: !!ed, placeholder: '英文ID（选填，如 partner / boss_zhou）' });
       const relSel = h('select', { class: 'molo-inp' }, SPEAKER_RELS.map(([k, l]) => h('option', { value: k, selected: ed ? ed.relation === k : false }, l)));
       const noteInp = h('textarea', { class: 'molo-inp', rows: 2, placeholder: '人物画像：性格特点、沟通偏好、关系背景（如：看重结论先行与数据价值 / 下班累了先共情别讲道理）' }, ed ? (ed.persona_note || '') : '');
       const addBtn = h('button', { class: 'btn molo-act' }, ed ? '保存修改' : '保存人物画像');
