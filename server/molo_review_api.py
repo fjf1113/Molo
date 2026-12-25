@@ -332,7 +332,10 @@ def _sync_get_playbooks() -> dict[str, Any]:
             for r in conn.execute(
                 "select card_id, source_identity, initial_category, display_category, date, topic, "
                 "title, insight, actionable_rule, source_quote, model, status, version, source_changed_note, "
-                "created_ms, decided_ms from playbook_cards order by date desc, created_ms desc"
+                "coalesce(manual_edited, 0) as manual_edited, coalesce(is_principle, 0) as is_principle, "
+                "coalesce(evidence_count, 1) as evidence_count, coalesce(evidence_json, '[]') as evidence_json, "
+                "created_ms, decided_ms from playbook_cards "
+                "order by coalesce(is_principle, 0) desc, coalesce(evidence_count, 1) desc, date desc, created_ms desc"
             ).fetchall()
         ]
     buckets: dict[str, list[dict[str, Any]]] = {
@@ -342,6 +345,16 @@ def _sync_get_playbooks() -> dict[str, Any]:
         "relationship_inbox": [],
     }
     for r in rows:
+        raw_ev = r.pop("evidence_json", "[]")
+        ev_list: list[dict[str, Any]] = []
+        if isinstance(raw_ev, str) and raw_ev.strip():
+            try:
+                parsed_ev = json.loads(raw_ev)
+                if isinstance(parsed_ev, list):
+                    ev_list = [x for x in parsed_ev if isinstance(x, dict)]
+            except ValueError:
+                ev_list = []
+        r["evidence"] = ev_list
         st = r["status"]
         cat = r["display_category"]
         if st == "pending":
@@ -405,6 +418,27 @@ async def handle_get_review(req: web.Request) -> web.Response:
 
 async def handle_get_playbooks(req: web.Request) -> web.Response:
     status, body = await _run_bounded("read", _sync_get_playbooks, timeout_sec=15.0)
+    return web.json_response(body, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+
+async def handle_distill_playbook(req: web.Request) -> web.Response:
+    try:
+        o = await req.json()
+        if not isinstance(o, dict):
+            raise ValueError
+    except Exception:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    cat = str(o.get("category") or "work").strip()
+    if cat not in ("work", "social", "relationship"):
+        return web.json_response({"error": "invalid_category"}, status=400)
+    cat_zh = {"work": "工作经验", "social": "社交秘诀", "relationship": "亲密关系"}[cat]
+    status, body = _spawn_engine_job(
+        "distill_playbook",
+        f"精炼{cat_zh}",
+        ["--distill-playbook", cat],
+        {"category": cat},
+        dedup_key=f"distill_playbook:{cat}",
+    )
     return web.json_response(body, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
 

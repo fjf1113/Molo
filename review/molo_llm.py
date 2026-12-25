@@ -630,11 +630,11 @@ def build_work_prompt(
   "growth_insights": ["以个人长期成长为导向的深度洞察，包括但不限于上述领域（0-5条）"],
   "playbook_cards": [
     {{
-      "category": "work 或 social",
-      "topic": "主题标签",
+      "category": "work 或 social（严控数量：仅 0-2 条真正值得长期复用的高价值规律，日常流水账直接返回空数组 []）",
+      "topic": "所属场景（如：工作推进 / 研发项目 / 客户沟通 / 领导沟通 / 长辈沟通）",
       "title": "简明经验标题",
-      "insight": "可复用的方法论或踩坑教训",
-      "actionable_rule": "下次可直接执行的行动准则",
+      "insight": "一句话提炼踩坑原因或底层逻辑",
+      "actionable_rule": "1-2 句精简且全面的行动准则（覆盖口径/风险/边界/闭环）",
       "source_key": "对应原话 source_key",
       "source_quote": "对应原话摘录"
     }}
@@ -716,11 +716,11 @@ def build_evening_prompt(
   "notable_signal_count": 0,
   "playbook_cards": [
     {{
-      "category": "work 或 social 或 relationship",
-      "topic": "主题标签",
+      "category": "work 或 social 或 relationship（严控数量：仅 0-2 条真正值得长期复用的高价值规律，无新规律直接返回空数组 []）",
+      "topic": "所属场景（如：亲密关系 / 长辈沟通 / 客户沟通 / 领导沟通 / 工作推进）",
       "title": "经验标题",
-      "insight": "核心洞见",
-      "actionable_rule": "下次可执行准则",
+      "insight": "一句话核心洞见",
+      "actionable_rule": "1-2 句精简且全面的可执行准则",
       "source_key": "对应原话 source_key",
       "source_quote": "原话摘录"
     }}
@@ -1636,14 +1636,14 @@ def run_second_opinion_gemini(
             "blind_spots": [str(x).strip() for x in (d.get("blind_spots") or []) if str(x).strip()][:5],
             "better_phrasings": [
                 {
-                    "original": str(p.get("original") or "").strip()[:160],
-                    "suggested": str(p.get("suggested") or "").strip()[:200],
-                    "why": str(p.get("why") or "").strip()[:160],
+                    "original": str(p.get("original") or "").strip()[:500],
+                    "suggested": str(p.get("suggested") or "").strip()[:800],
+                    "why": str(p.get("why") or "").strip()[:600],
                 }
                 for p in (d.get("better_phrasings") or [])
                 if isinstance(p, dict) and (p.get("suggested") or p.get("original"))
             ][:5],
-            "long_term_takeaway": str(d.get("long_term_takeaway") or "").strip()[:300],
+            "long_term_takeaway": str(d.get("long_term_takeaway") or "").strip()[:1500],
             "_provider": "agy-cli",
             "_model": model_name,
             "_based_on_primary_hash": primary_hash,
@@ -1895,6 +1895,186 @@ def run_periodic_review_llm(
                 store.settle_logical_stage_by_id(lres_id, succeeded=True, fence_token=0, lease_owner="")
                 clean_data = _sanitize_periodic_data(res["data"] or {}, list_keys)
                 return {"ok": True, "provider": prov, "model": model, "data": clean_data}
+            store.settle_logical_stage_by_id(lres_id, succeeded=False, fence_token=0, lease_owner="")
+            last_err = res
+        except Exception:
+            store.settle_logical_stage_by_id(lres_id, succeeded=False, fence_token=0, lease_owner="")
+            raise
+    return last_err
+
+
+# ---------- Playbook 两层精炼合并（高密度核心准则 + 历史证据折叠） ----------
+
+PLAYBOOK_DISTILL_DIMENSIONS = """【精炼时重点兼顾的 6 大核心场景维度 + 通用兜底（请根据每条素材自动匹配最契合的维度，做到精简但要素齐全）】
+1. 工作推进：同时兼顾「目标/交付口径 + 前置依赖与风险 + 截止时间与书面确认闭环」；
+2. 研发项目：同时兼顾「实验/工况变量控制 + 证据充分性与边界 + 数据留存复现」；
+3. 客户沟通：同时兼顾「先稳专业立场 + 隔离外部变量与责任边界 + 跨客户案例脱敏 + 止损推进方案」；
+4. 领导沟通：同时兼顾「先给结论与备选方案 + 坦诚资源/风险边界 + 争取认可与向上杠杆」；
+5. 亲密关系：同时兼顾「先接住情绪 + 避开说教与调侃 + 温和表达需求并共商方案」；
+6. 长辈沟通：同时兼顾「尊重面子与节奏 + 听懂关心背后的担忧 + 温和清晰地立边界」；
+7. 通用原则：其余高频跨场景行为铁律（如精力管理、情绪稳控、财务/保密底线）。"""
+
+
+def build_playbook_distill_prompt(
+    category: str,
+    user_profile: str,
+    protected_anchors: list[dict[str, Any]],
+    cards_digest: str,
+) -> str:
+    cat_zh = {"work": "工作经验", "social": "社交秘诀", "relationship": "亲密关系"}.get(category, category)
+    anchor_lines = []
+    for a in protected_anchors:
+        anchor_lines.append(
+            f"- [锚点ID={a['card_id']} | 已人工锁定不可改文案] 标题：{a['title']} | 准则：{a.get('actionable_rule') or a.get('insight')}"
+        )
+    anchor_block = clamp_utf8("\n".join(anchor_lines), 12_000) if anchor_lines else "（无）"
+    return f"""你是 Molo 的「个人行动准则主编」。你的任务是把用户长期积累的「{cat_zh}」碎片卡片，去重、归类、提炼为一套 **常青、精简但全面** 的核心行动准则手册。
+
+【用户背景】
+{user_profile}
+
+{PLAYBOOK_DISTILL_DIMENSIONS}
+
+【严格提炼规则】
+1. **合并去重**：把表达同一类教训、同一类踩坑或同一类沟通模式的卡片合并成 **1 条** 核心准则，目标输出 **5–10 条**（若输入本身极少可输出 2–5 条，绝不拆碎凑数）。
+2. **精简但全面**：每条 `actionable_rule` 控制在 **1–2 句（约 35–80 字）**，一句话说清「什么情境下 → 必须兼顾哪几个关键动作/风险边界 → 怎么做」，做到下次遇到直接照做；`insight` 用 1 句简短说明底层原因或踩坑代价（<= 45 字）。
+3. **强制全覆盖溯源**：输入中每一条待合并卡片的 `card_id` 都应尽量归入某条准则的 `merged_card_ids` 数组中（严禁编造不存在的 `card_id`）。
+4. **严格保护人工锁定锚点**：下方【人工锁定准则】允许你通过填写 `existing_id` 把新的同类碎片卡片挂进去增加印证次数，但服务端会保留用户原始文案；若某条新素材属于该锚点主题，请把它的 `card_id` 放进该锚点的 `merged_card_ids` 中。
+
+【人工锁定准则（只可挂入新证据，不可改写文案）】
+{anchor_block}
+
+【待精炼合并的「{cat_zh}」原始卡片与旧准则】
+{cards_digest}
+
+请严格仅输出单个合法顶层 JSON 对象（不要输出多余解释或 Markdown 代码块）：
+{{
+  "principles": [
+    {{
+      "existing_id": "若对应上方某条人工锁定锚点或已有核心准则填其 card_id，否则留空字符串",
+      "topic": "所属场景维度（如：工作推进 / 研发项目 / 客户沟通 / 领导沟通 / 亲密关系 / 长辈沟通 / 通用原则）",
+      "title": "简明有力的准则标题（6-18字）",
+      "actionable_rule": "1-2 句精简但全面、下次可直接照做的行动铁律（35-80字）",
+      "insight": "1 句底层逻辑或踩坑教训（<=45字）",
+      "merged_card_ids": ["被合并归入本条的所有输入 card_id 列表"]
+    }}
+  ]
+}}
+"""
+
+
+def run_playbook_distill_llm(
+    store: MoloStateStore,
+    cfg: dict[str, Any],
+    *,
+    category: str,
+    protected_anchors: list[dict[str, Any]],
+    source_cards: list[dict[str, Any]],
+    quota_day_key: str,
+    force_mock: bool = False,
+    runner_fn: Optional[Callable[..., tuple[int, str, str]]] = None,
+) -> dict[str, Any]:
+    """用主模型 Codex（单次 1 逻辑配额，支持 Gemini 互备）将同分类碎片经验提炼合并为 5-10 条高密度核心准则。"""
+    if force_mock:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for c in source_cards:
+            key = str(c.get("topic") or "工作推进").strip() or "工作推进"
+            grouped.setdefault(key, []).append(c)
+        principles = []
+        for idx, (topic, items) in enumerate(list(grouped.items())[:8], 1):
+            rep = items[0]
+            principles.append({
+                "existing_id": rep["card_id"] if rep.get("is_principle") else "",
+                "topic": topic[:24],
+                "title": str(rep.get("title") or f"核心准则 {idx}")[:24],
+                "actionable_rule": str(rep.get("actionable_rule") or rep.get("insight") or "先确认目标口径、风险边界与截止时间，再动手推进。")[:120],
+                "insight": str(rep.get("insight") or "高频复现模式沉淀")[:80],
+                "merged_card_ids": [str(x["card_id"]) for x in items],
+            })
+        return {"ok": True, "provider": "mock", "model": "mock-distill", "principles": principles}
+
+    llm_cfg = cfg.get("llm") or {}
+    if llm_cfg.get("allow_paid_api_fallback", False):
+        raise ValueError("allow_paid_api_fallback 必须保持 false")
+    quotas = llm_cfg.get("quotas") or {}
+    user_profile = str(
+        llm_cfg.get("user_profile")
+        or "研发与产品从业者，兼顾多线项目管理与跨部门协同（可在 config.json 中自定义 user_profile）"
+    )
+
+    lines: list[str] = []
+    for c in source_cards:
+        kind_tag = "旧核心准则" if int(c.get("is_principle") or 0) else "原始卡片"
+        ev_n = max(1, int(c.get("evidence_count") or 1))
+        rule_part = f" | 准则：{c.get('actionable_rule')}" if c.get("actionable_rule") else ""
+        quote_part = f" | 原话：{str(c.get('source_quote') or '')[:60]}" if c.get("source_quote") else ""
+        lines.append(
+            f"- [card_id={c['card_id']} | {kind_tag} | {c['date']} | 印证{ev_n}次 | {c.get('topic') or '未分类'}] "
+            f"{c['title']} — 洞见：{c['insight']}{rule_part}{quote_part}"
+        )
+    digest_raw = "\n".join(lines)
+
+    codex_cmd = list(llm_cfg.get("codex_cmd") or [])
+    c_model = str(llm_cfg.get("codex_model") or "gpt-6.3-astra")
+    so_cfg = llm_cfg.get("second_opinion") or {}
+    agy_cmd = list(so_cfg.get("agy_cmd") or [])
+    g_model = str(so_cfg.get("model") or "gemini-4-neon-high")
+
+    c_log_lim = max(1, min(10, int(quotas.get("codex_daily_logical_limit", 5))))
+    c_phys_lim = max(c_log_lim, int(quotas.get("codex_daily_physical_limit", 24)))
+    g_log_lim = max(1, min(10, int(quotas.get("gemini_daily_logical_limit", 5))))
+    g_phys_lim = max(g_log_lim, int(quotas.get("gemini_daily_physical_limit", 16)))
+
+    candidates = [
+        ("codex", codex_cmd, c_model, True, 110_000, int(llm_cfg.get("timeout_sec", 240)), c_log_lim, c_phys_lim),
+    ]
+    if llm_cfg.get("failover_to_gemini", True) and so_cfg.get("enabled", True) and agy_cmd:
+        candidates.append(
+            ("gemini", agy_cmd, g_model, False, 56_000, int(so_cfg.get("timeout_sec", 210)), g_log_lim, g_phys_lim)
+        )
+
+    last_err: dict[str, Any] = {"ok": False, "status": "failed_retryable", "reason": "no_provider"}
+    for prov, cmd, model, use_stdin, max_b, t_sec, log_lim, phys_lim in candidates:
+        if not cmd:
+            continue
+        if runner_fn is None:
+            ok_a, msg_a = verify_subscription_auth(prov, cmd, cfg)
+            if not ok_a:
+                last_err = {"ok": False, "status": "blocked", "reason": msg_a}
+                continue
+        probe_prompt = build_playbook_distill_prompt(category, user_profile, protected_anchors, "")
+        overhead = len(probe_prompt.encode("utf-8")) + 1024
+        trimmed_digest = clamp_utf8(digest_raw, max(4_000, max_b - overhead))
+        prompt = build_playbook_distill_prompt(category, user_profile, protected_anchors, trimmed_digest)
+        in_hash = sha256_short(prompt)
+        stage_tag = f"distill_playbook_{category}"
+        jkey = sha256_short(f"distill|{prov}|{category}|{in_hash}|{PROMPT_VERSION}|{model}", 24)
+        lres = store.reserve_logical_stage(
+            provider=prov, quota_day_key=quota_day_key, date_str=quota_day_key, stage=stage_tag,
+            daily_logical_limit=log_lim, fence_token=0, lease_owner="",
+        )
+        if lres["status"] != "reserved":
+            last_err = {"ok": False, "status": lres["status"], "reason": lres.get("reason", lres["status"])}
+            continue
+        lres_id = lres["res_id"]
+        try:
+            res = _execute_cli_with_job(
+                store=store, provider=prov, job_key=jkey, date_str=quota_day_key, stage=stage_tag,
+                level=0, batch_index=0, input_hash=in_hash, model=model, cmd=cmd,
+                prompt_text=prompt, pass_via_stdin=use_stdin, required_keys=("principles",), list_keys=("principles",),
+                max_total_bytes=max_b, timeout_sec=t_sec, quota_day_key=quota_day_key,
+                daily_logical_limit=log_lim, daily_physical_limit=phys_lim,
+                fence_token=0, lease_owner="", count_quota=True, runner_fn=runner_fn,
+            )
+            if res.get("ok"):
+                raw_pr = (res.get("data") or {}).get("principles") or []
+                clean_pr = [p for p in raw_pr if isinstance(p, dict)]
+                charge_logical = bool(clean_pr) and not bool(res.get("cached"))
+                store.settle_logical_stage_by_id(lres_id, succeeded=charge_logical, fence_token=0, lease_owner="")
+                if clean_pr:
+                    return {"ok": True, "provider": prov, "model": model, "principles": clean_pr}
+                last_err = {"ok": False, "status": "empty_principles", "reason": "empty_principles"}
+                continue
             store.settle_logical_stage_by_id(lres_id, succeeded=False, fence_token=0, lease_owner="")
             last_err = res
         except Exception:

@@ -1910,6 +1910,81 @@ class Phase1CTests(unittest.TestCase):
         self.assertIn("[全天 | 出差 | 地点:上海] 客户评审", ctx)
         self.assertIn("[19:00-20:00 | 看诊] 复查", ctx)
 
+    def test_17_playbook_distill_intake_cap_and_manual_protection(self) -> None:
+        """v1.1.2: Per-stage intake cap (<=3), two-layer distillation with evidence folding, and manual_edited protection."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            out_dir = Path(tmp) / "output"
+            store = MoloStateStore(state_dir)
+            cfg = {"timezone": "Asia/Shanghai", "llm": {"allow_paid_api_fallback": False}, "paths": {"icloud_mirror_dir": ""}}
+            ts = 1_766_700_000_000
+
+            # 1. Insert 4 active work raw cards + 1 manually edited anchor card
+            with store.write_tx() as conn:
+                for i in range(4):
+                    conn.execute(
+                        "insert into playbook_cards("
+                        "card_id, source_identity, initial_category, display_category, date, topic, "
+                        "title, insight, actionable_rule, source_key, source_quote, model, status, "
+                        "version, manual_edited, created_ms"
+                        ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            f"pb-raw-{i}", f"sid-{i}", "work", "work", f"2026-12-2{i+1}", "工作推进",
+                            f"原始经验 {i}", f"踩坑洞见 {i}", f"准则 {i}", f"dev:{i}:1", f"原话 {i}",
+                            "codex", "active", 1, 0, ts + i,
+                        ),
+                    )
+                conn.execute(
+                    "insert into playbook_cards("
+                    "card_id, source_identity, initial_category, display_category, date, topic, "
+                    "title, insight, actionable_rule, source_key, source_quote, model, status, "
+                    "version, manual_edited, is_principle, evidence_count, created_ms"
+                    ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "pb-anchor-1", None, "work", "work", "2026-12-20", "客户沟通",
+                        "人工锁定铁律", "人工原洞见", "人工原准则绝不可改", None, "原始锁定话",
+                        "manual", "active", 2, 1, 1, 1, ts - 100,
+                    ),
+                )
+
+            # 2. Run distillation with mock LLM
+            res = re_mod.distill_playbook_category(
+                store=store, cfg=cfg, output_dir=out_dir,
+                category="work", dry_run=False, force_mock_llm=True,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["cards_merged"], 4)
+            with store.read_tx() as conn:
+                active_rows = [dict(r) for r in conn.execute(
+                    "select * from playbook_cards where display_category='work' and status='active'"
+                ).fetchall()]
+                merged_cnt = conn.execute(
+                    "select count(*) from playbook_cards where display_category='work' and status='merged'"
+                ).fetchone()[0]
+            self.assertEqual(merged_cnt, 4)
+            self.assertEqual(len(active_rows), 2)  # 1 protected anchor + 1 distilled principle
+            anchor_after = next(r for r in active_rows if r["card_id"] == "pb-anchor-1")
+            self.assertEqual(anchor_after["actionable_rule"], "人工原准则绝不可改")
+            pr = next(r for r in active_rows if r["card_id"] != "pb-anchor-1")
+            self.assertEqual(pr["is_principle"], 1)
+            self.assertEqual(pr["evidence_count"], 4)
+            self.assertEqual(len(json.loads(pr["evidence_json"])), 4)
+
+            # 3. Verify intake cap (<=3) and merged card cannot be resurrected by rerun
+            writable = {
+                f"dev:{i}:1": {"text": f"测试原话内容编号{i}号足够长", "hide": False, "draft": False}
+                for i in range(6)
+            }
+            fake_cards = [
+                {"category": "work", "topic": "工作推进", "title": f"标题{i}", "insight": f"洞见{i}",
+                 "actionable_rule": f"准则{i}", "source_key": f"dev:{i}:1", "source_quote": f"测试原话内容编号{i}"}
+                for i in range(6)
+            ]
+            with store.write_tx() as conn:
+                re_mod._upsert_playbook_cards_in_tx(conn, "2026-12-26", fake_cards, writable, "codex", ts + 1000)
+                new_cnt = conn.execute("select count(*) from playbook_cards where date='2026-12-26'").fetchone()[0]
+            self.assertEqual(new_cnt, 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1308,9 +1308,13 @@ def _upsert_playbook_cards_in_tx(
     model_name: str,
     ts: int,
 ) -> list[str]:
-    """P1-09 FIX: 不可变 Playbook 身份 100% 由服务端权威原文锚定（不采用模型自选引用片段），人工决策覆盖重分类！"""
+    """P1-09 FIX: 不可变 Playbook 身份 100% 由服务端权威原文锚定（不采用模型自选引用片段），人工决策覆盖重分类！
+    v1.1.2: 源头限流每阶段最多入库 3 条高价值候选，且已合并（merged）的原始卡片不再被重跑复活。"""
     touched_cats: set[str] = set()
+    accepted_n = 0
     for c in cards:
+        if accepted_n >= 3:
+            break
         if not isinstance(c, dict):
             continue
         title = str(c.get("title") or "").strip()[:100]
@@ -1353,15 +1357,15 @@ def _upsert_playbook_cards_in_tx(
         source_identity = hashlib.sha256(f"{date_str}|{skey}|{real_anchor}".encode("utf-8")).hexdigest()[:20]
         card_id = f"pb-{source_identity[:12]}"
 
-        # Source-level dismissal guard (including refine end_ms shifts on same device:start_ms prefix! P1-09)
+        # Source-level dismissal / merged guard (including refine end_ms shifts on same device:start_ms prefix! P1-09)
         skey_parts = skey.split(":")
         skey_prefix = f"{skey_parts[0]}:{skey_parts[1]}:%" if len(skey_parts) >= 2 else skey
-        dismissed_src = conn.execute(
-            "select 1 from playbook_cards where date=? and status='dismissed' "
+        blocked_src = conn.execute(
+            "select 1 from playbook_cards where date=? and status in ('dismissed', 'merged') "
             "and (source_key=? or source_key like ? or source_identity=?) limit 1",
             (date_str, skey, skey_prefix, source_identity),
         ).fetchone()
-        if dismissed_src is not None:
+        if blocked_src is not None:
             continue
 
         existing = conn.execute(
@@ -1369,7 +1373,7 @@ def _upsert_playbook_cards_in_tx(
             (source_identity,),
         ).fetchone()
         if existing is not None:
-            if existing["status"] in ("approved", "dismissed"):
+            if existing["status"] in ("approved", "dismissed", "merged"):
                 continue
             if int(existing["manual_edited"] or 0):
                 # Preserve user's manual edits; only note source change if needed
@@ -1395,6 +1399,7 @@ def _upsert_playbook_cards_in_tx(
                 ),
             )
             touched_cats.add(display_cat)
+        accepted_n += 1
     return sorted(touched_cats)
 
 
@@ -1925,11 +1930,28 @@ def render_playbook_markdown(category: str, cards: list[dict[str, Any]], tz: dt.
         lines.append("（暂无沉淀条目）\n")
         return "\n".join(lines)
     for c in cards:
-        lines.append(f"## {c['title']}（{c['date']}{' · ' + c['topic'] if c.get('topic') else ''}）")
-        lines.append(f"- **洞见**：{c['insight']}")
+        ev_n = max(1, int(c.get("evidence_count") or 1))
+        badge = f" · 已印证 {ev_n} 次" if (int(c.get("is_principle") or 0) or ev_n > 1) else ""
+        lines.append(f"## {c['title']}（{c['date']}{' · ' + c['topic'] if c.get('topic') else ''}{badge}）")
         if c.get("actionable_rule"):
-            lines.append(f"- **可执行准则**：{c['actionable_rule']}")
-        if c.get("source_quote"):
+            lines.append(f"- **核心准则**：{c['actionable_rule']}")
+        if c.get("insight"):
+            lines.append(f"- **底层洞见**：{c['insight']}")
+        ev_list: list[dict[str, Any]] = []
+        raw_ev = c.get("evidence_json")
+        if isinstance(raw_ev, str) and raw_ev.strip():
+            try:
+                parsed_ev = json.loads(raw_ev)
+                if isinstance(parsed_ev, list):
+                    ev_list = [x for x in parsed_ev if isinstance(x, dict)]
+            except ValueError:
+                ev_list = []
+        if ev_list:
+            lines.append(f"- **历史印证案例（{len(ev_list)} 条）**：")
+            for ev in ev_list[:10]:
+                q_part = f" — 「{ev.get('source_quote')}」" if ev.get("source_quote") else ""
+                lines.append(f"  - `{ev.get('date', '')}` {ev.get('title', '')}{q_part}")
+        elif c.get("source_quote"):
             lines.append(f"- **依据原话**：「{c['source_quote']}」")
         if c.get("source_changed_note"):
             lines.append("- _注：来源转写曾有修订_")
@@ -3409,12 +3431,339 @@ def run_periodic_review(
     }
 
 
+def _collect_card_evidence(card: dict[str, Any]) -> list[dict[str, Any]]:
+    """展开某张卡片（无论是旧核心准则还是原始卡片）背后的全部原始证据，确保多次滚动精炼零丢失。"""
+    raw_ev = card.get("evidence_json")
+    if isinstance(raw_ev, str) and raw_ev.strip():
+        try:
+            parsed = json.loads(raw_ev)
+            if isinstance(parsed, list) and parsed:
+                return [x for x in parsed if isinstance(x, dict) and x.get("card_id")]
+        except ValueError:
+            pass
+    return [{
+        "card_id": str(card["card_id"]),
+        "date": str(card.get("date") or ""),
+        "title": str(card.get("title") or "")[:80],
+        "source_quote": str(card.get("source_quote") or "")[:180],
+        "insight": str(card.get("insight") or "")[:180],
+    }]
+
+
+def distill_playbook_category(
+    *,
+    store: MoloStateStore,
+    cfg: dict[str, Any],
+    output_dir: Path,
+    category: str,
+    dry_run: bool = False,
+    force_mock_llm: bool = False,
+    llm_runner_fn: Optional[Any] = None,
+) -> dict[str, Any]:
+    """将指定分类（work / social / relationship）的碎片经验提炼合并为 5-10 条高密度核心准则，原卡以 merged 状态折叠保留。"""
+    if category not in ("work", "social", "relationship"):
+        raise ValueError("invalid_playbook_category")
+    tz = tz_from_cfg(cfg)
+    today_str = dt.datetime.now(tz).date().isoformat()
+    active_status = "approved" if category == "relationship" else "active"
+
+    lock_path = store.db_path.parent / f".distill_playbook_{category}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            with store.read_tx() as conn:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "select card_id, source_identity, initial_category, display_category, date, topic, "
+                        "title, insight, actionable_rule, source_key, source_quote, model, status, version, "
+                        "manual_edited, is_principle, evidence_count, evidence_json, created_ms, decided_ms "
+                        "from playbook_cards where display_category=? and status=? "
+                        "order by coalesce(is_principle,0) desc, date desc, created_ms desc",
+                        (category, active_status),
+                    ).fetchall()
+                ]
+            if len(rows) < 2:
+                return {
+                    "ok": True,
+                    "category": category,
+                    "skipped": "too_few_cards",
+                    "before_count": len(rows),
+                    "after_count": len(rows),
+                }
+
+            by_id = {str(r["card_id"]): r for r in rows}
+            protected_anchors = [r for r in rows if int(r.get("manual_edited") or 0) == 1]
+            protected_ids = {str(r["card_id"]) for r in protected_anchors}
+            editable_cards = [r for r in rows if str(r["card_id"]) not in protected_ids]
+
+            if not editable_cards:
+                return {
+                    "ok": True,
+                    "category": category,
+                    "skipped": "all_manual_protected",
+                    "before_count": len(rows),
+                    "after_count": len(rows),
+                }
+
+            llm_res = molo_llm.run_playbook_distill_llm(
+                store=store,
+                cfg=cfg,
+                category=category,
+                protected_anchors=protected_anchors,
+                source_cards=editable_cards,
+                quota_day_key=today_str,
+                force_mock=force_mock_llm,
+                runner_fn=llm_runner_fn,
+            )
+            if not llm_res.get("ok"):
+                return {
+                    "ok": False,
+                    "category": category,
+                    "status": llm_res.get("status", "failed_retryable"),
+                    "error": llm_res.get("reason") or llm_res.get("status") or "distill_failed",
+                }
+
+            raw_principles = llm_res.get("principles") or []
+            if not raw_principles:
+                return {"ok": False, "category": category, "status": "empty_principles", "error": "AI 未输出有效准则"}
+
+            ts = now_ms()
+            model_name = str(llm_res.get("model") or "codex")
+            consumed_editable: set[str] = set()
+            anchor_attached: dict[str, list[str]] = {}
+            planned_principles: list[dict[str, Any]] = []
+
+            for p in raw_principles[:12]:
+                ex_id = str(p.get("existing_id") or "").strip()
+                m_ids = [
+                    str(x).strip()
+                    for x in (p.get("merged_card_ids") or [])
+                    if isinstance(x, (str, int)) and str(x).strip() in by_id
+                ]
+                uniq_m_ids: list[str] = []
+                for mid in m_ids:
+                    if mid in protected_ids and mid != ex_id:
+                        continue
+                    if mid not in uniq_m_ids:
+                        uniq_m_ids.append(mid)
+                claimed_here = [mid for mid in uniq_m_ids if mid not in consumed_editable or mid == ex_id]
+                if ex_id in protected_ids:
+                    new_attached = [mid for mid in claimed_here if mid != ex_id and mid not in consumed_editable]
+                    if not new_attached:
+                        continue
+                    consumed_editable.update(new_attached)
+                    anchor_attached.setdefault(ex_id, []).extend(new_attached)
+                    continue
+
+                editable_claimed = [mid for mid in claimed_here if mid not in consumed_editable and mid not in protected_ids]
+                if ex_id in by_id and ex_id not in protected_ids and ex_id not in editable_claimed and ex_id not in consumed_editable:
+                    editable_claimed.insert(0, ex_id)
+                if not editable_claimed:
+                    continue
+
+                title = str(p.get("title") or "").strip()[:80]
+                rule = str(p.get("actionable_rule") or "").strip()[:300]
+                insight = str(p.get("insight") or rule).strip()[:400]
+                topic = str(p.get("topic") or "").strip()[:40]
+                if not title or not (rule or insight):
+                    continue
+
+                consumed_editable.update(editable_claimed)
+                reuse_id = ex_id if (ex_id in editable_claimed and int(by_id[ex_id].get("is_principle") or 0) == 1) else None
+                new_id = reuse_id or f"pr-{molo_llm.sha256_short(f'{category}|{title}|{ts}|{len(planned_principles)}', 10)}"
+                planned_principles.append({
+                    "card_id": new_id,
+                    "reuse_id": reuse_id,
+                    "topic": topic,
+                    "title": title,
+                    "insight": insight,
+                    "actionable_rule": rule,
+                    "claimed": editable_claimed,
+                })
+
+            if not anchor_attached and not planned_principles:
+                return {"ok": False, "category": category, "status": "no_valid_merges", "error": "精炼结果未匹配到有效卡片"}
+
+            applied_ops = 0
+            merged_total = 0
+            inserted_new = 0
+            if not dry_run:
+                with store.write_tx() as conn:
+                    # Re-read live rows inside the commit tx so concurrent edits/deletions during LLM run are NEVER overwritten!
+                    live_rows = {
+                        str(r["card_id"]): dict(r)
+                        for r in conn.execute(
+                            "select card_id, date, title, insight, actionable_rule, source_quote, status, version, "
+                            "coalesce(manual_edited, 0) as manual_edited, coalesce(is_principle, 0) as is_principle, "
+                            "coalesce(evidence_count, 1) as evidence_count, coalesce(evidence_json, '[]') as evidence_json "
+                            "from playbook_cards where display_category=?",
+                            (category,),
+                        ).fetchall()
+                    }
+
+                    def _is_unchanged_editable(mid: str) -> bool:
+                        snap = by_id.get(mid)
+                        cur = live_rows.get(mid)
+                        if not snap or not cur:
+                            return False
+                        return (
+                            cur["status"] == active_status
+                            and int(cur["manual_edited"] or 0) == 0
+                            and int(cur["version"]) == int(snap["version"])
+                        )
+
+                    # 1. Attach accumulated evidence to protected manual anchors (preserving user text 100%)
+                    for a_id, attached_ids in anchor_attached.items():
+                        cur_anchor = live_rows.get(a_id)
+                        if not cur_anchor or cur_anchor["status"] != active_status:
+                            continue
+                        valid_new = [mid for mid in attached_ids if _is_unchanged_editable(mid)]
+                        if not valid_new:
+                            continue
+                        ev_map: dict[str, dict[str, Any]] = {}
+                        prior_cnt = max(1, int(cur_anchor.get("evidence_count") or 1))
+                        anchor_evs = _collect_card_evidence(cur_anchor)
+                        for ev in anchor_evs:
+                            ev_map[str(ev["card_id"])] = ev
+                        added_ev_n = 0
+                        for mid in valid_new:
+                            src_c = live_rows[mid]
+                            src_evs = _collect_card_evidence(src_c)
+                            before_n = len(ev_map)
+                            for ev in src_evs:
+                                ev_map[str(ev["card_id"])] = ev
+                            added_ev_n += max(len(ev_map) - before_n, int(src_c.get("evidence_count") or 1) - len(src_evs))
+                            conn.execute(
+                                "update playbook_cards set status='merged', version=version+1 where card_id=? and status=? and version=?",
+                                (mid, active_status, int(src_c["version"])),
+                            )
+                            merged_total += 1
+                        ev_cnt = max(len(ev_map), prior_cnt + max(1, added_ev_n))
+                        ev_list = sorted(ev_map.values(), key=lambda x: str(x.get("date") or ""), reverse=True)[:40]
+                        conn.execute(
+                            "update playbook_cards set is_principle=1, evidence_count=?, evidence_json=?, "
+                            "version=version+1 where card_id=?",
+                            (ev_cnt, json.dumps(ev_list, ensure_ascii=False), a_id),
+                        )
+                        applied_ops += 1
+
+                    # 2. Upsert distilled core principles from still-unchanged editable cards
+                    for op in planned_principles:
+                        valid_claimed = [mid for mid in op["claimed"] if _is_unchanged_editable(mid)]
+                        if not valid_claimed:
+                            continue
+                        reuse_id = op["reuse_id"] if op["reuse_id"] in valid_claimed else None
+                        ev_map = {}
+                        dates_seen: list[str] = []
+                        extra_count_overflow = 0
+                        for mid in valid_claimed:
+                            src_c = live_rows[mid]
+                            if src_c.get("date"):
+                                dates_seen.append(str(src_c["date"]))
+                            src_evs = _collect_card_evidence(src_c)
+                            extra_count_overflow += max(0, int(src_c.get("evidence_count") or 1) - len(src_evs))
+                            for ev in src_evs:
+                                ev_map[str(ev["card_id"])] = ev
+                                if ev.get("date"):
+                                    dates_seen.append(str(ev["date"]))
+                        latest_date = max(dates_seen) if dates_seen else today_str
+                        ev_cnt = max(1, len(ev_map) + extra_count_overflow)
+                        ev_list = sorted(ev_map.values(), key=lambda x: str(x.get("date") or ""), reverse=True)[:40]
+                        ev_json = json.dumps(ev_list, ensure_ascii=False)
+                        rep_quote = str(ev_list[0].get("source_quote") or "")[:240] if ev_list else ""
+                        for mid in valid_claimed:
+                            if mid == reuse_id:
+                                continue
+                            src_c = live_rows[mid]
+                            conn.execute(
+                                "update playbook_cards set status='merged', version=version+1 where card_id=? and status=? and version=?",
+                                (mid, active_status, int(src_c["version"])),
+                            )
+                            merged_total += 1
+                        if reuse_id:
+                            conn.execute(
+                                "update playbook_cards set date=?, topic=?, title=?, insight=?, actionable_rule=?, "
+                                "source_quote=?, model=?, is_principle=1, evidence_count=?, evidence_json=?, "
+                                "version=version+1, decided_ms=? where card_id=?",
+                                (
+                                    latest_date, op["topic"], op["title"], op["insight"], op["actionable_rule"],
+                                    rep_quote, model_name, ev_cnt, ev_json, ts, reuse_id,
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                "insert into playbook_cards("
+                                "card_id, source_identity, initial_category, display_category, date, topic, "
+                                "title, insight, actionable_rule, source_key, source_quote, model, status, "
+                                "version, source_changed_note, manual_edited, is_principle, evidence_count, "
+                                "evidence_json, created_ms, decided_ms"
+                                ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (
+                                    op["card_id"], None, category, category, latest_date, op["topic"],
+                                    op["title"], op["insight"], op["actionable_rule"], None, rep_quote,
+                                    model_name, active_status, 1, 0, 0, 1, ev_cnt, ev_json, ts, ts,
+                                ),
+                            )
+                            inserted_new += 1
+                        applied_ops += 1
+
+                    if applied_ops > 0:
+                        rel_p = f"playbook/{category}.md"
+                        store.bump_outbox_in_tx(conn, f"mirror:{rel_p}", "mirror", rel_path=rel_p)
+
+                if applied_ops == 0:
+                    return {"ok": False, "category": category, "status": "concurrent_modified", "error": "精炼期间卡片已被修改或删除，请重试"}
+
+                # Serialize local & iCloud playbook markdown publication under _publish_lock (P1-10)
+                with _publish_lock(store.state_dir):
+                    with store.read_tx() as conn:
+                        cur_cards = [
+                            dict(r)
+                            for r in conn.execute(
+                                "select * from playbook_cards where display_category=? and status=? "
+                                "order by coalesce(is_principle,0) desc, coalesce(evidence_count,1) desc, date desc, created_ms desc",
+                                (category, active_status),
+                            ).fetchall()
+                        ]
+                        ob = conn.execute("select desired_revision from delivery_outbox where target_key=?", (f"mirror:playbook/{category}.md",)).fetchone()
+                        snap_rev = int(ob["desired_revision"]) if ob else None
+                    md_text = render_playbook_markdown(category, cur_cards, tz)
+                    md_path = output_dir / "playbook" / f"{category}.md"
+                    md_path.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_text(md_path, md_text)
+                    _record_local_rendered(store, f"playbook/{category}.md", md_text, snap_rev, dry_run=False)
+                flush_delivery_outbox(store, cfg, output_dir, dry_run=False)
+            else:
+                applied_ops = len(anchor_attached) + len(planned_principles)
+                merged_total = sum(len(v) for v in anchor_attached.values()) + sum(
+                    len([m for m in op["claimed"] if m != op["reuse_id"]]) for op in planned_principles
+                )
+                inserted_new = sum(1 for op in planned_principles if not op["reuse_id"])
+
+            after_cnt = len(rows) - merged_total + inserted_new
+            return {
+                "ok": True,
+                "category": category,
+                "provider": llm_res.get("provider"),
+                "model": model_name,
+                "before_count": len(rows),
+                "after_count": after_cnt,
+                "principles_updated": applied_ops,
+                "cards_merged": merged_total,
+            }
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Molo Phase 1B/1C 两段式双模型复盘与 07:30 Apple 提醒引擎")
     parser.add_argument("--config", help="配置文件路径（默认 scripts/config.json）")
     parser.add_argument("--date", help="要复盘的日期 YYYY-MM-DD（默认今天）")
     parser.add_argument("--stage", default="both", choices=("both", "work_base", "evening_base", "late_delta", "correction_delta"))
     parser.add_argument("--period", choices=("weekly", "monthly", "yearly", "custom"), help="生成周报、月报、年报或自定义区间专项复盘")
+    parser.add_argument("--distill-playbook", choices=("work", "social", "relationship"), help="AI 精炼合并指定分类经验库")
     parser.add_argument("--start-date", help="自定义区间开始日期 YYYY-MM-DD（仅 --period custom）")
     parser.add_argument("--end-date", help="自定义区间结束日期 YYYY-MM-DD（仅 --period custom）")
     parser.add_argument("--topic", default="", help="自定义区间聚焦主题（选填，仅 --period custom）")
@@ -3447,6 +3796,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     raw_output = os.path.expanduser(str((cfg.get("paths") or {}).get("output_dir", "output")))
     state_dir = Path(raw_state).resolve() if os.path.isabs(raw_state) else (cfg_path.parent / raw_state).resolve()
     output_dir = Path(raw_output).resolve() if os.path.isabs(raw_output) else (cfg_path.parent / raw_output).resolve()
+
+    if args.distill_playbook:
+        store_dir = (state_dir / "dry_run") if args.dry_run else state_dir
+        store = MoloStateStore(store_dir)
+        res = distill_playbook_category(
+            store=store, cfg=cfg, output_dir=output_dir,
+            category=args.distill_playbook, dry_run=args.dry_run, force_mock_llm=args.mock_llm,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
 
     if args.period:
         store_dir = (state_dir / "dry_run") if args.dry_run else state_dir

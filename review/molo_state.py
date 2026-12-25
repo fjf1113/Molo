@@ -422,6 +422,9 @@ class MoloStateStore:
                 ("api_idempotency", "op_token text not null default ''"),
                 ("api_idempotency", "updated_ms integer not null default 0"),
                 ("playbook_cards", "manual_edited integer not null default 0"),
+                ("playbook_cards", "is_principle integer not null default 0"),
+                ("playbook_cards", "evidence_count integer not null default 1"),
+                ("playbook_cards", "evidence_json text not null default '[]'"),
                 ("context_marks", "location text not null default ''"),
             )
             for tbl, col_def in migrations:

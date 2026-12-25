@@ -148,6 +148,15 @@ struct MoloReviewDetailResp: Codable {
     let speaker_personas: [MoloSpeakerPersona]?
 }
 
+struct MoloPlaybookEvidence: Codable, Identifiable {
+    let card_id: String
+    let date: String
+    let title: String
+    let source_quote: String?
+    let insight: String?
+    var id: String { "\(card_id)_\(date)" }
+}
+
 struct MoloPlaybookCard: Codable, Identifiable {
     let card_id: String
     let display_category: String
@@ -159,7 +168,13 @@ struct MoloPlaybookCard: Codable, Identifiable {
     let source_quote: String?
     let status: String
     let version: Int
+    let manual_edited: Int?
+    let is_principle: Int?
+    let evidence_count: Int?
+    let evidence: [MoloPlaybookEvidence]?
     var id: String { card_id }
+    var isPrincipleCard: Bool { (is_principle ?? 0) != 0 }
+    var confirmCount: Int { max(1, evidence_count ?? max(1, evidence?.count ?? 1)) }
 }
 
 struct MoloPlaybookBuckets: Codable {
