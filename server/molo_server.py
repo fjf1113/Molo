@@ -2133,7 +2133,55 @@ create index if not exists cal_a on cal(a_ms);
 db.commit()
 HEALTH_KINDS = ("sleep", "workout", "noise", "temp", "sun", "spo2")
 SLEEP_STAGE = {0: "在床上", 1: "睡着", 2: "醒着", 3: "核心", 4: "深睡", 5: "快速眼动"}
+_SLEEP_STAGE_ALIASES = {
+    "inbed": 0, "在床上": 0, "卧床": 0,
+    "asleep": 1, "asleepunspecified": 1, "睡着": 1, "睡眠": 1, "已入睡": 1, "睡眠中": 1,
+    "awake": 2, "醒着": 2, "清醒": 2,
+    "asleepcore": 3, "core": 3, "核心": 3, "核心睡眠": 3, "浅睡": 3,
+    "asleepdeep": 4, "deep": 4, "深睡": 4, "深度睡眠": 4,
+    "asleeprem": 5, "rem": 5, "快速眼动": 5, "快速眼动睡眠": 5,
+}
 PHONE_KINDS = ("wifi", "conn", "pendant")              # pendant（0.14.2）：吊坠连上 / 断开（带断开前的信号、苹果给的原因）和每次电量
+
+
+def _parse_ts_ms(raw):
+    """接受 13 位毫秒、10 位秒或 ISO-8601 时间字符串（方便 iOS 快捷指令直传原生日期，无需手算时间戳）。"""
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError("ts")
+    if isinstance(raw, int):
+        return raw * 1000 if 1_000_000_000 <= raw < 10_000_000_000 else raw
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            raise ValueError("ts")
+        return int(round(raw * 1000)) if 1_000_000_000 <= raw < 10_000_000_000 else int(raw)
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            raise ValueError("ts")
+        if re.fullmatch(r"\d+(?:\.\d+)?", s):
+            if "." in s:
+                fv = float(s)
+                if not math.isfinite(fv):
+                    raise ValueError("ts")
+                return int(round(fv * 1000)) if 1_000_000_000 <= fv < 10_000_000_000 else int(fv)
+            iv = int(s)
+            return iv * 1000 if 1_000_000_000 <= iv < 10_000_000_000 else iv
+        dt_obj = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt_obj.tzinfo is None:
+            dt_obj = dt_obj.astimezone()
+        return int(round(dt_obj.timestamp() * 1000))
+    raise ValueError("ts")
+
+
+def _normalize_shortcut_samples(raw_samples, is_shortcut: bool):
+    if is_shortcut:
+        if raw_samples in (None, ""):
+            return []
+        if isinstance(raw_samples, dict):
+            return [raw_samples]
+    if not isinstance(raw_samples, list):
+        raise ValueError("samples")
+    return raw_samples
 
 
 def ai_conf():
@@ -2154,9 +2202,9 @@ async def post_health(req: web.Request):
         return web.json_response({"error": "payload_too_large"}, status=413)
     try:
         o = json.loads(body)
-        samples = o["samples"]
-        if not isinstance(samples, list):
-            raise ValueError("samples")
+        if not isinstance(o, dict) or "samples" not in o:
+            raise ValueError("body")
+        samples = _normalize_shortcut_samples(o["samples"], is_shortcut)
         if is_shortcut and len(samples) > HEALTH_SHORTCUT_MAX_SAMPLES:
             return web.json_response({"error": "too_many_samples"}, status=400)
         dev_id = req.get("device_id")
@@ -2169,14 +2217,19 @@ async def post_health(req: web.Request):
             kind = x["kind"]
             if kind not in HEALTH_KINDS:
                 raise ValueError("kind")
-            t_ms = int(x["t"])
-            end_ms = int(x.get("end") or t_ms)
+            t_ms = _parse_ts_ms(x["t"]) if is_shortcut else int(x["t"])
+            raw_end = x.get("end")
+            end_ms = (_parse_ts_ms(raw_end) if is_shortcut else int(raw_end)) if raw_end not in (None, "") else t_ms
             if is_shortcut and (t_ms < HEALTH_TS_MIN_MS or t_ms > HEALTH_TS_MAX_MS or end_ms < t_ms or end_ms > HEALTH_TS_MAX_MS):
                 raise ValueError("ts")
             v, sx = x.get("v"), x.get("s")
             if isinstance(v, bool):
                 raise ValueError("val")
-            fv = None if v is None else float(v)
+            if is_shortcut and kind == "sleep" and isinstance(v, str):
+                mapped = _SLEEP_STAGE_ALIASES.get(re.sub(r"[\s_-]+", "", v.strip().lower()))
+                fv = float(mapped) if mapped is not None else float(v.strip())
+            else:
+                fv = None if v in (None, "") else float(v)
             if fv is not None and not math.isfinite(fv):
                 raise ValueError("val")
             if is_shortcut:
@@ -2189,7 +2242,11 @@ async def post_health(req: web.Request):
                     if fv is not None and fv < 0:
                         raise ValueError("workout_val")
                 elif kind == "spo2":
-                    if fv is None or not (50.0 <= fv <= 100.0):
+                    if fv is None:
+                        raise ValueError("spo2_range")
+                    if 0.5 <= fv <= 1.0:
+                        fv = round(fv * 100.0, 2)
+                    if not (50.0 <= fv <= 100.0):
                         raise ValueError("spo2_range")
                 elif kind == "temp":
                     if fv is None or not (25.0 <= fv <= 45.0):
@@ -2204,7 +2261,7 @@ async def post_health(req: web.Request):
                          json.dumps(sx, ensure_ascii=False) if isinstance(sx, (dict, list)) else sx,
                          forced_src if forced_src is not None else str(x.get("src") or "")))
         db.executemany("insert or replace into health values(?,?,?,?,?,?,?)", rows)
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, OverflowError):
         db.rollback()
         return web.json_response({"error": "格式不对"}, status=400)
     keep_raw("health", device, body, len(rows))
@@ -2226,7 +2283,7 @@ async def post_phone(req: web.Request):
             sx = x.get("s")
             rows.append((device, x["kind"], int(x["t"]), json.dumps(sx, ensure_ascii=False) if isinstance(sx, (dict, list)) else str(sx or "")))
         db.executemany("insert or replace into phone values(?,?,?,?)", rows)
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, OverflowError):
         db.rollback()
         return web.json_response({"error": "格式不对"}, status=400)
     keep_raw("phone", device, body, len(rows))
@@ -2250,7 +2307,7 @@ async def post_calendar(req: web.Request):
                     for e in sn["events"]]
             db.executemany("insert or replace into cal values(?,?,?,?,?,?,?,?,?)", rows)
             n += len(rows)
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, OverflowError):
         db.rollback()
         return web.json_response({"error": "格式不对"}, status=400)
     keep_raw("calendar", device, body, n)
@@ -3389,12 +3446,18 @@ def put_track(device, pts):
 def put_hr(samples, *, forced_src=None, allow_legacy_delete=True, strict_bounds=False):
     rows = []
     for x in samples:
+        if not isinstance(x, dict):
+            raise ValueError("sample")
         k = x.get("kind", "hr")
         if k not in ("hr", "hrv"):
             raise ValueError("kind")
-        t_ms = int(x["t"])
-        end_ms = int(x.get("end") or t_ms)
-        fv = float(x["v"])
+        t_ms = _parse_ts_ms(x["t"]) if strict_bounds else int(x["t"])
+        raw_end = x.get("end")
+        end_ms = (_parse_ts_ms(raw_end) if strict_bounds else int(raw_end)) if raw_end not in (None, "") else t_ms
+        raw_v = x["v"]
+        if isinstance(raw_v, bool):
+            raise ValueError("val")
+        fv = float(raw_v)
         if not math.isfinite(fv):
             raise ValueError("val")
         if strict_bounds:
@@ -3418,7 +3481,7 @@ async def post_track(req: web.Request):
         o = json.loads(body)
         device = str(o.get("device") or "phone")
         n = put_track(device, o["points"])
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, OverflowError):
         db.rollback()
         return web.json_response({"error": "格式不对"}, status=400)
     keep_raw("track", device, body, n)
@@ -3439,7 +3502,7 @@ async def post_motion(req: web.Request):
         device = str(o.get("device") or "phone")
         rows = [(device, int(e["t"]), e["kind"] if e["kind"] in MOTION_KINDS else "unknown", int(e.get("conf") or 0)) for e in o["events"]]
         db.executemany("insert or replace into motion values(?,?,?,?)", rows)
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, OverflowError):
         db.rollback()
         return web.json_response({"error": "格式不对"}, status=400)
     keep_raw("motion", device, body, len(rows))
@@ -3497,9 +3560,9 @@ async def post_hr(req: web.Request):
         return web.json_response({"error": "payload_too_large"}, status=413)
     try:
         o = json.loads(body)
-        samples = o["samples"]
-        if not isinstance(samples, list):
-            raise ValueError("samples")
+        if not isinstance(o, dict) or "samples" not in o:
+            raise ValueError("body")
+        samples = _normalize_shortcut_samples(o["samples"], is_shortcut)
         if is_shortcut and len(samples) > HEALTH_SHORTCUT_MAX_SAMPLES:
             return web.json_response({"error": "too_many_samples"}, status=400)
         dev_id = req.get("device_id")
@@ -3510,7 +3573,7 @@ async def post_hr(req: web.Request):
             allow_legacy_delete=not is_shortcut,
             strict_bounds=is_shortcut,
         )
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, OverflowError):
         db.rollback()
         return web.json_response({"error": "格式不对"}, status=400)
     keep_raw("hr", device, body, n)
@@ -3554,7 +3617,7 @@ async def post_context(req: web.Request):
         o = json.loads(body)
         n = put_track("legacy", o.get("loc", []))
         m = put_hr([{"kind": "hr", "t": x["t"], "v": x["bpm"]} for x in o.get("hr", [])] + [{"kind": "hrv", "t": x["t"], "v": x["ms"]} for x in o.get("hrv", [])])
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, OverflowError):
         db.rollback()
         return web.json_response({"error": "格式不对"}, status=400)
     if n:
