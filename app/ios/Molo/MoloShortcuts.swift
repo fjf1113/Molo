@@ -67,27 +67,29 @@ enum MoloShortcutTagOption: String, AppEnum {
     case entertainment
     case custom
 
-    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Molo 场景标签"
+    static var typeDisplayRepresentation: TypeDisplayRepresentation { "Molo 场景标签" }
 
-    static let caseDisplayRepresentations: [MoloShortcutTagOption: DisplayRepresentation] = [
-        .workout: "健身 / 运动",
-        .meeting: "开会 / 评审",
-        .oneOnOne: "1对1 沟通 / 汇报",
-        .overtime: "加班",
-        .businessTrip: "出差",
-        .relationship: "亲密关系 / 深聊",
-        .social: "社交 / 饭局",
-        .vacation: "休假",
-        .idea: "灵感 / 备忘",
-        .entertainment: "娱乐 / 刷视频（过滤）",
-        .custom: "自定义标签",
-    ]
+    static var caseDisplayRepresentations: [MoloShortcutTagOption: DisplayRepresentation] {
+        [
+            .workout: "健身 / 运动",
+            .meeting: "开会 / 评审",
+            .oneOnOne: "1对1 沟通 / 汇报",
+            .overtime: "加班",
+            .businessTrip: "出差",
+            .relationship: "亲密关系 / 深聊",
+            .social: "社交 / 饭局",
+            .vacation: "休假",
+            .idea: "灵感 / 备忘",
+            .entertainment: "娱乐 / 刷视频（过滤）",
+            .custom: "自定义标签",
+        ]
+    }
 }
 
 struct MoloStartWorkoutIntent: AppIntent {
-    static let title: LocalizedStringResource = "开始 Molo 健身计时"
-    static let description = IntentDescription("配合「Apple Watch 体能训练开始时」个人自动化使用：静默记下开始时间，结束训练时自动生成精准时间段标记。")
-    static let openAppWhenRun: Bool = false
+    static var title: LocalizedStringResource { "开始 Molo 健身计时" }
+    static var description: IntentDescription { IntentDescription("配合「Apple Watch 体能训练开始时」个人自动化使用：静默记下开始时间，结束训练时自动生成精准时间段标记。") }
+    static var openAppWhenRun: Bool { false }
 
     @Parameter(title: "训练名称", default: "健身")
     var workoutName: String
@@ -112,9 +114,9 @@ struct MoloStartWorkoutIntent: AppIntent {
 }
 
 struct MoloFinishWorkoutIntent: AppIntent {
-    static let title: LocalizedStringResource = "结束并记录 Molo 健身"
-    static let description = IntentDescription("配合「Apple Watch 体能训练结束时」个人自动化使用：离线先落盘手机队列，连上家里 Wi-Fi 自动同步 M1 复盘。")
-    static let openAppWhenRun: Bool = false
+    static var title: LocalizedStringResource { "结束并记录 Molo 健身" }
+    static var description: IntentDescription { IntentDescription("配合「Apple Watch 体能训练结束时」个人自动化使用：离线先落盘手机队列，连上家里 Wi-Fi 自动同步 M1 复盘。") }
+    static var openAppWhenRun: Bool { false }
 
     @Parameter(title: "训练名称（留空沿用开始时名称）", default: "")
     var workoutName: String
@@ -151,18 +153,16 @@ struct MoloFinishWorkoutIntent: AppIntent {
             (date: seg.date, startMs: seg.startMs, endMs: Optional(seg.endMs), tag: "workout", location: loc, title: title, note: noteText, exclude: false)
         }
 
-        let synced = await MainActor.run {
-            MoloMarkQueue.shared
-        }.enqueueForShortcutBatch(batch)
+        let synced = await MoloMarkQueue.shared.enqueueForShortcutBatch(batch)
         let stateMsg = synced ? "已同步到 M1" : "已存手机离线队列，回家自动同步"
         return .result(dialog: "Molo 已记录「\(title)」（\(durMin) 分钟），\(stateMsg)。")
     }
 }
 
 struct MoloAddSceneMarkIntent: AppIntent {
-    static let title: LocalizedStringResource = "添加 Molo 场景标记"
-    static let description = IntentDescription("快速往 Molo 添加一条场景标记或快捷打点（支持离线排队，回家自动同步 M1）。")
-    static let openAppWhenRun: Bool = false
+    static var title: LocalizedStringResource { "添加 Molo 场景标记" }
+    static var description: IntentDescription { IntentDescription("快速往 Molo 添加一条场景标记或快捷打点（支持离线排队，回家自动同步 M1）。") }
+    static var openAppWhenRun: Bool { false }
 
     @Parameter(title: "场景标签", default: .workout)
     var tag: MoloShortcutTagOption
@@ -223,9 +223,7 @@ struct MoloAddSceneMarkIntent: AppIntent {
             batch = [(date: MoloMeta.dateKey(now), startMs: startMs, endMs: nil, tag: resolvedTag, location: cleanLoc, title: cleanTitle, note: cleanNote, exclude: excl)]
         }
 
-        let synced = await MainActor.run {
-            MoloMarkQueue.shared
-        }.enqueueForShortcutBatch(batch)
+        let synced = await MoloMarkQueue.shared.enqueueForShortcutBatch(batch)
         let label = MoloMeta.tagLabel(resolvedTag)
         let stateMsg = synced ? "已同步到 M1" : "已存手机离线队列，回家自动同步"
         return .result(dialog: "已添加 Molo「\(label)」标记，\(stateMsg)。")
