@@ -1006,6 +1006,10 @@ enum DemoV5 {
         ]
         if let e = json["end_ms"] as? Int { mk["end_ms"] = e }
         lock.lock()
+        for (d, existing) in marksByDate where d != dateStr {
+            let filtered = existing.filter { ($0["mark_id"] as? String) != mid }
+            if filtered.count != existing.count { marksByDate[d] = filtered }
+        }
         var list = marksByDate[dateStr] ?? []
         if let idx = list.firstIndex(where: { ($0["mark_id"] as? String) == mid }) {
             list[idx] = mk

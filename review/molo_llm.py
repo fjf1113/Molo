@@ -328,14 +328,26 @@ def _format_utt_line(u: dict[str, Any], text_override: Optional[str] = None, ctx
 
 TAG_LABELS_ZH = {
     "meeting": "开会/评审",
-    "one_on_one": "1对1汇报/沟通",
-    "social": "关键社交/饭局",
+    "one_on_one": "1对1沟通/汇报",
+    "overtime": "加班",
+    "business_trip": "出差",
     "relationship": "亲密关系/深聊",
-    "entertainment": "娱乐/刷视频/背景音",
+    "social": "社交/饭局",
+    "workout": "健身/运动",
+    "vacation": "休假",
     "idea": "灵感/备忘",
+    "entertainment": "娱乐/刷视频/背景音",
     "travel": "出差/休假/加班",
     "custom": "自定义标记",
 }
+
+
+def format_tag_label(tag: Any) -> str:
+    raw = str(tag or "custom").strip()
+    if raw.startswith("custom:"):
+        name = raw[7:].strip()
+        return name or "自定义标记"
+    return TAG_LABELS_ZH.get(raw, raw or "标记")
 
 RELATION_LABELS_ZH = {
     "self": "本人",
@@ -365,10 +377,19 @@ def format_user_context_prefix(
         for m in active_marks[:25]:
             s_ms = int(m.get("start_ms") or 0)
             e_ms = m.get("end_ms")
+            e_ms_int = int(e_ms) if e_ms not in (None, "") else 0
             t_s = dt.datetime.fromtimestamp(s_ms / 1000.0, tz).strftime("%H:%M") if s_ms else ""
-            t_e = dt.datetime.fromtimestamp(int(e_ms) / 1000.0, tz).strftime("%H:%M") if e_ms else ""
-            span = f"{t_s}-{t_e}" if (t_s and t_e and t_e != t_s) else (t_s or "全天")
-            tag_zh = TAG_LABELS_ZH.get(str(m.get("tag") or "custom"), str(m.get("tag") or "标记"))
+            t_e = dt.datetime.fromtimestamp(e_ms_int / 1000.0, tz).strftime("%H:%M") if e_ms_int else ""
+            is_full_day = bool(
+                s_ms and e_ms_int and (
+                    (t_s == "00:00" and t_e == "23:59")
+                    or (22 * 3_600_000 + 58 * 60_000 <= (e_ms_int - s_ms) <= 25 * 3_600_000)
+                )
+            )
+            span = "全天" if is_full_day else (
+                f"{t_s}-{t_e}" if (t_s and t_e and t_e != t_s) else (t_s or "全天")
+            )
+            tag_zh = format_tag_label(m.get("tag"))
             loc = str(m.get("location") or "").strip()
             loc_str = f" | 地点:{loc}" if loc else ""
             title = str(m.get("title") or "").strip()

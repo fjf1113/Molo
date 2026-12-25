@@ -284,9 +284,10 @@ struct XrayLine: View {
 /// 日历月视图：沿用原来的月历（有记录的日子下面有点），换成 v5 的底
 struct MonthCalendarSheet: View {
     let selected: Date
+    var allowFuture: Bool = false
     let onPick: (Date) -> Void
     var body: some View {
-        CalendarSheet(selected: selected, onPick: onPick).background(V5Background())
+        CalendarSheet(selected: selected, allowFuture: allowFuture, onPick: onPick).background(V5Background())
     }
 }
 
@@ -297,6 +298,9 @@ struct MoloTimelineMarkRow: View {
     let onDelete: () -> Void
 
     private var timeLabel: String {
+        if MoloMeta.isAllDayMark(mark) {
+            return "全天"
+        }
         if let e = mark.end_ms, e > mark.start_ms {
             return "\(clock(mark.start_ms)) – \(clock(e))"
         }
@@ -304,7 +308,7 @@ struct MoloTimelineMarkRow: View {
     }
 
     private var isQuickPin: Bool {
-        mark.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        mark.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && mark.tag == "custom" && mark.end_ms == nil
     }
 
     var body: some View {
@@ -318,7 +322,7 @@ struct MoloTimelineMarkRow: View {
                         Text(timeLabel)
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .foregroundStyle(mark.isExcluded ? V5.amber : V5.accent)
-                        Text(isQuickPin && mark.tag == "custom" ? "快捷打点" : MoloMeta.tagLabel(mark.tag))
+                        Text(isQuickPin ? "快捷打点" : MoloMeta.tagLabel(mark.tag))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(mark.isExcluded ? V5.amber : V5.sub)
                             .padding(.horizontal, 6).padding(.vertical, 2)
@@ -340,7 +344,7 @@ struct MoloTimelineMarkRow: View {
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(V5.accent)
                     } else {
-                        Text(mark.title)
+                        Text(mark.title.isEmpty ? MoloMeta.tagLabel(mark.tag) : mark.title)
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(V5.ink)
                             .multilineTextAlignment(.leading)

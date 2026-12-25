@@ -30,9 +30,24 @@ ID_RE = re.compile(r"^[A-Za-z0-9._:-]{2,80}$")
 IDEM_RE = re.compile(r"^[A-Za-z0-9._:-]{6,80}$")
 SPEAKER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,40}$")
 ALLOWED_TAGS = frozenset({
-    "meeting", "one_on_one", "social", "relationship",
-    "entertainment", "idea", "travel", "custom",
+    "meeting", "one_on_one", "overtime", "business_trip",
+    "relationship", "social", "workout", "vacation",
+    "idea", "entertainment", "travel", "custom",
 })
+
+
+def _normalize_mark_tag(raw: Any) -> Optional[str]:
+    tag = str(raw or "").strip()
+    if tag in ALLOWED_TAGS:
+        return tag
+    if tag.startswith("custom:"):
+        raw_name = tag[7:]
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch in "\r\n\t" for ch in raw_name):
+            return None
+        name = re.sub(r"[ \u3000\u00a0]+", " ", raw_name).strip()
+        if 1 <= len(name) <= 32 and all(ch.isprintable() for ch in name):
+            return f"custom:{name}"
+    return None
 ALLOWED_RELATIONS = frozenset({
     "self", "partner", "direct_boss", "exec_boss",
     "colleague", "client", "friend", "family", "other",
@@ -593,8 +608,8 @@ async def handle_upsert_mark(req: web.Request) -> web.Response:
     except Exception:
         return web.json_response({"error": "invalid_json"}, status=400)
     date_str = _validate_date(str(o.get("date") or "").strip())
-    tag = str(o.get("tag") or "meeting").strip()
-    if not date_str or tag not in ALLOWED_TAGS:
+    tag = _normalize_mark_tag(o.get("tag") or "meeting")
+    if not date_str or not tag:
         return web.json_response({"error": "invalid_date_or_tag"}, status=400)
     try:
         start_ms = int(o["start_ms"])

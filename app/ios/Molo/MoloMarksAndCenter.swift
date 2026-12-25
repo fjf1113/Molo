@@ -10,8 +10,15 @@ struct MoloMarkEditorSheet: View {
     var onSaved: () -> Void = {}
 
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var customTagStore = MoloCustomTagStore.shared
     @State private var selectedDate: Date
+    @State private var endDate: Date
+    @State private var isAllDay: Bool
+    @State private var multiDay: Bool
+    @State private var userToggledAllDay: Bool
     @State private var tag: String
+    @State private var customTagName: String
+    @State private var customTagIcon: String
     @State private var locationText: String
     @State private var startTime: Date
     @State private var endTime: Date
@@ -44,8 +51,17 @@ struct MoloMarkEditorSheet: View {
             let sDate = Date(timeIntervalSince1970: Double(mk.start_ms) / 1000.0)
             let fallbackEnd = Self.smartDefaultEnd(for: baseDate, start: sDate)
             let eDate = mk.end_ms.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? fallbackEnd
+            let allDayInit = MoloMeta.isAllDayMark(mk)
+            let isCustomNamed = mk.tag.hasPrefix("custom:")
+            let initCustomName = isCustomNamed ? String(mk.tag.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines) : ""
             _selectedDate = State(initialValue: baseDate)
-            _tag = State(initialValue: mk.tag)
+            _endDate = State(initialValue: baseDate)
+            _isAllDay = State(initialValue: allDayInit)
+            _multiDay = State(initialValue: false)
+            _userToggledAllDay = State(initialValue: true)
+            _tag = State(initialValue: isCustomNamed ? "custom" : mk.tag)
+            _customTagName = State(initialValue: initCustomName)
+            _customTagIcon = State(initialValue: initCustomName.isEmpty ? "bookmark.fill" : MoloCustomTagStore.cachedIcon(forCustomName: initCustomName))
             _locationText = State(initialValue: mk.location ?? "")
             _startTime = State(initialValue: sDate)
             _endTime = State(initialValue: eDate)
@@ -62,7 +78,13 @@ struct MoloMarkEditorSheet: View {
             let safeStart = max(dayStart, back45)
             let initEnd = defaultEnd ?? now
             _selectedDate = State(initialValue: defaultDate)
+            _endDate = State(initialValue: defaultDate)
+            _isAllDay = State(initialValue: false)
+            _multiDay = State(initialValue: false)
+            _userToggledAllDay = State(initialValue: false)
             _tag = State(initialValue: "meeting")
+            _customTagName = State(initialValue: "")
+            _customTagIcon = State(initialValue: "bookmark.fill")
             _locationText = State(initialValue: "")
             _startTime = State(initialValue: defaultStart ?? safeStart)
             _endTime = State(initialValue: initEnd)
@@ -75,10 +97,29 @@ struct MoloMarkEditorSheet: View {
         }
     }
 
+    private var maxMultiDayEnd: Date {
+        Calendar.current.date(byAdding: .day, value: 30, to: selectedDate) ?? selectedDate
+    }
+
+    private var selectedDaySpan: [Date] {
+        let cal = Calendar.current
+        let s = cal.startOfDay(for: selectedDate)
+        guard editingMark == nil, isAllDay, multiDay else { return [s] }
+        let e = cal.startOfDay(for: min(max(endDate, s), maxMultiDayEnd))
+        var out: [Date] = []
+        var cur = s
+        while cur <= e && out.count < 31 {
+            out.append(cur)
+            guard let next = cal.date(byAdding: .day, value: 1, to: cur) else { break }
+            cur = next
+        }
+        return out.isEmpty ? [s] : out
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                if let mk = editingMark, mk.title.isEmpty && mk.end_ms == nil {
+                if let mk = editingMark, mk.title.isEmpty && mk.end_ms == nil && mk.tag == "custom" {
                     Section {
                         Label("这是快捷打点，补全主题、地点或开启结束时间，AI 复盘会按此精准切题。", systemImage: "mappin.and.ellipse")
                             .font(.footnote)
@@ -86,21 +127,102 @@ struct MoloMarkEditorSheet: View {
                     }
                 }
                 Section("场景类型与日期") {
-                    DatePicker("日期", selection: $selectedDate, in: ...Date(), displayedComponents: .date)
-                        .onChange(of: selectedDate) { _, newDate in
-                            if useRange, !userEditedEnd {
-                                let autoEnd = Self.smartDefaultEnd(for: newDate, start: startTime)
-                                lastAutoEnd = autoEnd
-                                endTime = autoEnd
-                            }
+                    DatePicker(
+                        editingMark == nil && isAllDay && multiDay ? "开始日期" : "日期",
+                        selection: $selectedDate,
+                        displayedComponents: .date
+                    )
+                    .onChange(of: selectedDate) { _, newDate in
+                        if endDate < newDate {
+                            endDate = newDate
+                        } else if endDate > maxMultiDayEnd {
+                            endDate = maxMultiDayEnd
                         }
+                        if !isAllDay, useRange, !userEditedEnd {
+                            let autoEnd = Self.smartDefaultEnd(for: newDate, start: startTime)
+                            lastAutoEnd = autoEnd
+                            endTime = autoEnd
+                        }
+                    }
                     Picker("场景标签", selection: $tag) {
                         ForEach(MoloMeta.markTags, id: \.0) { item in
                             Label(item.1, systemImage: item.2).tag(item.0)
                         }
+                        if tag == "travel" {
+                            Label("出差 / 休假 / 加班（旧）", systemImage: "airplane").tag("travel")
+                        }
                     }
                     .onChange(of: tag) { _, newTag in
                         excludeFromReview = (newTag == "entertainment")
+                        if editingMark == nil && !userToggledAllDay {
+                            let preferAllDay = (newTag == "business_trip" || newTag == "vacation")
+                            isAllDay = preferAllDay
+                            if !preferAllDay { multiDay = false }
+                        }
+                    }
+                }
+                if tag == "custom" {
+                    Section("自定义标签与图标") {
+                        if !customTagStore.items.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(customTagStore.items) { item in
+                                        let sel = customTagName.trimmingCharacters(in: .whitespacesAndNewlines) == item.name
+                                        HStack(spacing: 5) {
+                                            Button {
+                                                customTagName = item.name
+                                                customTagIcon = item.icon
+                                            } label: {
+                                                HStack(spacing: 4) {
+                                                    Image(systemName: item.icon).font(.system(size: 11.5, weight: .semibold))
+                                                    Text(item.name).font(.system(size: 12.5, weight: sel ? .semibold : .regular))
+                                                }
+                                                .foregroundStyle(sel ? .white : V5.ink)
+                                            }.buttonStyle(.plain)
+                                            Button {
+                                                if sel { customTagName = "" }
+                                                customTagStore.delete(id: item.id)
+                                            } label: {
+                                                Image(systemName: "xmark")
+                                                    .font(.system(size: 9.5, weight: .bold))
+                                                    .foregroundStyle(sel ? .white.opacity(0.85) : V5.sub)
+                                            }.buttonStyle(.plain)
+                                        }
+                                        .padding(.horizontal, 10).padding(.vertical, 5)
+                                        .background(sel ? V5.accent : V5.cardSoft, in: Capsule())
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            Image(systemName: customTagIcon)
+                                .foregroundStyle(V5.accent)
+                                .frame(width: 22)
+                            TextField("输入自定义标签名（如：看诊 / 备课 / 面试）", text: $customTagName)
+                                .onChange(of: customTagName) { _, newVal in
+                                    if newVal.unicodeScalars.count > 16 {
+                                        customTagName = MoloCustomTagStore.sanitizeName(newVal)
+                                    }
+                                }
+                        }
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(MoloCustomTagStore.iconPalette, id: \.self) { iconName in
+                                    let sel = customTagIcon == iconName
+                                    Button {
+                                        customTagIcon = iconName
+                                    } label: {
+                                        Image(systemName: iconName)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(sel ? .white : V5.ink)
+                                            .frame(width: 34, height: 34)
+                                            .background(sel ? V5.accent : V5.cardSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }.buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
                     }
                 }
                 Section("地点（选填，将作为上下文发给 AI）") {
@@ -124,33 +246,66 @@ struct MoloMarkEditorSheet: View {
                     TextField("或输入自定义地点（如：302 会议室 / 客户现场）", text: $locationText)
                 }
                 Section("时间范围") {
-                    Toggle("标注起止时间段", isOn: $useRange)
-                        .onChange(of: useRange) { _, on in
-                            if on, !userEditedEnd {
-                                let autoEnd = Self.smartDefaultEnd(for: selectedDate, start: startTime)
-                                lastAutoEnd = autoEnd
-                                endTime = autoEnd
-                            }
+                    Toggle("全天标记（适合出差 / 休假）", isOn: Binding(
+                        get: { isAllDay },
+                        set: { on in
+                            userToggledAllDay = true
+                            isAllDay = on
+                            if !on { multiDay = false }
                         }
-                    DatePicker(useRange ? "开始时间" : "打点时刻", selection: $startTime, displayedComponents: .hourAndMinute)
-                        .onChange(of: startTime) { _, newStart in
-                            if useRange, !userEditedEnd {
-                                let autoEnd = Self.smartDefaultEnd(for: selectedDate, start: newStart)
-                                lastAutoEnd = autoEnd
-                                endTime = autoEnd
-                            }
-                        }
-                    if useRange {
-                        DatePicker("结束时间", selection: $endTime, displayedComponents: .hourAndMinute)
-                            .onChange(of: endTime) { _, newVal in
-                                if newVal != lastAutoEnd {
-                                    userEditedEnd = true
+                    ))
+                    if isAllDay {
+                        if editingMark == nil {
+                            Toggle("跨多天（支持选未来日期）", isOn: $multiDay)
+                                .onChange(of: multiDay) { _, on in
+                                    if on && endDate < selectedDate {
+                                        endDate = selectedDate
+                                    }
+                                }
+                            if multiDay {
+                                DatePicker(
+                                    "结束日期",
+                                    selection: $endDate,
+                                    in: selectedDate...maxMultiDayEnd,
+                                    displayedComponents: .date
+                                )
+                                let span = selectedDaySpan
+                                if let first = span.first, let last = span.last {
+                                    Text("将为 \(MoloMeta.dateKey(first)) 至 \(MoloMeta.dateKey(last))（共 \(span.count) 天）每天各生成一条全天标记，日报与区间复盘自动生效。")
+                                        .font(.footnote)
+                                        .foregroundStyle(V5.sub)
                                 }
                             }
+                        }
+                    } else {
+                        Toggle("标注起止时间段", isOn: $useRange)
+                            .onChange(of: useRange) { _, on in
+                                if on, !userEditedEnd {
+                                    let autoEnd = Self.smartDefaultEnd(for: selectedDate, start: startTime)
+                                    lastAutoEnd = autoEnd
+                                    endTime = autoEnd
+                                }
+                            }
+                        DatePicker(useRange ? "开始时间" : "打点时刻", selection: $startTime, displayedComponents: .hourAndMinute)
+                            .onChange(of: startTime) { _, newStart in
+                                if useRange, !userEditedEnd {
+                                    let autoEnd = Self.smartDefaultEnd(for: selectedDate, start: newStart)
+                                    lastAutoEnd = autoEnd
+                                    endTime = autoEnd
+                                }
+                            }
+                        if useRange {
+                            DatePicker("结束时间", selection: $endTime, displayedComponents: .hourAndMinute)
+                                .onChange(of: endTime) { _, newVal in
+                                    if newVal != lastAutoEnd {
+                                        userEditedEnd = true
+                                    }
+                                }
+                        }
                     }
                 }
                 Section("主题与上下文（AI 复盘最高优先级依据）") {
-                    TextField("主题（如：Q4 硬件续航方案评审 / 和周明沟通）", text: $title)
+                    TextField("主题（如：Q4 硬件续航方案评审 / 杭州出差）", text: $title)
                     TextField("补充背景：参会人、谈话要点或结论…", text: $note, axis: .vertical)
                         .lineLimit(3...6)
                     Toggle("复盘时忽略此段（省 Token，适合刷视频/娱乐）", isOn: $excludeFromReview)
@@ -214,6 +369,54 @@ struct MoloMarkEditorSheet: View {
 
     private func save() {
         saving = true
+        let resolvedTag: String = {
+            if tag == "custom" {
+                let clean = MoloCustomTagStore.sanitizeName(customTagName)
+                if !clean.isEmpty {
+                    return customTagStore.upsert(name: clean, icon: customTagIcon)
+                }
+                return "custom"
+            }
+            return tag
+        }()
+        let locTrimmed = locationText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleTrimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let noteTrimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if isAllDay {
+            let days = selectedDaySpan
+            let batch = days.map { d -> (markId: String?, date: String, startMs: Int, endMs: Int?, tag: String, location: String, title: String, note: String, exclude: Bool) in
+                let dKey = MoloMeta.dateKey(d)
+                let bounds = MoloMeta.allDayBounds(for: dKey)
+                return (
+                    markId: days.count == 1 ? editingMark?.mark_id : nil,
+                    date: dKey,
+                    startMs: bounds.startMs,
+                    endMs: bounds.endMs,
+                    tag: resolvedTag,
+                    location: locTrimmed,
+                    title: titleTrimmed,
+                    note: noteTrimmed,
+                    exclude: excludeFromReview
+                )
+            }
+            Task {
+                let allSynced = await MoloMarkQueue.shared.submitBatch(batch)
+                saving = false
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                if !allSynced {
+                    notice = "当前未连上家里电脑，已暂存手机离线队列（共 \(days.count) 天），回家连 Wi-Fi 自动同步。"
+                    onSaved()
+                    try? await Task.sleep(nanoseconds: 850_000_000)
+                    dismiss()
+                } else {
+                    onSaved()
+                    dismiss()
+                }
+            }
+            return
+        }
+
         let dateStr = MoloMeta.dateKey(selectedDate)
         let sMs: Int = {
             if let mk = editingMark, mk.date == dateStr {
@@ -243,10 +446,10 @@ struct MoloMarkEditorSheet: View {
                 date: dateStr,
                 startMs: finalS,
                 endMs: finalE,
-                tag: tag,
-                location: locationText.trimmingCharacters(in: .whitespacesAndNewlines),
-                title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-                note: note.trimmingCharacters(in: .whitespacesAndNewlines),
+                tag: resolvedTag,
+                location: locTrimmed,
+                title: titleTrimmed,
+                note: noteTrimmed,
                 exclude: excludeFromReview
             )
             saving = false

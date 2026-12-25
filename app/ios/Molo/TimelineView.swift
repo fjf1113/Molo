@@ -204,6 +204,7 @@ struct PressStyle: ButtonStyle {
 /// 日历：一个月一页，有记录的日子下面有点。点一下就去那天。
 struct CalendarSheet: View {
     let selected: Date
+    var allowFuture: Bool = false
     let onPick: (Date) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var month: Date
@@ -214,8 +215,8 @@ struct CalendarSheet: View {
     private static var cal: Calendar { var c = Calendar(identifier: .gregorian); c.firstWeekday = 2; return c }      // 周一打头
     private static func key(_ d: Date) -> String { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: d) }
 
-    init(selected: Date, onPick: @escaping (Date) -> Void) {
-        self.selected = selected; self.onPick = onPick
+    init(selected: Date, allowFuture: Bool = false, onPick: @escaping (Date) -> Void) {
+        self.selected = selected; self.allowFuture = allowFuture; self.onPick = onPick
         _month = State(initialValue: Self.cal.date(from: Self.cal.dateComponents([.year, .month], from: selected)) ?? selected)
     }
 
@@ -258,7 +259,7 @@ struct CalendarSheet: View {
                     HStack(spacing: 6) {
                         Button { shift(-1) } label: { Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold)).frame(width: 30, height: 30) }
                         Text(monthTitle).font(.system(size: 17, weight: .bold)).monospacedDigit().frame(minWidth: 112)
-                        Button { shift(1) } label: { Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold)).frame(width: 30, height: 30) }.disabled(isThisMonth)
+                        Button { shift(1) } label: { Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold)).frame(width: 30, height: 30) }.disabled(!allowFuture && isThisMonth)
                     }
                 }
                 ToolbarItem(placement: .topBarLeading) { Button("今天") { onPick(Date()); dismiss() } }
@@ -285,11 +286,11 @@ struct CalendarSheet: View {
         return Button { onPick(d); dismiss() } label: {
             VStack(spacing: 3) {
                 Text("\(c.component(.day, from: d))").font(.system(size: 17, weight: on || today || (mk?.sentences ?? 0) > 0 ? .semibold : .regular))
-                    .foregroundStyle(on ? Color.white : future ? Color.sub.opacity(0.4) : today ? Color.tint : Color.primary)
+                    .foregroundStyle(on ? Color.white : (!allowFuture && future) ? Color.sub.opacity(0.4) : today ? Color.tint : future ? Color.sub : Color.primary)
                     .frame(width: 36, height: 36).background(on ? Color.tint : Color.clear, in: Circle())
                 Circle().fill(dot).frame(width: 5, height: 5)
             }.frame(maxWidth: .infinity).frame(height: 46).contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(future)
+        }.buttonStyle(.plain).disabled(!allowFuture && future)
     }
     private func shift(_ n: Int) { month = Self.cal.date(byAdding: .month, value: n, to: month) ?? month }
 }
