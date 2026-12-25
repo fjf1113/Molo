@@ -4291,7 +4291,7 @@ var s=document.documentElement,e=document.getElementById("stage"),t=!0,n=matchMe
 try{i=new qo({canvas:e,antialias:!0,alpha:!0,powerPreference:"high-performance"})}catch{i=null}
 if(!i){s.classList.add("no3d");return}
 i.toneMapping=Ur,i.toneMappingExposure=1.28,i.outputColorSpace=gt,i.shadowMap.enabled=!0,i.shadowMap.type=Wi;
-var r=new Ss,a=new At(27,1,10,2e3),o=[0,-2.5,0],l=[-82,29,184];
+var r=new Ss,a=new At(27,1,10,2e3),o=[0,1,0],l=[-106,42,232];
 a.position.set(l[0],l[1],l[2]);
 var c=new Yo(a,e);
 c.target.set(o[0],o[1],o[2]),c.enableDamping=!0,c.dampingFactor=.07,c.rotateSpeed=.8,c.zoomSpeed=.8,c.enablePan=!1,c.enableZoom=!1,c.minDistance=78,c.maxDistance=360,c.minPolarAngle=0,c.maxPolarAngle=Math.PI,c.autoRotate=!n,c.autoRotateSpeed=1.0;
@@ -4434,44 +4434,44 @@ function buildLanyard(){
   var metalMat=new Ft({color:new De("#343946"),metalness:.92,roughness:.24,clearcoat:.25,clearcoatRoughness:.15,envMap:u,envMapIntensity:1.25});
   var ringMat=new Ft({color:new De("#62697a"),metalness:.95,roughness:.18,envMap:u,envMapIntensity:1.3});
 
-  // 1. Thin nylon adapter loop threading cleanly through top slot (y=24.85, z=-6..+6) around top bar (y=28.75) up to clasp (y=34.2)
+  // 1. Thin nylon adapter loop threading cleanly through top slot (y=24.85, z=-6..+6) around top bar (y=28.75) up to clasp (y=37.5)
   var loopPts=[
-    new C(0,24.85,-6.2),new C(0,26.8,-6.5),new C(0,29.6,-4.2),new C(0,32.0,-1.4),
-    new C(0,34.4,-0.45),new C(0,34.4,0.45),
-    new C(0,32.0,1.4),new C(0,29.6,4.2),new C(0,26.8,6.5),new C(0,24.85,6.2),
+    new C(0,24.85,-6.4),new C(0,27.0,-6.8),new C(0,30.4,-4.6),new C(0,33.8,-1.5),
+    new C(0,37.6,-0.45),new C(0,37.6,0.45),
+    new C(0,33.8,1.5),new C(0,30.4,4.6),new C(0,27.0,6.8),new C(0,24.85,6.4),
     new C(0,24.85,2.2),new C(0,24.85,-2.2)
   ];
   var loopCurve=new Ps(loopPts,!0,"centripetal",.5);
-  var loopMesh=new vt(new wr(loopCurve,64,.68,10,!0),loopMat);
+  var loopMesh=new vt(new wr(loopCurve,64,.72,10,!0),loopMat);
   loopMesh.castShadow=!0,grp.add(loopMesh);
 
-  // 2. Machined anodized titanium clasp barrel (y=33.8 .. 39.4)
-  var claspCurve=new Ps([new C(0,33.8,0),new C(0,36.6,0),new C(0,39.4,0)],!1);
-  var claspBody=new vt(new wr(claspCurve,12,2.25,20,!1),metalMat);
+  // 2. Machined anodized titanium clasp barrel (y=36.8 .. 44.0)
+  var claspCurve=new Ps([new C(0,36.8,0),new C(0,40.4,0),new C(0,44.0,0)],!1);
+  var claspBody=new vt(new wr(claspCurve,12,2.45,20,!1),metalMat);
   claspBody.castShadow=!0,grp.add(claspBody);
-  var capTop=new vt(new Er(2.24,18,12),metalMat);capTop.position.set(0,39.4,0);capTop.scale.set(1,.45,1);grp.add(capTop);
-  var capBot=new vt(new Er(2.24,18,12),metalMat);capBot.position.set(0,33.8,0);capBot.scale.set(1,.45,1);grp.add(capBot);
-  [35.1,38.1].forEach(function(ry){
-    var rCurve=new Ps([new C(2.3,ry,0),new C(0,ry,2.3),new C(-2.3,ry,0),new C(0,ry,-2.3)],!0);
-    grp.add(new vt(new wr(rCurve,28,.20,8,!0),ringMat));
+  var capTop=new vt(new Er(2.44,18,12),metalMat);capTop.position.set(0,44.0,0);capTop.scale.set(1,.45,1);grp.add(capTop);
+  var capBot=new vt(new Er(2.44,18,12),metalMat);capBot.position.set(0,36.8,0);capBot.scale.set(1,.45,1);grp.add(capBot);
+  [38.3,42.5].forEach(function(ry){
+    var rCurve=new Ps([new C(2.5,ry,0),new C(0,ry,2.5),new C(-2.5,ry,0),new C(0,ry,-2.5)],!0);
+    grp.add(new vt(new wr(rCurve,28,.22,8,!0),ringMat));
   });
 
   // 3. Natural V-shaped braided neck lanyard emerging from top of clasp and arching gracefully upward out of frame
   var neckPts=[
-    new C(-0.95,39.0,0),
-    new C(-4.0,47.8,-0.7),
-    new C(-10.4,61.5,-2.5),
-    new C(-16.0,77.5,-5.3),
-    new C(-12.2,92.0,-9.2),
-    new C(0,97.0,-11.2),
-    new C(12.2,92.0,-9.2),
-    new C(16.0,77.5,-5.3),
-    new C(10.4,61.5,-2.5),
-    new C(4.0,47.8,-0.7),
-    new C(0.95,39.0,0)
+    new C(-1.0,43.6,0),
+    new C(-4.2,52.5,-0.8),
+    new C(-10.8,66.0,-2.6),
+    new C(-16.5,82.0,-5.5),
+    new C(-12.5,96.5,-9.5),
+    new C(0,101.5,-11.5),
+    new C(12.5,96.5,-9.5),
+    new C(16.5,82.0,-5.5),
+    new C(10.8,66.0,-2.6),
+    new C(4.2,52.5,-0.8),
+    new C(1.0,43.6,0)
   ];
   var neckCurve=new Ps(neckPts,!1,"centripetal",.5);
-  var neckMesh=new vt(new wr(neckCurve,88,1.52,12,!1),cordMat);
+  var neckMesh=new vt(new wr(neckCurve,88,1.58,12,!1),cordMat);
   neckMesh.castShadow=!0,grp.add(neckMesh);
 
   return grp;
@@ -4519,8 +4519,8 @@ var J=[],z={},re=null;
 var Zm={lanyard:[],magnetic:["mag_backplate","mag_back_magnets","mag_back_lid"],clip:["clip_base","clip_magnets","clip_arm"]},Za=["mag_backplate","mag_back_magnets","mag_back_lid","clip_base","clip_magnets","clip_arm"],curMode="lanyard";
 
 function defaultPoseForMode(mode){
-  // 挂绳：拉近镜头突出饱满主体、顶部自然延伸 V 绳、底部保证矮屏也不撞胶囊；磁吸/领夹：进一步拉近并垂直居中
-  return mode==="lanyard"?{o:[0,-2.5,0],l:[-82,29,184]}:{o:[0,-5.5,0],l:[-74,28,164]};
+  // 挂绳保留自然向上延伸的 V 绳与底部宽敞留白①；磁吸/领夹重心上移居中，不头重脚轻
+  return mode==="lanyard"?{o:[0,1,0],l:[-106,42,232]}:{o:[0,-6,0],l:[-102,38,216]};
 }
 
 function updateLanyardVisibility(){
