@@ -259,12 +259,58 @@ def _target_list_applescript_preamble() -> str:
     )
 
 
-def resolve_reminder_schedule(cfg: dict[str, Any]) -> dict[str, Any]:
-    """解析用户自定义提醒时间（支持原生「到期 + 提前提醒」双响逻辑）。
+def is_workday_date(target_date: dt.date, cfg: dict[str, Any]) -> bool:
+    """复用 classification.schedule（含工作日/节假日/调休）判断指定日期是否为工作日。"""
+    sched = ((cfg.get("classification") or {}).get("schedule")) or {}
+    d_str = target_date.isoformat()
+    holidays = set(sched.get("holidays") or [])
+    extra_workdays = set(sched.get("extra_workdays") or [])
+    if d_str in extra_workdays:
+        return True
+    raw_wd = sched.get("work_weekdays", [0, 1, 2, 3, 4])
+    work_weekdays = set([0, 1, 2, 3, 4] if raw_wd is None else raw_wd)
+    return (target_date.weekday() in work_weekdays) and (d_str not in holidays)
+
+
+def _compute_pair_schedule(h1: int, m1: int, sec_on: bool, h2: int, m2: int) -> dict[str, Any]:
+    h1, m1 = max(0, min(23, int(h1))), max(0, min(59, int(m1)))
+    h2, m2 = max(0, min(23, int(h2))), max(0, min(59, int(m2)))
+    first_str = f"{h1:02d}:{m1:02d}"
+    second_str = f"{h2:02d}:{m2:02d}"
+    diff = (h2 * 60 + m2) - (h1 * 60 + m1)
+    if sec_on and diff >= 5:
+        return {
+            "first_time": first_str,
+            "second_enabled": True,
+            "second_time": second_str,
+            "apple_due_hour": h2,
+            "apple_due_minute": m2,
+            "apple_due_time": second_str,
+            "early_offset_min": diff,
+            "pair_label": f"{first_str} · {second_str}",
+        }
+    return {
+        "first_time": first_str,
+        "second_enabled": False,
+        "second_time": second_str,
+        "apple_due_hour": h1,
+        "apple_due_minute": m1,
+        "apple_due_time": first_str,
+        "early_offset_min": 0,
+        "pair_label": first_str,
+    }
+
+
+def resolve_reminder_schedule(
+    cfg: dict[str, Any],
+    target_date: Optional[dt.date] = None,
+) -> dict[str, Any]:
+    """解析用户自定义提醒时间（支持工作日/周末策略与原生「到期 + 提前提醒」双响逻辑）。
 
     - 未开二次提醒：Apple 提醒事项到期时间 = 第一次时间（如 07:30），early_offset_min = 0；
     - 开启二次提醒（且第二次晚于第一次至少 5 分钟）：Apple 提醒事项到期时间 = 第二次时间（如 08:00），
-      并附加负偏移 early_offset_min = 30（07:30 提前提醒 + 08:00 到期提醒，对应 iOS 原生「提前提醒」）。
+      并附加负偏移 early_offset_min = 30（07:30 提前提醒 + 08:00 到期提醒，对应 iOS 原生「提前提醒」）；
+    - weekend_mode: 'same'（同工作日）| 'off'（周末/节假日不自动提醒，仍保留候选）| 'custom'（周末自定义时间）。
     """
     rem_cfg = cfg.get("reminders") or {}
     h1 = max(0, min(23, int(rem_cfg.get("default_hour", 7))))
@@ -272,39 +318,60 @@ def resolve_reminder_schedule(cfg: dict[str, Any]) -> dict[str, Any]:
     sec_on = bool(rem_cfg.get("second_enabled", False))
     h2 = max(0, min(23, int(rem_cfg.get("second_hour", 8))))
     m2 = max(0, min(59, int(rem_cfg.get("second_minute", 0))))
-    first_str = f"{h1:02d}:{m1:02d}"
-    second_str = f"{h2:02d}:{m2:02d}"
-    diff = (h2 * 60 + m2) - (h1 * 60 + m1)
-    if sec_on and diff >= 5:
-        return {
-            "enabled": bool(rem_cfg.get("enabled", True)),
-            "default_hour": h1,
-            "default_minute": m1,
-            "first_time": first_str,
-            "second_enabled": True,
-            "second_hour": h2,
-            "second_minute": m2,
-            "second_time": second_str,
-            "apple_due_hour": h2,
-            "apple_due_minute": m2,
-            "apple_due_time": second_str,
-            "early_offset_min": diff,
-            "summary_label": f"{first_str} · {second_str}",
-        }
+    wd = _compute_pair_schedule(h1, m1, sec_on, h2, m2)
+
+    wk_mode = str(rem_cfg.get("weekend_mode") or "same").strip().lower()
+    if wk_mode not in ("same", "off", "custom"):
+        wk_mode = "same"
+    wh1 = max(0, min(23, int(rem_cfg.get("weekend_hour", 9))))
+    wm1 = max(0, min(59, int(rem_cfg.get("weekend_minute", 30))))
+    wsec_on = bool(rem_cfg.get("weekend_second_enabled", False))
+    wh2 = max(0, min(23, int(rem_cfg.get("weekend_second_hour", 10))))
+    wm2 = max(0, min(59, int(rem_cfg.get("weekend_second_minute", 0))))
+    wk = _compute_pair_schedule(wh1, wm1, wsec_on, wh2, wm2)
+
+    is_wkday = True if target_date is None else is_workday_date(target_date, cfg)
+    auto_remind = True
+    active = wd
+    if not is_wkday:
+        if wk_mode == "off":
+            auto_remind = False
+            active = wd
+        elif wk_mode == "custom":
+            active = wk
+
+    if target_date is not None:
+        summary = "周末不自动提醒" if not auto_remind else active["pair_label"]
+    elif wk_mode == "off":
+        summary = f"工作日 {wd['pair_label']}"
+    elif wk_mode == "custom":
+        summary = f"{wd['pair_label']} / 周末 {wk['pair_label']}"
+    else:
+        summary = wd["pair_label"]
+
     return {
         "enabled": bool(rem_cfg.get("enabled", True)),
+        "auto_remind": auto_remind,
+        "is_workday": is_wkday,
         "default_hour": h1,
         "default_minute": m1,
-        "first_time": first_str,
-        "second_enabled": False,
+        "first_time": active["first_time"],
+        "second_enabled": active["second_enabled"] if target_date is not None else wd["second_enabled"],
         "second_hour": h2,
         "second_minute": m2,
-        "second_time": second_str,
-        "apple_due_hour": h1,
-        "apple_due_minute": m1,
-        "apple_due_time": first_str,
-        "early_offset_min": 0,
-        "summary_label": first_str,
+        "second_time": active["second_time"],
+        "weekend_mode": wk_mode,
+        "weekend_hour": wh1,
+        "weekend_minute": wm1,
+        "weekend_second_enabled": wk["second_enabled"],
+        "weekend_second_hour": wh2,
+        "weekend_second_minute": wm2,
+        "weekend_summary_label": "不提醒" if wk_mode == "off" else (wd["pair_label"] if wk_mode == "same" else wk["pair_label"]),
+        "apple_due_hour": active["apple_due_hour"],
+        "apple_due_minute": active["apple_due_minute"],
+        "apple_due_time": active["apple_due_time"],
+        "early_offset_min": active["early_offset_min"],
+        "summary_label": summary,
     }
 
 
@@ -939,6 +1006,22 @@ def sync_pending_apple_ops(
                 results.append({"todo_id": tid, "date": row_date, "status": "invalid_due_datetime"})
                 continue
 
+            if not int(row.get("manual_locked") or 0):
+                day_sched = resolve_reminder_schedule(cfg, target_date=due_d)
+                if not day_sched["auto_remind"]:
+                    with store.write_tx() as conn:
+                        cur = conn.execute(
+                            "update todos set status='candidate', pending_op=null, op_token=null, op_claimed_ms=0, "
+                            "conflict_reason='weekend_auto_reminder_disabled', version=version+1, updated_ms=? "
+                            "where todo_id=? and version=? and pending_op='create' "
+                            "and (status!='syncing' or op_claimed_ms < ?)",
+                            (ts, tid, verified_ver, lease_cutoff),
+                        )
+                        if (cur.rowcount or 0) == 1:
+                            _bump_daily_outbox_in_tx(store, conn, row_date)
+                    results.append({"todo_id": tid, "date": row_date, "status": "skipped_weekend_off"})
+                    continue
+
             if skip_past and due_dt <= now:
                 with store.write_tx() as conn:
                     cur = conn.execute(
@@ -1002,7 +1085,7 @@ def sync_pending_apple_ops(
                 snap["due_time"] = f"{hh:02d}:{mm:02d}"
 
             assert snap is not None
-            sched = resolve_reminder_schedule(cfg)
+            sched = resolve_reminder_schedule(cfg, target_date=due_d)
             due_hhmm = f"{hh:02d}:{mm:02d}"
             early_min = sched["early_offset_min"] if (sched["second_enabled"] and due_hhmm == sched["apple_due_time"]) else 0
             due_str = f"{snap['due_date']} {due_hhmm}"
@@ -1223,7 +1306,7 @@ def sync_pending_apple_ops(
                 snap = dict(cur_r)
 
             assert snap is not None and new_d is not None
-            sched = resolve_reminder_schedule(cfg)
+            sched = resolve_reminder_schedule(cfg, target_date=new_d)
             new_hhmm = f"{nhh:02d}:{nmm:02d}"
             early_min = sched["early_offset_min"] if (sched["second_enabled"] and new_hhmm == sched["apple_due_time"]) else 0
             if dry_run:

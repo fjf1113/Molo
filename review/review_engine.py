@@ -1418,8 +1418,9 @@ def _commit_primary_stage_result(
 ) -> dict[str, Any]:
     ts = now_ms()
     target_date = dt.date.fromisoformat(date_str)
-    tomorrow_str = (target_date + dt.timedelta(days=1)).isoformat()
-    sched = molo_reminders.resolve_reminder_schedule(cfg)
+    tomorrow_date = target_date + dt.timedelta(days=1)
+    tomorrow_str = tomorrow_date.isoformat()
+    sched = molo_reminders.resolve_reminder_schedule(cfg, target_date=tomorrow_date)
     due_time = sched["apple_due_time"]
 
     writable_all = [*writable_utts, *work_supp_utts]
@@ -2438,7 +2439,11 @@ def apply_todo_action(
                 if cur_st not in ("candidate", "revoked", "failed"):
                     conn.execute("delete from api_idempotency where idem_key=?", (idem_key,))
                     return 409, {"error": "cannot_promote_status", "status": cur_st}
-                sched = molo_reminders.resolve_reminder_schedule(cfg)
+                try:
+                    due_d_obj = dt.date.fromisoformat(str(row["due_date"] or ""))
+                except ValueError:
+                    due_d_obj = None
+                sched = molo_reminders.resolve_reminder_schedule(cfg, target_date=due_d_obj)
                 cur_due_time = str(row["due_time"] or "").strip()
                 norm_t = molo_reminders.normalize_text(str(row["title"] or ""))
                 has_resched_ev = conn.execute(
@@ -2446,9 +2451,8 @@ def apply_todo_action(
                     "and (target_todo_id=? or (target_title_norm!='' and target_title_norm=?)) limit 1",
                     (todo_date, todo_id, norm_t),
                 ).fetchone() is not None
-                # 仅当待办未被明确改期且仍为默认时间时，才应用当前提醒配置；保留用户明确改期后的时间（如 18:00）
-                is_default_time = cur_due_time in ("", "07:30", sched["first_time"], sched["apple_due_time"])
-                next_due_time = cur_due_time if (has_resched_ev or not is_default_time) else sched["apple_due_time"]
+                # 仅当存在已验证的明确改期事件时保留改期时间；其余候选一律套用用户当前提醒配置（避免改完周末时间后旧候选过期）
+                next_due_time = cur_due_time if (has_resched_ev and cur_due_time) else sched["apple_due_time"]
                 conn.execute(
                     "update todos set pending_op='create', api_op_token=?, manual_locked=1, commitment_level='explicit_me', "
                     "owner='me', due_time=?, conflict_reason=null, version=version+1, updated_ms=? where todo_id=? and version=?",

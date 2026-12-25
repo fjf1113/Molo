@@ -799,6 +799,13 @@ def _sync_update_reminder_prefs(payload: dict[str, Any]) -> tuple[int, dict[str,
         rem["second_enabled"] = bool(payload["second_enabled"])
         rem["second_hour"] = int(payload["second_hour"])
         rem["second_minute"] = int(payload["second_minute"])
+        if "weekend_mode" in payload:
+            rem["weekend_mode"] = str(payload["weekend_mode"])
+            rem["weekend_hour"] = int(payload["weekend_hour"])
+            rem["weekend_minute"] = int(payload["weekend_minute"])
+            rem["weekend_second_enabled"] = bool(payload["weekend_second_enabled"])
+            rem["weekend_second_hour"] = int(payload["weekend_second_hour"])
+            rem["weekend_second_minute"] = int(payload["weekend_second_minute"])
         cfg["reminders"] = rem
         target_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = target_path.parent / f".{target_path.name}.{uuid.uuid4().hex[:8]}.tmp"
@@ -852,5 +859,29 @@ async def handle_update_reminder_prefs(req: web.Request) -> web.Response:
         "second_hour": h2,
         "second_minute": m2,
     }
+    if "weekend_mode" in o:
+        wk_mode = str(o.get("weekend_mode") or "").strip().lower()
+        wh1, wm1 = o.get("weekend_hour", 9), o.get("weekend_minute", 30)
+        wsec_on = o.get("weekend_second_enabled", False)
+        wh2, wm2 = o.get("weekend_second_hour", 10), o.get("weekend_second_minute", 0)
+        if (
+            wk_mode not in ("same", "off", "custom")
+            or isinstance(wh1, bool) or not isinstance(wh1, int) or not (0 <= wh1 <= 23)
+            or isinstance(wm1, bool) or not isinstance(wm1, int) or not (0 <= wm1 <= 59)
+            or not isinstance(wsec_on, bool)
+            or isinstance(wh2, bool) or not isinstance(wh2, int) or not (0 <= wh2 <= 23)
+            or isinstance(wm2, bool) or not isinstance(wm2, int) or not (0 <= wm2 <= 59)
+        ):
+            return web.json_response({"error": "invalid_weekend_reminder_time"}, status=400)
+        if wk_mode == "custom" and wsec_on and ((wh2 * 60 + wm2) - (wh1 * 60 + wm1) < 5):
+            return web.json_response({"error": "weekend_second_time_must_be_at_least_5m_after_first"}, status=400)
+        payload.update({
+            "weekend_mode": wk_mode,
+            "weekend_hour": wh1,
+            "weekend_minute": wm1,
+            "weekend_second_enabled": wsec_on,
+            "weekend_second_hour": wh2,
+            "weekend_second_minute": wm2,
+        })
     status, body = await _run_bounded("write", _sync_update_reminder_prefs, payload, timeout_sec=10.0)
     return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))

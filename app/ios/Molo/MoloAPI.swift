@@ -485,6 +485,13 @@ struct MoloReminderPrefs: Codable, Equatable {
     var second_hour: Int
     var second_minute: Int
     var second_time: String?
+    var weekend_mode: String?
+    var weekend_hour: Int?
+    var weekend_minute: Int?
+    var weekend_second_enabled: Bool?
+    var weekend_second_hour: Int?
+    var weekend_second_minute: Int?
+    var weekend_summary_label: String?
     var apple_due_time: String?
     var early_offset_min: Int?
     var summary_label: String?
@@ -498,18 +505,34 @@ struct MoloReminderPrefs: Codable, Equatable {
         second_hour: 8,
         second_minute: 0,
         second_time: "08:00",
+        weekend_mode: "off",
+        weekend_hour: 9,
+        weekend_minute: 30,
+        weekend_second_enabled: false,
+        weekend_second_hour: 10,
+        weekend_second_minute: 0,
+        weekend_summary_label: "不提醒",
         apple_due_time: "08:00",
         early_offset_min: 30,
-        summary_label: "07:30 · 08:00"
+        summary_label: "工作日 07:30 · 08:00"
     )
 
     var computedSummary: String {
         let f = String(format: "%02d:%02d", default_hour, default_minute)
         let s = String(format: "%02d:%02d", second_hour, second_minute)
-        if second_enabled && ((second_hour * 60 + second_minute) - (default_hour * 60 + default_minute) >= 5) {
-            return "\(f) · \(s)"
+        let wd = (second_enabled && ((second_hour * 60 + second_minute) - (default_hour * 60 + default_minute) >= 5)) ? "\(f) · \(s)" : f
+        switch weekend_mode ?? "same" {
+        case "off": return "工作日 \(wd)"
+        case "custom":
+            let wh = weekend_hour ?? 9, wm = weekend_minute ?? 30
+            let wf = String(format: "%02d:%02d", wh, wm)
+            let wsec = weekend_second_enabled ?? false
+            let wh2 = weekend_second_hour ?? 10, wm2 = weekend_second_minute ?? 0
+            let ws = String(format: "%02d:%02d", wh2, wm2)
+            let wk = (wsec && ((wh2 * 60 + wm2) - (wh * 60 + wm) >= 5)) ? "\(wf) · \(ws)" : wf
+            return "\(wd) / 周末 \(wk)"
+        default: return wd
         }
-        return f
     }
 }
 
@@ -539,9 +562,21 @@ final class MoloReminderPrefsStore: ObservableObject {
         }
     }
 
-    func save(defaultHour: Int, defaultMinute: Int, secondEnabled: Bool, secondHour: Int, secondMinute: Int) async throws {
+    func save(
+        defaultHour: Int,
+        defaultMinute: Int,
+        secondEnabled: Bool,
+        secondHour: Int,
+        secondMinute: Int,
+        weekendMode: String,
+        weekendHour: Int,
+        weekendMinute: Int,
+        weekendSecondEnabled: Bool,
+        weekendSecondHour: Int,
+        weekendSecondMinute: Int
+    ) async throws {
         guard ServerLink.shared.active != nil else {
-            throw Server.Failure(errorDescription: "当前处于离线模式，回家连 Wi-Fi 后再修改提醒时间")
+            throw Server.Failure(errorDescription: "当前处于离线模式，回家连 Wi-Fi（或开启 Tailscale）后再修改")
         }
         saving = true
         defer { saving = false }
@@ -551,6 +586,12 @@ final class MoloReminderPrefsStore: ObservableObject {
             "second_enabled": secondEnabled,
             "second_hour": secondHour,
             "second_minute": secondMinute,
+            "weekend_mode": weekendMode,
+            "weekend_hour": weekendHour,
+            "weekend_minute": weekendMinute,
+            "weekend_second_enabled": weekendSecondEnabled,
+            "weekend_second_hour": weekendSecondHour,
+            "weekend_second_minute": weekendSecondMinute,
         ]
         let resp = try await MoloAPI.post("/v1/molo/reminder_prefs", json: body, as: MoloReminderPrefsResp.self, timeout: 12)
         if let updated = resp.reminders {
