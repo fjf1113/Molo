@@ -489,7 +489,7 @@ struct MoloReviewsView: View {
                 Text("总结").font(.system(size: 28, weight: .bold)).foregroundStyle(V5.ink)
                 Spacer()
                 if let q = vm.quotas {
-                    Text("C:\(q.codex?.logical_used ?? 0)/5 · G:\(q.gemini?.logical_used ?? 0)/5")
+                    Text("C:\(q.codex?.logical_used ?? 0)/\(q.codex?.logical_limit ?? 5) · G:\(q.gemini?.logical_used ?? 0)/\(q.gemini?.logical_limit ?? 5)")
                         .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                         .foregroundStyle(V5.sub)
                         .padding(.horizontal, 9).padding(.vertical, 4)

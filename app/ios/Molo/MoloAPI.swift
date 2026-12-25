@@ -5,7 +5,9 @@ import SwiftUI
 
 struct MoloQuotaSide: Codable {
     let logical_used: Int?
+    let logical_limit: Int?
     let physical_attempted: Int?
+    let physical_limit: Int?
 }
 
 struct MoloQuotas: Codable {
