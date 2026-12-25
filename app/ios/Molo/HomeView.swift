@@ -57,7 +57,7 @@ struct HomeView: View {
                             .opacity(on ? 1 : 0.75).saturation(on ? 1 : 0)
                         VStack {
                             Spacer()
-                            modePicker.padding(.bottom, 18)
+                            modePicker.padding(.bottom, 14)
                         }
                     }.frame(maxWidth: .infinity).frame(maxHeight: .infinity)
                     deck.padding(.horizontal, 18).padding(.bottom, 14)

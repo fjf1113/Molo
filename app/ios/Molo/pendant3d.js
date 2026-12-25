@@ -4291,7 +4291,7 @@ var s=document.documentElement,e=document.getElementById("stage"),t=!0,n=matchMe
 try{i=new qo({canvas:e,antialias:!0,alpha:!0,powerPreference:"high-performance"})}catch{i=null}
 if(!i){s.classList.add("no3d");return}
 i.toneMapping=Ur,i.toneMappingExposure=1.28,i.outputColorSpace=gt,i.shadowMap.enabled=!0,i.shadowMap.type=Wi;
-var r=new Ss,a=new At(27,1,10,2e3),o=[0,0,0],l=[-98,40,206];
+var r=new Ss,a=new At(27,1,10,2e3),o=[0,3,0],l=[-106,42,236];
 a.position.set(l[0],l[1],l[2]);
 var c=new Yo(a,e);
 c.target.set(o[0],o[1],o[2]),c.enableDamping=!0,c.dampingFactor=.07,c.rotateSpeed=.8,c.zoomSpeed=.8,c.enablePan=!1,c.enableZoom=!1,c.minDistance=78,c.maxDistance=360,c.minPolarAngle=0,c.maxPolarAngle=Math.PI,c.autoRotate=!n,c.autoRotateSpeed=1.0;
@@ -4434,47 +4434,42 @@ function buildLanyard(){
   var metalMat=new Ft({color:new De("#343946"),metalness:.92,roughness:.24,clearcoat:.25,clearcoatRoughness:.15,envMap:u,envMapIntensity:1.25});
   var ringMat=new Ft({color:new De("#62697a"),metalness:.95,roughness:.18,envMap:u,envMapIntensity:1.3});
 
-  // 1. Thin nylon adapter loop threading cleanly through top slot (y=24.85, z=-6..+6) around top bar (y=28.75) up to clasp (y=37.5)
+  // 1. Thin nylon adapter loop threading cleanly through top slot (y=24.85) up to compact clasp (y=35.8)
   var loopPts=[
-    new C(0,24.85,-6.4),new C(0,27.0,-6.8),new C(0,30.4,-4.6),new C(0,33.8,-1.5),
-    new C(0,37.6,-0.45),new C(0,37.6,0.45),
-    new C(0,33.8,1.5),new C(0,30.4,4.6),new C(0,27.0,6.8),new C(0,24.85,6.4),
+    new C(0,24.85,-6.2),new C(0,26.8,-6.5),new C(0,29.8,-4.2),new C(0,32.6,-1.4),
+    new C(0,35.8,-0.45),new C(0,35.8,0.45),
+    new C(0,32.6,1.4),new C(0,29.8,4.2),new C(0,26.8,6.5),new C(0,24.85,6.2),
     new C(0,24.85,2.2),new C(0,24.85,-2.2)
   ];
   var loopCurve=new Ps(loopPts,!0,"centripetal",.5);
-  var loopMesh=new vt(new wr(loopCurve,64,.72,10,!0),loopMat);
+  var loopMesh=new vt(new wr(loopCurve,64,.68,10,!0),loopMat);
   loopMesh.castShadow=!0,grp.add(loopMesh);
 
-
-
-  // 2. Machined anodized titanium clasp barrel (y=36.8 .. 44.0)
-  var claspCurve=new Ps([new C(0,36.8,0),new C(0,40.4,0),new C(0,44.0,0)],!1);
-  var claspBody=new vt(new wr(claspCurve,12,2.45,20,!1),metalMat);
+  // 2. Machined anodized titanium clasp barrel (y=35.0 .. 41.2)
+  var claspCurve=new Ps([new C(0,35.0,0),new C(0,38.1,0),new C(0,41.2,0)],!1);
+  var claspBody=new vt(new wr(claspCurve,12,2.2,20,!1),metalMat);
   claspBody.castShadow=!0,grp.add(claspBody);
-  // Rounded end-caps & subtle metallic groove rings on clasp
-  var capTop=new vt(new Er(2.44,18,12),metalMat);capTop.position.set(0,44.0,0);capTop.scale.set(1,.45,1);grp.add(capTop);
-  var capBot=new vt(new Er(2.44,18,12),metalMat);capBot.position.set(0,36.8,0);capBot.scale.set(1,.45,1);grp.add(capBot);
-  [38.3,42.5].forEach(function(ry){
-    var rCurve=new Ps([new C(2.5,ry,0),new C(0,ry,2.5),new C(-2.5,ry,0),new C(0,ry,-2.5)],!0);
-    grp.add(new vt(new wr(rCurve,28,.22,8,!0),ringMat));
+  var capTop=new vt(new Er(2.19,18,12),metalMat);capTop.position.set(0,41.2,0);capTop.scale.set(1,.45,1);grp.add(capTop);
+  var capBot=new vt(new Er(2.19,18,12),metalMat);capBot.position.set(0,35.0,0);capBot.scale.set(1,.45,1);grp.add(capBot);
+  [36.4,39.8].forEach(function(ry){
+    var rCurve=new Ps([new C(2.25,ry,0),new C(0,ry,2.25),new C(-2.25,ry,0),new C(0,ry,-2.25)],!0);
+    grp.add(new vt(new wr(rCurve,28,.20,8,!0),ringMat));
   });
 
-  // 3. Main braided neck lanyard loop emerging cleanly from top of clasp and arching gracefully upward
+  // 3. Complete compact braided loop arching cleanly in-frame (peaks at y=57.2 so full loop shows with clean margin below top UI)
   var neckPts=[
-    new C(-1.0,43.6,0),
-    new C(-4.2,52.5,-0.8),
-    new C(-10.8,66.0,-2.6),
-    new C(-16.5,82.0,-5.5),
-    new C(-12.5,96.5,-9.5),
-    new C(0,101.5,-11.5),
-    new C(12.5,96.5,-9.5),
-    new C(16.5,82.0,-5.5),
-    new C(10.8,66.0,-2.6),
-    new C(4.2,52.5,-0.8),
-    new C(1.0,43.6,0)
+    new C(-0.85,40.8,0),
+    new C(-3.6,45.2,-0.5),
+    new C(-7.2,50.2,-1.5),
+    new C(-5.8,55.0,-2.4),
+    new C(0,57.2,-2.8),
+    new C(5.8,55.0,-2.4),
+    new C(7.2,50.2,-1.5),
+    new C(3.6,45.2,-0.5),
+    new C(0.85,40.8,0)
   ];
   var neckCurve=new Ps(neckPts,!1,"centripetal",.5);
-  var neckMesh=new vt(new wr(neckCurve,88,1.58,12,!1),cordMat);
+  var neckMesh=new vt(new wr(neckCurve,80,1.22,12,!1),cordMat);
   neckMesh.castShadow=!0,grp.add(neckMesh);
 
   return grp;
@@ -4522,7 +4517,8 @@ var J=[],z={},re=null;
 var Zm={lanyard:[],magnetic:["mag_backplate","mag_back_magnets","mag_back_lid"],clip:["clip_base","clip_magnets","clip_arm"]},Za=["mag_backplate","mag_back_magnets","mag_back_lid","clip_base","clip_magnets","clip_arm"],curMode="lanyard";
 
 function defaultPoseForMode(mode){
-  return mode==="lanyard"?{o:[0,1,0],l:[-98,40,206]}:{o:[0,-1,0],l:[-96,40,198]};
+  // 按各形态真实视觉重心分别定位，保持底部留白①宽敞、顶部完整露出编织环不撞字、不头重脚轻
+  return mode==="lanyard"?{o:[0,3,0],l:[-106,42,236]}:{o:[0,-8,0],l:[-102,38,218]};
 }
 
 function updateLanyardVisibility(){
@@ -4624,7 +4620,7 @@ var Y=!0;
 function ue(){if(V){var k=r.background,te=r.environment;r.background=null,r.environment=null,tt.visible=b.visible=!1;var prevL=lanyardGrp&&lanyardGrp.visible;if(lanyardGrp)lanyardGrp.visible=!1;r.overrideMaterial=Q,i.setClearColor(0,0),i.setRenderTarget(Pe),i.clear(),i.render(r,ie),r.overrideMaterial=null;if(lanyardGrp)lanyardGrp.visible=prevL;b.visible=!0,K(3.2),K(1.6),K(.8),i.setRenderTarget(null),i.setClearColor(0,0),r.background=k,r.environment=te,Y=!1}}
 
 var R=0,Z=0,q=performance.now(),ce=0;
-function ae(){for(var k=e.clientWidth,te=e.clientHeight,W=Math.min(window.devicePixelRatio||1,2);k*te*W*W>42e5&&W>1;)W-=.25;(k!==R||te!==Z||i.getPixelRatio()!==W)&&(i.setPixelRatio(W),i.setSize(k,te,!1),a.aspect=k/te,a.fov=k<te?27:22,a.clearViewOffset(),a.updateProjectionMatrix(),R=k,Z=te,me>0&&V&&Ve(me))}
+function ae(){for(var k=e.clientWidth,te=e.clientHeight,W=Math.min(window.devicePixelRatio||1,2);k*te*W*W>42e5&&W>1;)W-=.25;(k!==R||te!==Z||i.getPixelRatio()!==W)&&(i.setPixelRatio(W),i.setSize(k,te,!1),a.aspect=k/te,a.fov=27,a.clearViewOffset(),a.updateProjectionMatrix(),R=k,Z=te,me>0&&V&&Ve(me))}
 function le(k){
   if(requestAnimationFrame(le),document.hidden||!S){ce=k;return}
   h&&k-h>4e3&&ve===0&&(c.autoRotate=m&&!n,h=0),ae();
