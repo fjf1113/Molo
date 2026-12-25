@@ -587,9 +587,9 @@ def build_work_prompt(
 
 【核心原则 — 个人长期成长第一】
 以下视角是你的「高敏关注雷达」，而不是死板填空题：
-- AI + 金属新材料技术研发推进、实验/数据/工艺落地踩坑与方法论；
+- 核心业务与技术研发推进、实验/方案落地踩坑与方法论；
 - 身兼多职下的研发项目管理、多线优先级、节点风险与谁卡了什么环节；
-- 传统制造业国企环境下的向上沟通、跨部门协同与稳妥表达；
+- 职场与组织环境下的向上沟通、跨部门协同与稳妥表达；
 - **包括但不限于以上维度**：只要对话中出现任何有助于用户长期个人成长的高价值信号，请主动独立提炼进 `growth_insights`；当天没发生的维度请返回空数组，绝不凑字数！
 
 【待办归属铁律】
@@ -604,7 +604,7 @@ def build_work_prompt(
 {{
   "headline": "一句话概括今天工作主线",
   "highlights": ["核心推进与产出（0-5条）"],
-  "tech_and_project": ["AI+新材料技术推进、踩坑、项目管理与节点风险（0-5条）"],
+  "tech_and_project": ["核心技术/业务推进、踩坑、项目管理与节点风险（0-5条）"],
   "communication_and_org": ["向上汇报、跨部门协同与沟通表达复盘（0-5条）"],
   "growth_insights": ["以个人长期成长为导向的深度洞察，包括但不限于上述领域（0-5条）"],
   "playbook_cards": [
@@ -1269,7 +1269,7 @@ def run_primary_stage_codex(
     model_name = str(llm_cfg.get("codex_model") or "gpt-6.3-astra")
     user_profile = str(
         llm_cfg.get("user_profile")
-        or "传统制造业国企研发工程师，方向为 AI + 金属新材料，身兼多线研发项目管理与跨部门协同"
+        or "研发与产品从业者，兼顾多线项目管理与跨部门协同（可在 config.json 中自定义 user_profile）"
     )
 
     if codex_auth_ok:
@@ -1514,7 +1514,7 @@ def run_second_opinion_gemini(
     model_name = str(so_cfg.get("model") or "gemini-4-neon-high")
     user_profile = str(
         llm_cfg.get("user_profile")
-        or "传统制造业国企研发工程师，方向为 AI + 金属新材料，身兼多线研发项目管理与跨部门协同"
+        or "研发与产品从业者，兼顾多线项目管理与跨部门协同（可在 config.json 中自定义 user_profile）"
     )
 
     lres = store.reserve_logical_stage(
@@ -1814,7 +1814,7 @@ def run_periodic_review_llm(
     quotas = llm_cfg.get("quotas") or {}
     user_profile = str(
         llm_cfg.get("user_profile")
-        or "传统制造业国企研发工程师，方向为 AI + 金属新材料，身兼多线研发项目管理与跨部门协同"
+        or "研发与产品从业者，兼顾多线项目管理与跨部门协同（可在 config.json 中自定义 user_profile）"
     )
     req_keys = ("headline", "work_summary", "recurring_patterns", "next_period_focus")
     list_keys = ("work_summary", "life_and_social", "recurring_patterns", "growth_wins", "next_period_focus")

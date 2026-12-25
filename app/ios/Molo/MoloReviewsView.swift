@@ -1015,7 +1015,7 @@ struct MoloStageCardView: View {
         }
         if isWork {
             bulletGroup("核心推进", p.highlights)
-            bulletGroup("AI + 新材料与项目管理", p.tech_and_project)
+            bulletGroup("技术研发与项目管理", p.tech_and_project)
             bulletGroup("向上沟通与跨部门协同", p.communication_and_org)
             bulletGroup("个人长期成长洞察", p.growth_insights)
         } else {

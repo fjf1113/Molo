@@ -1376,7 +1376,7 @@
       const locInp = h('input', { class: 'molo-inp', type: 'text', placeholder: '地点（如：办公室 / 会议室 / 家里）' });
       const startInp = h('input', { class: 'molo-inp', type: 'time', value: '09:30' });
       const endInp = h('input', { class: 'molo-inp', type: 'time', value: '11:00' });
-      const titleInp = h('input', { class: 'molo-inp', type: 'text', placeholder: '场景/会议主题（如：电热合金数据平台评审会）' });
+      const titleInp = h('input', { class: 'molo-inp', type: 'text', placeholder: '场景/会议主题（如：Q4 硬件续航方案评审）' });
       const noteInp = h('textarea', { class: 'molo-inp', rows: 2, placeholder: '补充上下文：关键参会人、讨论核心、你希望 AI 重点关注什么…' });
       const exclChk = h('input', { type: 'checkbox' });
       tagSel.onchange = () => { exclChk.checked = (tagSel.value === 'entertainment'); };
@@ -1586,8 +1586,8 @@
     const renderSpeakersSection = () => {
       const personas = speakersData.personas || [];
       const ed = reviewEditingSpeaker;
-      const nameInp = h('input', { class: 'molo-inp', value: ed ? (ed.display_name || '') : '', placeholder: '称呼（如：女朋友、陶总、杨工）' });
-      const idInp = h('input', { class: 'molo-inp', value: ed ? (ed.speaker_id || '') : '', disabled: !!ed, placeholder: '英文ID（选填，如 gf / boss_tao）' });
+      const nameInp = h('input', { class: 'molo-inp', value: ed ? (ed.display_name || '') : '', placeholder: '称呼（如：苏晚、周明、林航）' });
+      const idInp = h('input', { class: 'molo-inp', value: ed ? (ed.speaker_id || '') : '', disabled: !!ed, placeholder: '英文ID（选填，如 partner / boss_zhou）' });
       const relSel = h('select', { class: 'molo-inp' }, SPEAKER_RELS.map(([k, l]) => h('option', { value: k, selected: ed ? ed.relation === k : false }, l)));
       const noteInp = h('textarea', { class: 'molo-inp', rows: 2, placeholder: '人物画像：性格特点、沟通偏好、关系背景（如：看重结论先行与数据价值 / 下班累了先共情别讲道理）' }, ed ? (ed.persona_note || '') : '');
       const addBtn = h('button', { class: 'btn molo-act' }, ed ? '保存修改' : '保存人物画像');

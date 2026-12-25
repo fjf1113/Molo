@@ -1781,7 +1781,7 @@ def render_daily_markdown_v2(
             lines.append(f"**主线**：{p['headline']}\n")
         for sec_title, key in (
             ("核心推进与产出", "highlights"),
-            ("AI + 新材料技术与研发项目管理", "tech_and_project"),
+            ("技术研发与项目管理", "tech_and_project"),
             ("向上沟通与跨部门协同", "communication_and_org"),
             ("个人长期成长洞察", "growth_insights"),
         ):

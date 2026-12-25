@@ -150,7 +150,7 @@ struct MoloMarkEditorSheet: View {
                     }
                 }
                 Section("主题与上下文（AI 复盘最高优先级依据）") {
-                    TextField("主题（如：电热合金数据平台评审会 / 和张总沟通）", text: $title)
+                    TextField("主题（如：Q4 硬件续航方案评审 / 和周明沟通）", text: $title)
                     TextField("补充背景：参会人、谈话要点或结论…", text: $note, axis: .vertical)
                         .lineLimit(3...6)
                     Toggle("复盘时忽略此段（省 Token，适合刷视频/娱乐）", isOn: $excludeFromReview)
@@ -430,7 +430,7 @@ struct MoloPersonasView: View {
     var body: some View {
         List {
             Section(editingSpeakerId == nil ? "新增人物画像" : "更新人物画像（点击取消返回新增）") {
-                TextField("称呼（如：女朋友、陶总、杨工）", text: $name)
+                TextField("称呼（如：苏晚、周明、林航）", text: $name)
                 Picker("关系", selection: $relation) {
                     ForEach(MoloMeta.speakerRelations, id: \.0) { item in
                         Text(item.1).tag(item.0)
