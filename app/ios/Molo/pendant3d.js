@@ -4291,7 +4291,7 @@ var s=document.documentElement,e=document.getElementById("stage"),t=!0,n=matchMe
 try{i=new qo({canvas:e,antialias:!0,alpha:!0,powerPreference:"high-performance"})}catch{i=null}
 if(!i){s.classList.add("no3d");return}
 i.toneMapping=Ur,i.toneMappingExposure=1.28,i.outputColorSpace=gt,i.shadowMap.enabled=!0,i.shadowMap.type=Wi;
-var r=new Ss,a=new At(28,1,10,2e3),o=[0,4,0],l=[-108,46,246];
+var r=new Ss,a=new At(27,1,10,2e3),o=[0,0,0],l=[-98,40,206];
 a.position.set(l[0],l[1],l[2]);
 var c=new Yo(a,e);
 c.target.set(o[0],o[1],o[2]),c.enableDamping=!0,c.dampingFactor=.07,c.rotateSpeed=.8,c.zoomSpeed=.8,c.enablePan=!1,c.enableZoom=!1,c.minDistance=78,c.maxDistance=360,c.minPolarAngle=0,c.maxPolarAngle=Math.PI,c.autoRotate=!n,c.autoRotateSpeed=1.0;
@@ -4522,7 +4522,7 @@ var J=[],z={},re=null;
 var Zm={lanyard:[],magnetic:["mag_backplate","mag_back_magnets","mag_back_lid"],clip:["clip_base","clip_magnets","clip_arm"]},Za=["mag_backplate","mag_back_magnets","mag_back_lid","clip_base","clip_magnets","clip_arm"],curMode="lanyard";
 
 function defaultPoseForMode(mode){
-  return mode==="lanyard"?{o:[0,4,0],l:[-108,46,246]}:{o:[0,-1,0],l:[-112,48,228]};
+  return mode==="lanyard"?{o:[0,1,0],l:[-98,40,206]}:{o:[0,-1,0],l:[-96,40,198]};
 }
 
 function updateLanyardVisibility(){
@@ -4624,7 +4624,7 @@ var Y=!0;
 function ue(){if(V){var k=r.background,te=r.environment;r.background=null,r.environment=null,tt.visible=b.visible=!1;var prevL=lanyardGrp&&lanyardGrp.visible;if(lanyardGrp)lanyardGrp.visible=!1;r.overrideMaterial=Q,i.setClearColor(0,0),i.setRenderTarget(Pe),i.clear(),i.render(r,ie),r.overrideMaterial=null;if(lanyardGrp)lanyardGrp.visible=prevL;b.visible=!0,K(3.2),K(1.6),K(.8),i.setRenderTarget(null),i.setClearColor(0,0),r.background=k,r.environment=te,Y=!1}}
 
 var R=0,Z=0,q=performance.now(),ce=0;
-function ae(){for(var k=e.clientWidth,te=e.clientHeight,W=Math.min(window.devicePixelRatio||1,2);k*te*W*W>42e5&&W>1;)W-=.25;(k!==R||te!==Z||i.getPixelRatio()!==W)&&(i.setPixelRatio(W),i.setSize(k,te,!1),a.aspect=k/te,a.fov=k<te?30:24,a.clearViewOffset(),a.updateProjectionMatrix(),R=k,Z=te,me>0&&V&&Ve(me))}
+function ae(){for(var k=e.clientWidth,te=e.clientHeight,W=Math.min(window.devicePixelRatio||1,2);k*te*W*W>42e5&&W>1;)W-=.25;(k!==R||te!==Z||i.getPixelRatio()!==W)&&(i.setPixelRatio(W),i.setSize(k,te,!1),a.aspect=k/te,a.fov=k<te?27:22,a.clearViewOffset(),a.updateProjectionMatrix(),R=k,Z=te,me>0&&V&&Ve(me))}
 function le(k){
   if(requestAnimationFrame(le),document.hidden||!S){ce=k;return}
   h&&k-h>4e3&&ve===0&&(c.autoRotate=m&&!n,h=0),ae();

@@ -28,6 +28,7 @@ struct HomeView: View {
     @AppStorage("finish") private var finish = "white"
     @AppStorage("pendantMode") private var pendantMode = "lanyard"
     @AppStorage("pendantName") private var pendantName = ""
+    @Namespace private var modeNS
     @State private var showRenameAlert = false
     @State private var renameDraft = ""
 
@@ -56,7 +57,7 @@ struct HomeView: View {
                             .opacity(on ? 1 : 0.75).saturation(on ? 1 : 0)
                         VStack {
                             Spacer()
-                            modePicker.padding(.bottom, 6)
+                            modePicker.padding(.bottom, 18)
                         }
                     }.frame(maxWidth: .infinity).frame(maxHeight: .infinity)
                     deck.padding(.horizontal, 18).padding(.bottom, 14)
@@ -118,33 +119,71 @@ struct HomeView: View {
         }.allowsHitTesting(false)
     }
 
-    /// 3D 吊坠三形态切换胶囊（挂绳 / 磁吸 / 领夹）
+    /// 3D 吊坠三形态切换胶囊（挂绳 / 磁吸 / 领夹 · 苹果原生 Liquid Glass 滑动选中玻璃特效）
     private var modePicker: some View {
         let items: [(String, String)] = [
             ("lanyard", String(localized: "挂绳")),
             ("magnetic", String(localized: "磁吸")),
             ("clip", String(localized: "领夹")),
         ]
-        return HStack(spacing: 2) {
+        let track = HStack(spacing: 2) {
             ForEach(items, id: \.0) { key, label in
                 let sel = pendantMode == key
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { pendantMode = key }
+                    guard pendantMode != key else { return }
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                        pendantMode = key
+                    }
                 } label: {
                     Text(label)
-                        .font(.system(size: 12, weight: sel ? .semibold : .medium))
-                        .foregroundStyle(sel ? (dark ? .white : Color(red: 0.12, green: 0.14, blue: 0.22)) : (dark ? Color.white.opacity(0.62) : Color(red: 0.2, green: 0.22, blue: 0.32).opacity(0.7)))
-                        .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background(Capsule().fill(sel ? (dark ? Color.white.opacity(0.18) : Color.white.opacity(0.85)) : .clear))
-                        .frame(minHeight: 38)
-                        .contentShape(Rectangle())
+                        .font(.system(size: 13, weight: sel ? .semibold : .medium))
+                        .foregroundStyle(sel ? (dark ? .white : Color(red: 0.08, green: 0.1, blue: 0.18)) : (dark ? Color.white.opacity(0.66) : Color(red: 0.18, green: 0.2, blue: 0.3).opacity(0.74)))
+                        .padding(.horizontal, 16)
+                        .frame(height: 32)
+                        .background {
+                            if sel {
+                                Capsule()
+                                    .fill(dark ? Color.white.opacity(0.22) : Color.white.opacity(0.88))
+                                    .overlay(
+                                        Capsule().strokeBorder(
+                                            LinearGradient(
+                                                colors: [Color.white.opacity(dark ? 0.45 : 0.95), Color.white.opacity(dark ? 0.1 : 0.35)],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            ),
+                                            lineWidth: 0.75
+                                        )
+                                    )
+                                    .shadow(color: Color.black.opacity(dark ? 0.28 : 0.09), radius: 6, y: 2)
+                                    .matchedGeometryEffect(id: "modeThumb", in: modeNS)
+                            }
+                        }
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(3)
-        .background(Capsule().fill(dark ? Color.white.opacity(0.08) : Color.white.opacity(0.42)))
-        .overlay(Capsule().strokeBorder(Color.white.opacity(dark ? 0.14 : 0.55), lineWidth: 0.7))
+        .padding(3.5)
+
+        return Group {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                track
+                    .glassEffect(.regular.interactive(), in: .capsule)
+            } else {
+                track
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(dark ? 0.22 : 0.65), lineWidth: 0.8))
+                    .shadow(color: Color.black.opacity(dark ? 0.22 : 0.07), radius: 10, y: 4)
+            }
+            #else
+            track
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(dark ? 0.22 : 0.65), lineWidth: 0.8))
+                .shadow(color: Color.black.opacity(dark ? 0.22 : 0.07), radius: 10, y: 4)
+            #endif
+        }
     }
 
     // MARK: 名字 + 状态胶囊 · 大字续航 · 带刻度的细尺 · 一行状态（点了看蓝牙连接）

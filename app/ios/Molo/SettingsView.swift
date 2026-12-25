@@ -313,28 +313,68 @@ struct PushView: View {
 struct KeepView: View {
     @EnvironmentObject var link: ServerLink
     @State private var ask: Int?
+    @State private var saving = false
+    @State private var statusMsg: String?
+    @State private var isError = false
+
     var body: some View {
         List {
             Section {
                 ForEach([7, 30, 0], id: \.self) { v in
-                    Button { if v == 0 || v > (link.retainDays ?? .max) { set(v) } else if v != link.retainDays { ask = v } } label: {
-                        HStack { Text(v == 0 ? "一直留着" : "\(v) 天").foregroundStyle(Color.primary); Spacer(); if (link.retainDays ?? 0) == v { Image(systemName: "checkmark").fontWeight(.semibold) } }
+                    Button {
+                        guard !saving else { return }
+                        if v == 0 || v > (link.retainDays ?? .max) { set(v) }
+                        else if v != link.retainDays { ask = v }
+                    } label: {
+                        HStack {
+                            Text(v == 0 ? "一直留着" : "\(v) 天").foregroundStyle(Color.primary)
+                            Spacer()
+                            if (link.retainDays ?? 0) == v { Image(systemName: "checkmark").fontWeight(.semibold) }
+                        }
                     }
+                    .disabled(saving)
                 }
-            } footer: { Text("文字一直都在。原始声音留着，以后换了更准的转写可以重转一遍，教声音也要用它。") }
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let statusMsg {
+                        Text(statusMsg).foregroundStyle(isError ? Color.red : V5.green)
+                    }
+                    Text("原始声音保存在家里的 Mac 电脑上（手机上传完会自动清掉）。文字一直都在；保留原始声音可以以后重转写或补教声纹。")
+                }
+            }
         }
         .navigationTitle("原始声音留多久").navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("家里超过 \(ask ?? 0) 天的原始声音会被删掉，文字还在。删了就不能重转、重听。", isPresented: Binding(get: { ask != nil }, set: { if !$0 { ask = nil } }), titleVisibility: .visible) {
+        .confirmationDialog("家里电脑上超过 \(ask ?? 0) 天的原始声音会被删掉，文字还在。删了就不能重转、重听。", isPresented: Binding(get: { ask != nil }, set: { if !$0 { ask = nil } }), titleVisibility: .visible) {
             Button("只留 \(ask ?? 0) 天", role: .destructive) { if let v = ask { set(v) } }
             Button("取消", role: .cancel) {}
         }
     }
+
     private func set(_ v: Int) {
+        guard link.active != nil else {
+            statusMsg = "当前未连上家里电脑，回家连 Wi-Fi（或开启 Tailscale）后再修改"
+            isError = true
+            return
+        }
         let old = link.retainDays
-        link.retainDays = v == 0 ? nil : v
+        let next: Int? = v == 0 ? nil : v
+        saving = true
+        statusMsg = nil
+        isError = false
+        link.retainDays = next
         Task {
-            do { try await Server.call("/v1/settings", method: "POST", json: ["retain_days": v == 0 ? NSNull() : v as Any]) }
-            catch { link.retainDays = old }
+            defer { saving = false }
+            do {
+                try await Server.call("/v1/settings", method: "POST", json: ["retain_days": v == 0 ? NSNull() : v as Any])
+                link.cacheRetainDays(next)
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                statusMsg = next.map { "已保存到家里电脑：保留 \($0) 天" } ?? "已保存到家里电脑：一直留着"
+                isError = false
+            } catch {
+                link.retainDays = old
+                statusMsg = "保存失败：\(error.localizedDescription)"
+                isError = true
+            }
         }
     }
 }
@@ -896,12 +936,16 @@ struct PendingFooter: View {
     }
 }
 
-/// 自定义次日提醒时间（支持 Apple 提醒事项原生「到期 + 提前提醒」二次提醒）
+/// 自定义次日提醒时间（支持工作日 / 周末策略切换 + Apple 原生「到期 + 提前提醒」双响）
 struct ReminderPrefsView: View {
     @ObservedObject private var store = MoloReminderPrefsStore.shared
     @State private var firstTime: Date = Self.makeDate(hour: 7, minute: 30)
     @State private var secondEnabled: Bool = true
     @State private var secondTime: Date = Self.makeDate(hour: 8, minute: 0)
+    @State private var weekendMode: String = "off"
+    @State private var weekendFirstTime: Date = Self.makeDate(hour: 9, minute: 30)
+    @State private var weekendSecondEnabled: Bool = false
+    @State private var weekendSecondTime: Date = Self.makeDate(hour: 10, minute: 0)
     @State private var statusMsg: String?
     @State private var isError = false
 
@@ -924,37 +968,100 @@ struct ReminderPrefsView: View {
         return (h2 * 60 + m2) - (h1 * 60 + m1)
     }
 
-    private var canSave: Bool {
-        !secondEnabled || diffMinutes >= 5
+    private var wkDiffMinutes: Int {
+        let (h1, m1) = hm(weekendFirstTime)
+        let (h2, m2) = hm(weekendSecondTime)
+        return (h2 * 60 + m2) - (h1 * 60 + m1)
     }
 
-    private var previewText: String {
+    private var workdayValid: Bool { !secondEnabled || diffMinutes >= 5 }
+    private var weekendValid: Bool { weekendMode != "custom" || !weekendSecondEnabled || wkDiffMinutes >= 5 }
+    private var canSave: Bool { workdayValid && weekendValid }
+
+    private var workdayPreview: String {
         let (h1, m1) = hm(firstTime)
         let (h2, m2) = hm(secondTime)
         let s1 = String(format: "%02d:%02d", h1, m1)
         let s2 = String(format: "%02d:%02d", h2, m2)
-        if !secondEnabled {
-            return "将写入 Apple 提醒事项：到期 \(s1)（单次提醒）"
+        if !secondEnabled { return "Apple 提醒事项：到期 \(s1)（单次提醒）" }
+        if diffMinutes < 5 { return "第二次提醒需至少晚于第一次 5 分钟" }
+        return "Apple 提醒事项：到期 \(s2) · 提前 \(diffMinutes) 分钟（\(s1)）提醒"
+    }
+
+    private var weekendPreview: String {
+        switch weekendMode {
+        case "off":
+            return "周末及节假日不自动写入提醒事项（待办仍会保留在候选列表，需要时可手动加入）。"
+        case "same":
+            return "周末及节假日沿用工作日提醒时间。"
+        default:
+            let (h1, m1) = hm(weekendFirstTime)
+            let (h2, m2) = hm(weekendSecondTime)
+            let s1 = String(format: "%02d:%02d", h1, m1)
+            let s2 = String(format: "%02d:%02d", h2, m2)
+            if !weekendSecondEnabled { return "周末写入：到期 \(s1)（单次提醒）" }
+            if wkDiffMinutes < 5 { return "周末第二次提醒需至少晚于第一次 5 分钟" }
+            return "周末写入：到期 \(s2) · 提前 \(wkDiffMinutes) 分钟（\(s1)）提醒"
         }
-        if diffMinutes < 5 {
-            return "第二次提醒需至少晚于第一次 5 分钟"
-        }
-        return "将写入 Apple 提醒事项：到期 \(s2) · 提前 \(diffMinutes) 分钟（\(s1)）提醒"
     }
 
     var body: some View {
         List {
             Section {
-                DatePicker("第一次提醒（出门前）", selection: $firstTime, displayedComponents: .hourAndMinute)
+                DatePicker("第一次提醒", selection: $firstTime, displayedComponents: .hourAndMinute)
                 Toggle("开启二次提醒", isOn: $secondEnabled)
                 if secondEnabled {
-                    DatePicker("第二次提醒（到公司）", selection: $secondTime, displayedComponents: .hourAndMinute)
+                    DatePicker("第二次提醒", selection: $secondTime, displayedComponents: .hourAndMinute)
                 }
             } header: {
-                Text("次日 iCloud 提醒时间")
+                Text("工作日提醒时间")
             } footer: {
-                Text(previewText)
-                    .foregroundStyle(canSave ? Color.secondary : Color.red)
+                Text(workdayPreview)
+                    .foregroundStyle(workdayValid ? Color.secondary : Color.red)
+            }
+            .listRowBackground(V5.card)
+
+            Section {
+                Picker("周末与节假日", selection: $weekendMode) {
+                    Text("不提醒").tag("off")
+                    Text("同工作日").tag("same")
+                    Text("自定义").tag("custom")
+                }
+                .pickerStyle(.segmented)
+                if weekendMode == "custom" {
+                    DatePicker("第一次提醒", selection: $weekendFirstTime, displayedComponents: .hourAndMinute)
+                    Toggle("开启二次提醒", isOn: $weekendSecondEnabled)
+                    if weekendSecondEnabled {
+                        DatePicker("第二次提醒", selection: $weekendSecondTime, displayedComponents: .hourAndMinute)
+                    }
+                }
+            } header: {
+                Text("周末与节假日")
+            } footer: {
+                Text(weekendPreview)
+                    .foregroundStyle(weekendValid ? Color.secondary : Color.red)
+            }
+            .listRowBackground(V5.card)
+
+            Section {
+                HStack(spacing: 8) {
+                    presetChip("07:30 · 08:00") {
+                        firstTime = Self.makeDate(hour: 7, minute: 30)
+                        secondEnabled = true
+                        secondTime = Self.makeDate(hour: 8, minute: 0)
+                    }
+                    presetChip("08:00 单次") {
+                        firstTime = Self.makeDate(hour: 8, minute: 0)
+                        secondEnabled = false
+                    }
+                    presetChip("09:00 单次") {
+                        firstTime = Self.makeDate(hour: 9, minute: 0)
+                        secondEnabled = false
+                    }
+                }
+                .padding(.vertical, 2)
+            } header: {
+                Text("快捷预设（次日临时变动可一键切换）")
             }
             .listRowBackground(V5.card)
 
@@ -965,27 +1072,18 @@ struct ReminderPrefsView: View {
                     HStack {
                         Spacer()
                         if store.saving { ProgressView().controlSize(.small) }
-                        Text(store.saving ? "保存中…" : "保存提醒时间")
+                        Text(store.saving ? "保存中…" : "保存提醒设置")
                             .fontWeight(.semibold)
                         Spacer()
                     }
                 }
                 .disabled(!canSave || store.saving)
-
-                Button("恢复默认（07:30 · 08:00）") {
-                    firstTime = Self.makeDate(hour: 7, minute: 30)
-                    secondEnabled = true
-                    secondTime = Self.makeDate(hour: 8, minute: 0)
-                    statusMsg = nil
-                    isError = false
-                }
-                .foregroundStyle(V5.sub)
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
                     if let statusMsg {
                         Text(statusMsg).foregroundStyle(isError ? Color.red : V5.green)
                     }
-                    Text("仅对新生成或新加入的提醒生效，不会改动你之前已经同步好的历史提醒。")
+                    Text("仅对新生成或新加入的提醒生效，不会改动之前已经同步好的历史提醒。")
                 }
             }
             .listRowBackground(V5.card)
@@ -998,13 +1096,35 @@ struct ReminderPrefsView: View {
             firstTime = Self.makeDate(hour: p.default_hour, minute: p.default_minute)
             secondEnabled = p.second_enabled
             secondTime = Self.makeDate(hour: p.second_hour, minute: p.second_minute)
+            weekendMode = p.weekend_mode ?? "same"
+            weekendFirstTime = Self.makeDate(hour: p.weekend_hour ?? 9, minute: p.weekend_minute ?? 30)
+            weekendSecondEnabled = p.weekend_second_enabled ?? false
+            weekendSecondTime = Self.makeDate(hour: p.weekend_second_hour ?? 10, minute: p.weekend_second_minute ?? 0)
         }
+    }
+
+    private func presetChip(_ title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+            statusMsg = nil
+            isError = false
+        } label: {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundStyle(V5.accent)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(V5.accentSoft, in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func save() {
         guard canSave else { return }
         let (h1, m1) = hm(firstTime)
         let (h2, m2) = hm(secondTime)
+        let (wh1, wm1) = hm(weekendFirstTime)
+        let (wh2, wm2) = hm(weekendSecondTime)
         statusMsg = nil
         isError = false
         Task {
@@ -1014,7 +1134,13 @@ struct ReminderPrefsView: View {
                     defaultMinute: m1,
                     secondEnabled: secondEnabled,
                     secondHour: h2,
-                    secondMinute: m2
+                    secondMinute: m2,
+                    weekendMode: weekendMode,
+                    weekendHour: wh1,
+                    weekendMinute: wm1,
+                    weekendSecondEnabled: weekendSecondEnabled,
+                    weekendSecondHour: wh2,
+                    weekendSecondMinute: wm2
                 )
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 statusMsg = "已保存到家里的 Mac（\(store.summaryLabel)）"

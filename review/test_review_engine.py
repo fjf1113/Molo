@@ -1741,13 +1741,18 @@ class Phase1CTests(unittest.TestCase):
                 r = dict(conn.execute("select due_time, last_synced_due, status from todos where todo_id='td-dual'").fetchone())
             self.assertEqual(r, {"due_time": "08:00", "last_synced_due": "2099-03-02 08:00", "status": "synced"})
 
-            # 3b. Promote MUST preserve an explicitly voice-rescheduled time (e.g. 18:00) instead of overwriting with 08:00!
+            # 3b. Promote MUST preserve an explicitly voice-rescheduled time (e.g. 18:00) via todo_cancel_events!
             with store.write_tx() as conn:
                 conn.execute(
                     "insert into todos(todo_id, date, stage, category, owner, commitment_level, source_origin, "
                     "source_key, source_quote, actual_text, title, due_date, due_time, status, version, created_by, dedup_key, manual_locked, pending_op, updated_ms) "
                     "values('td-resched', '2099-03-01', 'work_base', 'work', 'me', 'candidate', 'codex_primary', "
                     "'k-r', '明天带材料样品', '明天带材料样品', '明天带材料样品', '2099-03-02', '18:00', 'candidate', 2, 'molo', 'dk-resched', 0, null, 1000)"
+                )
+                conn.execute(
+                    "insert into todo_cancel_events(event_id, date, target_todo_id, target_dedup_key, target_title_norm, "
+                    "new_due_date, new_due_time, source_key, source_time_ms, source_start_ms, source_quote, action, needs_manual_confirm, created_ms) "
+                    "values('ev-rs-1', '2099-03-01', 'td-resched', 'dk-resched', '明天带材料样品', '2099-03-02', '18:00', 'k-r2', 2000, 2000, '改到下午六点', 'reschedule', 0, 2000)"
                 )
             c_rs, b_rs = re_mod.apply_todo_action(
                 store=store, cfg=cfg, output_dir=out_dir, todo_id="td-resched",
@@ -1759,20 +1764,30 @@ class Phase1CTests(unittest.TestCase):
                 r_rs = dict(conn.execute("select due_time, last_synced_due, status from todos where todo_id='td-resched'").fetchone())
             self.assertEqual(r_rs, {"due_time": "18:00", "last_synced_due": "2099-03-02 18:00", "status": "synced"})
 
-            # 4. Atomic prefs API update preserves unrelated keys and validates >= 5m gap
+            # 4. Atomic prefs API update preserves unrelated keys and validates >= 5m gap + weekend_mode
             old_env = _os.environ.get("MOLO_REVIEW_CONFIG")
             _os.environ["MOLO_REVIEW_CONFIG"] = str(cfg_path)
             try:
                 st_ok, res_ok = molo_review_api._sync_update_reminder_prefs({
                     "default_hour": 7, "default_minute": 15,
                     "second_enabled": True, "second_hour": 8, "second_minute": 15,
+                    "weekend_mode": "off", "weekend_hour": 9, "weekend_minute": 30,
+                    "weekend_second_enabled": False, "weekend_second_hour": 10, "weekend_second_minute": 0,
                 })
                 self.assertEqual(st_ok, 200)
                 self.assertEqual(res_ok["reminders"]["early_offset_min"], 60)
+                self.assertEqual(res_ok["reminders"]["weekend_mode"], "off")
                 reloaded = json.loads(cfg_path.read_text(encoding="utf-8"))
                 self.assertEqual(reloaded.get("custom_preserve_key"), "must_not_be_lost")
                 self.assertEqual(reloaded["reminders"]["default_minute"], 15)
                 self.assertEqual(reloaded["reminders"]["second_minute"], 15)
+                # 2026-12-26 is Saturday (weekend) -> auto_remind=False when weekend_mode=='off'
+                sat_sched = rem_mod.resolve_reminder_schedule(reloaded, target_date=dt.date(2026, 12, 26))
+                self.assertFalse(sat_sched["auto_remind"])
+                # 2026-12-28 is Monday (workday) -> auto_remind=True
+                mon_sched = rem_mod.resolve_reminder_schedule(reloaded, target_date=dt.date(2026, 12, 28))
+                self.assertTrue(mon_sched["auto_remind"])
+                self.assertEqual(mon_sched["apple_due_time"], "08:15")
             finally:
                 if old_env is None:
                     _os.environ.pop("MOLO_REVIEW_CONFIG", None)

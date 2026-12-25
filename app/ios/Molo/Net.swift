@@ -102,7 +102,7 @@ final class ServerLink: ObservableObject {
     @Published var online = true
     @Published var paired = !Config.token.isEmpty
     @Published var testing = false
-    // 家里那边的设置（连上后读回来）
+    // 家里那边的设置（连上后读回来，并本地持久化上次值避免离线误显示默认项）
     @Published var engine = "accurate"
     @Published var retainDays: Int?
     @Published var voiceEnrolled: Bool?
@@ -116,6 +116,7 @@ final class ServerLink: ObservableObject {
     private var started = false
     private var lastProbe = Date.distantPast
     private var probeGen: UInt64 = 0
+    private var settingsGen: UInt64 = 0
     var onChange: (() -> Void)?               // 连上了：让上传队列再试一次
 
     private static func isLAN(_ url: String) -> Bool {
@@ -128,6 +129,11 @@ final class ServerLink: ObservableObject {
         policy = d.string(forKey: "linkPolicy") ?? "auto"
         cellularOK = d.bool(forKey: "cellularOK")
         follow = d.object(forKey: "followServer") as? Bool ?? true
+        if let eng = d.string(forKey: "cachedEngine"), !eng.isEmpty { engine = eng }
+        if d.object(forKey: "cachedRetainDays") != nil {
+            let rd = d.integer(forKey: "cachedRetainDays")
+            retainDays = rd > 0 ? rd : nil
+        }
         if let raw = d.data(forKey: "endpoints"), let list = try? JSONDecoder().decode([Endpoint].self, from: raw), !list.isEmpty {
             endpoints = list
         } else {
@@ -264,11 +270,22 @@ final class ServerLink: ObservableObject {
 
     // MARK: 家里的设置、地址表
 
+    func cacheRetainDays(_ days: Int?) {
+        settingsGen &+= 1
+        retainDays = days
+        UserDefaults.standard.set(days ?? 0, forKey: "cachedRetainDays")
+    }
+
     func refreshConfig(expectedGen: UInt64? = nil) async {
         let gen = expectedGen ?? probeGen
+        let sGen = settingsGen
         guard let o = try? await Server.call("/v1/config"), gen == probeGen else { return }
-        engine = o["engine"] as? String ?? "accurate"
-        retainDays = o["retain_days"] as? Int
+        if sGen == settingsGen {
+            engine = o["engine"] as? String ?? "accurate"
+            UserDefaults.standard.set(engine, forKey: "cachedEngine")
+            retainDays = o["retain_days"] as? Int
+            UserDefaults.standard.set(retainDays ?? 0, forKey: "cachedRetainDays")
+        }
         voiceEnrolled = (o["voice"] as? [String: Any])?["enrolled"] as? Bool
         ai = o["ai"] as? [String: Bool] ?? [:]
         model = o["model"] as? String
@@ -305,8 +322,12 @@ final class ServerLink: ObservableObject {
         let changed = trimmed != Config.token
         guard Config.saveToken(trimmed) else { return false }
         if changed {
+            settingsGen &+= 1
             MoloReviewCache.clearAll()
             MoloReminderPrefsStore.shared.reset()
+            UserDefaults.standard.removeObject(forKey: "cachedRetainDays")
+            UserDefaults.standard.removeObject(forKey: "cachedEngine")
+            retainDays = nil
         }
         choose()
         onChange?()
@@ -331,8 +352,12 @@ final class ServerLink: ObservableObject {
             return String(localized: "保存配对钥匙失败，请解锁手机后重试")
         }
         if token != oldToken {
+            settingsGen &+= 1
             MoloReviewCache.clearAll()
             MoloReminderPrefsStore.shared.reset()
+            UserDefaults.standard.removeObject(forKey: "cachedRetainDays")
+            UserDefaults.standard.removeObject(forKey: "cachedEngine")
+            retainDays = nil
         }
         paired = true
         if let list = o["endpoints"] as? [[String: Any]], !list.isEmpty { merge(list) }
