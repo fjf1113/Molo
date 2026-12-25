@@ -448,6 +448,57 @@ async def handle_todo_action(req: web.Request) -> web.Response:
 
 # ---------- Phase 1C: Background Rerun / Periodic Jobs ----------
 
+_BLOCKING_REASON_ZH = {
+    "phone_offline_or_stale": "手机状态未同步（可能是重装后的旧设备未撤销，或手机暂未连上 M1）",
+    "phone_never_reported": "手机尚未上报同步状态",
+    "queue_pending": "M1 仍有音频在转写队列中",
+    "queue_failed": "M1 有音频转写失败待处理",
+    "drafts_pending": "仍有初稿语句等待二轮定稿",
+    "in_flight_session_overlap": "当前时段仍有录音会话正在实时写入",
+    "asr_down": "本机语音转写服务暂不可用",
+    "rebuild_running": "服务端正在重建数据，请稍候",
+    "phone_observed_before_interval_end": "手机同步进度尚未覆盖到该时段末尾",
+}
+
+
+def _format_rerun_error(parsed: Any, stderr: str, stdout: str, returncode: int) -> str:
+    items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    msgs: list[str] = []
+    for obj in items:
+        if not isinstance(obj, dict):
+            continue
+        stages = obj.get("stages")
+        if isinstance(stages, dict):
+            for st_name, st_info in stages.items():
+                if not isinstance(st_info, dict):
+                    continue
+                st = str(st_info.get("status") or "")
+                if st in ("done", "empty"):
+                    continue
+                if st == "blocked_not_ready":
+                    raw_reasons = st_info.get("blocking_reasons") or []
+                    zh = [_BLOCKING_REASON_ZH.get(str(r), str(r)) for r in raw_reasons if r]
+                    detail = "；".join(dict.fromkeys(zh)) if zh else "音频或手机状态尚未就绪"
+                    msgs.append(f"{st_name} 未就绪：{detail}")
+                elif st == "blocked_cutoff_not_ready":
+                    msgs.append(f"{st_name} 尚未到达下班切分时刻")
+                elif st == "deferred_quota":
+                    msgs.append(f"{st_name} 模型额度受限，已顺延")
+                elif st.startswith("waiting_track_grace"):
+                    msgs.append(f"{st_name} 正在等待定位轨迹同步，请稍后重试")
+                elif st == "day_mutated_before_freeze":
+                    msgs.append(f"{st_name} 期间有新录音进入，请稍后再试")
+                elif st:
+                    msgs.append(f"{st_name}: {st}")
+        elif obj.get("error"):
+            msgs.append(str(obj["error"]))
+    if msgs:
+        return "；".join(dict.fromkeys(msgs))[:280]
+    raw = (stderr.strip() or stdout.strip() or f"exit_{returncode}")
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    return (lines[-1] if lines else f"exit_{returncode}")[:240]
+
+
 def _spawn_engine_job(
     kind: str, label: str, args: list[str], meta: dict[str, Any], dedup_key: Optional[str] = None
 ) -> tuple[int, dict[str, Any]]:
@@ -503,9 +554,9 @@ def _spawn_engine_job(
                     parsed = json.loads(p.stdout)
                 except ValueError:
                     parsed = {"raw": p.stdout.strip()[-500:]}
-            err = None if ok else (p.stderr.strip() or p.stdout.strip() or f"exit_{p.returncode}")[-400:]
+            err = None if ok else _format_rerun_error(parsed, p.stderr, p.stdout, p.returncode)
         except subprocess.TimeoutExpired:
-            ok, parsed, err = False, None, "rerun_timeout_600s"
+            ok, parsed, err = False, None, "补跑超时（超过 10 分钟），请稍后重试"
         except Exception as exc:  # noqa: BLE001
             ok, parsed, err = False, None, f"rerun_error:{type(exc).__name__}:{exc}"[:300]
         with _JOBS_LOCK:

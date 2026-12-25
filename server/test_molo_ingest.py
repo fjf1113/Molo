@@ -2040,5 +2040,76 @@ print("HEALTH_SHORTCUT_AND_PREFS_OK")
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
         self.assertIn("HEALTH_SHORTCUT_AND_PREFS_OK", proc.stdout)
 
+    def test_revoked_capture_device_does_not_block_readiness_and_friendly_rerun_error(self):
+        """A revoked/reinstalled iPhone with earlier-day utterances must not permanently block audio_ready."""
+        import molo_review_api as rev_api
+
+        async def run():
+            now_ms = int(time.time() * 1000)
+            from_ms = now_ms - 3_600_000
+            to_ms = now_ms - 60_000
+
+            async def ok_tag(_h, _p):
+                return {"speech": 0.9, "music": 0.0, "top": "Speech", "db": -25.0}
+
+            async def ok_tr(_h, _s, trust=False):
+                return [{"start": 0.0, "end": 2.0, "text": "工作句子", "who": "me"}]
+
+            srv = make_fake_srv(self.tmp, lambda s, e, t, p: ([], False, None), ok_tag, ok_tr)
+            mgr = molo_ingest.AsyncIngestManager(srv)
+            try:
+                mgr.conn.execute(
+                    "create table if not exists devices("
+                    "id integer primary key, name text, token_hash text unique, "
+                    "created_ms integer, last_ms integer, revoked integer default 0, "
+                    "role text not null default 'capture', bound_client_device text)"
+                )
+                mgr.conn.execute(
+                    "insert into devices(name, token_hash, created_ms, revoked, role, bound_client_device) "
+                    "values('iPhone', 'h-old', ?, 1, 'capture', 'iphone-old'), "
+                    "('iPhone', 'h-new', ?, 0, 'capture', 'iphone-new')",
+                    (now_ms - 7_200_000, now_ms - 3_600_000),
+                )
+                mgr.conn.execute(
+                    "insert into utt(device, start_ms, end_ms, text, lang, pass) values(?, ?, ?, ?, 'zh', 2)",
+                    ("iphone-old", from_ms + 10_000, from_ms + 15_000, "早上的记录"),
+                )
+                mgr.conn.execute(
+                    "insert into utt(device, start_ms, end_ms, text, lang, pass) values(?, ?, ?, ?, 'zh', 2)",
+                    ("iphone-new", to_ms - 30_000, to_ms - 20_000, "下午的记录"),
+                )
+                mgr.conn.execute(
+                    "insert into chunks(device, start_ms, end_ms, frames, lost, bytes, received_ms) values(?, ?, ?, 100, 0, 1000, ?)",
+                    ("iphone-new", to_ms + 5_000, to_ms + 15_000, now_ms),
+                )
+                mgr.conn.commit()
+                r_st = await mgr.handle_post_client_status(
+                    FakeRequest({}, json.dumps({
+                        "schema_version": 1, "device": "iphone-new", "status_epoch": "ep-new", "status_seq": 10,
+                        "observed_ms": now_ms, "pending_chunks": 0, "pending_ms": 0,
+                        "failed_chunks": 0, "recording_state": "recording", "pendant_link": "connected",
+                        "last_track_ms": now_ms,
+                    }).encode())
+                )
+                self.assertEqual(r_st.status, 200)
+                rd = mgr.get_interval_readiness(from_ms, to_ms, now_ms=now_ms, asr_ok=True, rebuild_running=False)
+                self.assertTrue(rd["audio_ready"], f"Revoked device should not block audio_ready: {rd}")
+                by_dev = {d["device"]: d for d in rd["devices"]}
+                self.assertEqual(by_dev["iphone-old"]["phone_proof"], "revoked_device_mac_only")
+                self.assertEqual(by_dev["iphone-old"]["tail_confidence"], "provisional_tail")
+
+                # Verify human-readable rerun error formatter handles list JSON cleanly
+                msg = rev_api._format_rerun_error(
+                    [{"date": "2026-12-25", "stages": {"work_base": {"status": "blocked_not_ready", "blocking_reasons": ["phone_offline_or_stale"]}}}],
+                    "", "", 1,
+                )
+                self.assertIn("work_base 未就绪", msg)
+                self.assertIn("旧设备未撤销", msg)
+                self.assertNotIn("schema_version", msg)
+            finally:
+                mgr.close()
+
+        asyncio.run(run())
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
