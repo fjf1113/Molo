@@ -386,6 +386,32 @@ final class MoloReviewsVM: ObservableObject {
         }
     }
 
+    func createPlaybookCard(category: String, topic: String, title: String, rule: String, insight: String, dateStr: String? = nil, idempotencyKey: String) async -> String? {
+        guard DemoV5.on || ServerLink.shared.active != nil else {
+            return "当前处于离线模式，回家连 Wi-Fi 后再存入经验库"
+        }
+        var body: [String: Any] = [
+            "display_category": category,
+            "topic": topic,
+            "title": title,
+            "actionable_rule": rule,
+            "insight": insight,
+            "idempotency_key": idempotencyKey,
+        ]
+        if let d = dateStr, !d.isEmpty { body["date"] = d }
+        do {
+            let r = try await MoloAPI.post("/v1/molo/playbooks/create", json: body, as: MoloSimpleResp.self, timeout: 25)
+            toast = (r.mirror_synced == false)
+                ? "✅ 已存入本地经验库（受人工保护；iCloud 镜像稍后自动重试同步）"
+                : "✅ 已存入经验库并同步 iCloud（受人工保护）"
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            await loadOverview(selectDate: selectedDate)
+            return nil
+        } catch {
+            return "存入经验库失败：\(error.localizedDescription)"
+        }
+    }
+
     func distillPlaybook(category: String) async {
         guard DemoV5.on || ServerLink.shared.active != nil else {
             toast = "当前处于离线模式，回家连 Wi-Fi 后再精炼经验库"
@@ -421,10 +447,20 @@ final class MoloReviewsVM: ObservableObject {
                     && !seenFinishedJobIds.contains(job.job_id)
                     && (job.finished_ms ?? 0) > (nowMsVal - 60_000)
             }
+            let newlyFailed = list.filter { job in
+                job.status == "failed"
+                    && !seenFinishedJobIds.contains(job.job_id)
+                    && (job.finished_ms ?? 0) > (nowMsVal - 60_000)
+            }
             for job in list where job.status != "running" {
                 seenFinishedJobIds.insert(job.job_id)
             }
             jobs = list
+            if let doneJob = newlyDone.first {
+                toast = "✅ \(doneJob.label) 已完成，页面已自动刷新"
+            } else if let failJob = newlyFailed.first {
+                toast = "⚠️ \(failJob.label) 未完成：\(failJob.error ?? "受门禁或配额限制")"
+            }
             if (hadRunning && runningJobs.isEmpty) || !newlyDone.isEmpty {
                 await loadOverview(selectDate: selectedDate)
                 await loadPeriodic(type: periodicType)
@@ -453,6 +489,7 @@ struct MoloReviewsView: View {
     @State private var editingMark: MoloContextMark? = nil
     @State private var showDatePicker = false
     @State private var editingCard: MoloPlaybookCard?
+    @State private var showCreatePlaybook = false
 
     var body: some View {
         NavigationStack {
@@ -500,6 +537,12 @@ struct MoloReviewsView: View {
             }
             .presentationDetents([.medium, .large])
         }
+        .sheet(isPresented: $showCreatePlaybook) {
+            MoloPlaybookCreateSheet(defaultCategory: playbookCat == "inbox" ? "work" : playbookCat) { cat, topic, title, rule, insight, idemKey in
+                await vm.createPlaybookCard(category: cat, topic: topic, title: title, rule: rule, insight: insight, dateStr: vm.selectedDate, idempotencyKey: idemKey)
+            }
+            .presentationDetents([.medium, .large])
+        }
         .task {
             let seed = app.openReviewDate
             if seed != nil { app.openReviewDate = nil; topTab = 0; dailyType = 0 }
@@ -534,7 +577,7 @@ struct MoloReviewsView: View {
         .task {
             while !Task.isCancelled {
                 if !vm.runningJobs.isEmpty { await vm.refreshJobs(periodicType: periodicType) }
-                try? await Task.sleep(nanoseconds: 4_500_000_000)
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
     }
@@ -605,13 +648,28 @@ struct MoloReviewsView: View {
             Text(err).font(.system(size: 12)).foregroundStyle(V5.amber)
         }
         if !vm.runningJobs.isEmpty {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("后台运行中：\(vm.runningJobs.map(\.label).joined(separator: "、"))")
-                    .font(.system(size: 12.5, weight: .medium)).foregroundStyle(V5.accent)
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                let earliestMs = vm.runningJobs.compactMap(\.started_ms).min() ?? nowMs()
+                let elapsedSec = max(0, Int(ctx.date.timeIntervalSince1970) - earliestMs / 1000)
+                let elapsedText = elapsedSec >= 60 ? "\(elapsedSec / 60) 分 \(elapsedSec % 60) 秒" : "\(elapsedSec) 秒"
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("后台运行中：\(vm.runningJobs.map(\.label).joined(separator: "、"))")
+                            .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(V5.accent)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text("已耗时 \(elapsedText)")
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(V5.accent)
+                    }
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .tint(V5.accent)
+                }
+                .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                .background(V5.accentSoft, in: RoundedRectangle(cornerRadius: 12))
             }
-            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-            .background(V5.accentSoft, in: RoundedRectangle(cornerRadius: 12))
         } else if let f = vm.recentFailedJob {
             Text("最近补跑未完成：\(f.label)（\(f.error ?? "受门禁或配额限制")）")
                 .font(.system(size: 12)).foregroundStyle(V5.red)
@@ -987,12 +1045,30 @@ struct MoloReviewsView: View {
                     pbChip("relationship", "亲密关系 (\(rel.count))")
                 }
             }
-            if canDistill {
-                HStack(spacing: 8) {
-                    Text("将同类经验去重归并为 1–2 句核心准则，原话折叠保留")
+            HStack(spacing: 8) {
+                if canDistill {
+                    Text("将同类经验去重归并为 1–2 句核心准则")
                         .font(.system(size: 12))
                         .foregroundStyle(V5.sub)
-                    Spacer(minLength: 6)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    showCreatePlaybook = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus").font(.system(size: 11, weight: .bold))
+                        Text("存入经验").font(.system(size: 12, weight: .semibold))
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(V5.card, in: Capsule())
+                    .overlay(Capsule().stroke(V5.line, lineWidth: 1))
+                    .foregroundStyle(V5.ink)
+                }
+                .buttonStyle(.plain)
+                if canDistill {
                     Button {
                         Task { await vm.distillPlaybook(category: playbookCat) }
                     } label: {
@@ -1427,6 +1503,117 @@ struct MoloPlaybookEditSheet: View {
                         onSave(["title": title, "insight": insight, "actionable_rule": rule, "display_category": cat])
                         dismiss()
                     }.fontWeight(.semibold)
+                }
+            }
+        }
+    }
+}
+
+struct MoloPlaybookCreateSheet: View {
+    let defaultCategory: String
+    var onCreate: (String, String, String, String, String, String) async -> String?
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var cat: String
+    @State private var topic: String
+    @State private var title: String = ""
+    @State private var rule: String = ""
+    @State private var insight: String = ""
+    @State private var idemKey: String = "pbcreate-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8).lowercased())"
+    @State private var saving: Bool = false
+    @State private var errMsg: String?
+
+    private let presetTopics = ["工作推进", "研发项目", "客户沟通", "领导沟通", "亲密关系", "长辈沟通"]
+
+    init(defaultCategory: String, onCreate: @escaping (String, String, String, String, String, String) async -> String?) {
+        self.defaultCategory = defaultCategory
+        self.onCreate = onCreate
+        let safeCat = (defaultCategory == "social" || defaultCategory == "relationship") ? defaultCategory : "work"
+        _cat = State(initialValue: safeCat)
+        _topic = State(initialValue: safeCat == "relationship" ? "亲密关系" : "工作推进")
+    }
+
+    private func resetIdem() {
+        idemKey = "pbcreate-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8).lowercased())"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let err = errMsg {
+                    Section {
+                        Text(err).font(.system(size: 13)).foregroundStyle(V5.red)
+                    }
+                }
+                Section("分类") {
+                    Picker("分类", selection: $cat) {
+                        Text("工作经验").tag("work")
+                        Text("社交秘诀").tag("social")
+                        Text("亲密关系").tag("relationship")
+                    }.pickerStyle(.segmented)
+                        .onChange(of: cat) { _, _ in resetIdem() }
+                }
+                Section("场景维度") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(presetTopics, id: \.self) { t in
+                                Button {
+                                    topic = t
+                                    if t == "亲密关系" { cat = "relationship" }
+                                    else if t == "长辈沟通" { cat = "social" }
+                                    resetIdem()
+                                } label: {
+                                    Text(t)
+                                        .font(.system(size: 12.5, weight: topic == t ? .semibold : .medium))
+                                        .padding(.horizontal, 10).padding(.vertical, 5)
+                                        .background(topic == t ? V5.accent : V5.cardSoft, in: Capsule())
+                                        .foregroundStyle(topic == t ? .white : V5.ink)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    TextField("自定义维度标签（最多 40 字）", text: $topic)
+                        .onChange(of: topic) { _, _ in resetIdem() }
+                }
+                Section("核心准则（存入后受人工保护，AI 精炼不覆盖）") {
+                    TextField("标题（选填，留空自动提炼）", text: $title)
+                        .onChange(of: title) { _, _ in resetIdem() }
+                    TextField("可执行准则（1–2 句话，最多 1000 字）", text: $rule, axis: .vertical).lineLimit(2...5)
+                        .onChange(of: rule) { _, _ in resetIdem() }
+                    TextField("补充背景 / 续聊心得（选填，最多 2000 字）", text: $insight, axis: .vertical).lineLimit(2...5)
+                        .onChange(of: insight) { _, _ in resetIdem() }
+                }
+            }
+            .navigationTitle("存入经验库")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(saving)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "保存中…" : "存入") {
+                        let cTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cRule = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cInsight = insight.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if cTopic.count > 40 { errMsg = "维度标签最多 40 字"; return }
+                        if cTitle.count > 120 { errMsg = "标题最多 120 字"; return }
+                        if cRule.count > 1000 { errMsg = "核心准则最多 1000 字（当前 \(cRule.count) 字）"; return }
+                        if cInsight.count > 2000 { errMsg = "补充说明最多 2000 字（当前 \(cInsight.count) 字）"; return }
+                        errMsg = nil
+                        saving = true
+                        Task {
+                            let err = await onCreate(cat, cTopic, cTitle, cRule, cInsight, idemKey)
+                            saving = false
+                            if let err {
+                                errMsg = err
+                            } else {
+                                dismiss()
+                            }
+                        }
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(saving || (rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && insight.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
             }
         }

@@ -3757,6 +3757,189 @@ def distill_playbook_category(
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+PLAYBOOK_FIELD_LIMITS = {
+    "title": 120,
+    "actionable_rule": 1000,
+    "insight": 2000,
+    "topic": 40,
+    "source_quote": 500,
+}
+
+
+def create_manual_playbook_card(
+    *,
+    store: MoloStateStore,
+    cfg: dict[str, Any],
+    output_dir: Path,
+    category: str,
+    title: str = "",
+    actionable_rule: str = "",
+    insight: str = "",
+    topic: str = "",
+    date_str: Optional[str] = None,
+    source_quote: str = "",
+    idem_key: Optional[str] = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """手动/从追问对话一键存入一条受人工保护的核心经验准则（manual_edited=1，支持幂等重试，AI 精炼不会覆盖其文案）。"""
+    if category not in ("work", "social", "relationship"):
+        raise ValueError("invalid_playbook_category")
+    tz = tz_from_cfg(cfg)
+    raw_d = str(date_str or "").strip()
+    if raw_d:
+        try:
+            d_str = dt.date.fromisoformat(raw_d).isoformat()
+        except ValueError as exc:
+            raise ValueError("invalid_date") from exc
+    else:
+        d_str = dt.datetime.now(tz).date().isoformat()
+
+    clean_rule = str(actionable_rule or "").strip()
+    clean_insight = str(insight or "").strip()
+    clean_title = str(title or "").strip()
+    clean_topic = str(topic or "").strip()
+    clean_quote = str(source_quote or "").strip()
+    for fname, fval in (
+        ("title", clean_title),
+        ("actionable_rule", clean_rule),
+        ("insight", clean_insight),
+        ("topic", clean_topic),
+        ("source_quote", clean_quote),
+    ):
+        if len(fval) > PLAYBOOK_FIELD_LIMITS[fname]:
+            raise ValueError(f"field_too_long:{fname}:{PLAYBOOK_FIELD_LIMITS[fname]}")
+    if not clean_rule and not clean_insight:
+        raise ValueError("empty_playbook_content")
+    if not clean_title:
+        seed = clean_rule or clean_insight
+        first_part = re.split(r"[。！？；;\n]", seed, maxsplit=1)[0].strip()
+        clean_title = (first_part or seed)[:32]
+    if not clean_insight:
+        clean_insight = clean_rule
+
+    ts = now_ms()
+    active_status = "approved" if category == "relationship" else "active"
+    clean_idem = str(idem_key or "").strip()[:120]
+    req_sig = molo_llm.sha256_short(
+        json.dumps(
+            {
+                "category": category, "date": d_str, "topic": clean_topic,
+                "title": clean_title, "rule": clean_rule, "insight": clean_insight, "quote": clean_quote,
+            },
+            sort_keys=True, ensure_ascii=False,
+        ),
+        24,
+    )
+    card_id = f"mp-{molo_llm.sha256_short(f'{category}|{d_str}|{clean_title}|{ts}|{uuid.uuid4().hex[:6]}', 10)}"
+    ev_list = [{
+        "card_id": card_id,
+        "date": d_str,
+        "title": clean_title,
+        "source_quote": clean_quote,
+        "insight": clean_insight[:180],
+    }] if clean_quote else []
+    card_obj = {
+        "card_id": card_id,
+        "display_category": category,
+        "date": d_str,
+        "topic": clean_topic,
+        "title": clean_title,
+        "insight": clean_insight,
+        "actionable_rule": clean_rule,
+        "source_quote": clean_quote,
+        "status": active_status,
+        "version": 1,
+        "manual_edited": 1,
+        "is_principle": 1,
+        "evidence_count": 1,
+        "evidence": ev_list,
+    }
+    mirror_synced = True
+    rel_p = f"playbook/{category}.md"
+    target_key = f"mirror:{rel_p}"
+
+    if not dry_run:
+        replayed_card: Optional[dict[str, Any]] = None
+        with store.write_tx() as conn:
+            if clean_idem:
+                existing_idem = conn.execute(
+                    "select request_hash, response_json from api_idempotency where idem_key=? and endpoint='playbook_create'",
+                    (clean_idem,),
+                ).fetchone()
+                if existing_idem is not None:
+                    if str(existing_idem["request_hash"] or "") != req_sig:
+                        return {"ok": False, "error": "idempotency_key_conflict", "_http_status": 409}
+                    try:
+                        prev_resp = json.loads(existing_idem["response_json"] or "{}")
+                        if isinstance(prev_resp, dict) and isinstance(prev_resp.get("card"), dict):
+                            replayed_card = prev_resp["card"]
+                    except ValueError:
+                        replayed_card = None
+            if replayed_card is None:
+                conn.execute(
+                    "insert into playbook_cards("
+                    "card_id, source_identity, initial_category, display_category, date, topic, "
+                    "title, insight, actionable_rule, source_key, source_quote, model, status, "
+                    "version, source_changed_note, manual_edited, is_principle, evidence_count, "
+                    "evidence_json, created_ms, decided_ms"
+                    ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        card_id, None, category, category, d_str, clean_topic,
+                        clean_title, clean_insight, clean_rule, None, clean_quote,
+                        "manual_chat", active_status, 1, 0, 1, 1, 1,
+                        json.dumps(ev_list, ensure_ascii=False), ts, ts,
+                    ),
+                )
+                store.bump_outbox_in_tx(conn, target_key, "mirror", rel_path=rel_p)
+                if clean_idem:
+                    conn.execute(
+                        "insert into api_idempotency("
+                        "idem_key, endpoint, request_hash, state, response_json, status_code, created_ms, updated_ms"
+                        ") values(?,?,?,?,?,?,?,?)",
+                        (
+                            clean_idem, "playbook_create", req_sig, "completed",
+                            json.dumps({"ok": True, "card": card_obj}, ensure_ascii=False), 200, ts, ts,
+                        ),
+                    )
+            else:
+                card_obj = replayed_card
+
+        with _publish_lock(store.state_dir):
+            with store.read_tx() as conn:
+                cur_cards = [
+                    dict(r)
+                    for r in conn.execute(
+                        "select * from playbook_cards where display_category=? and status=? "
+                        "order by coalesce(is_principle,0) desc, coalesce(evidence_count,1) desc, date desc, created_ms desc",
+                        (category, active_status),
+                    ).fetchall()
+                ]
+                ob = conn.execute("select desired_revision from delivery_outbox where target_key=?", (target_key,)).fetchone()
+                snap_rev = int(ob["desired_revision"]) if ob else None
+            md_text = render_playbook_markdown(category, cur_cards, tz)
+            md_path = output_dir / "playbook" / f"{category}.md"
+            md_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(md_path, md_text)
+            _record_local_rendered(store, rel_p, md_text, snap_rev, dry_run=False)
+        flush_delivery_outbox(store, cfg, output_dir, dry_run=False)
+        with store.read_tx() as conn:
+            ob_after = conn.execute(
+                "select status, desired_revision, delivered_revision from delivery_outbox where target_key=?",
+                (target_key,),
+            ).fetchone()
+            if ob_after is not None:
+                mirror_synced = (
+                    str(ob_after["status"]) == "delivered"
+                    and int(ob_after["delivered_revision"] or 0) >= int(ob_after["desired_revision"] or 0)
+                )
+
+    return {
+        "ok": True,
+        "mirror_synced": mirror_synced,
+        "card": card_obj,
+    }
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Molo Phase 1B/1C 两段式双模型复盘与 07:30 Apple 提醒引擎")
     parser.add_argument("--config", help="配置文件路径（默认 scripts/config.json）")
@@ -3764,6 +3947,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--stage", default="both", choices=("both", "work_base", "evening_base", "late_delta", "correction_delta"))
     parser.add_argument("--period", choices=("weekly", "monthly", "yearly", "custom"), help="生成周报、月报、年报或自定义区间专项复盘")
     parser.add_argument("--distill-playbook", choices=("work", "social", "relationship"), help="AI 精炼合并指定分类经验库")
+    parser.add_argument("--add-playbook", action="store_true", help="直接新增一条受保护核心经验准则到经验库")
+    parser.add_argument("--category", default="work", choices=("work", "social", "relationship"), help="经验分类（仅 --add-playbook）")
+    parser.add_argument("--title", default="", help="经验标题（选填，仅 --add-playbook）")
+    parser.add_argument("--rule", default="", help="核心可执行准则（仅 --add-playbook）")
+    parser.add_argument("--insight", default="", help="底层洞见补充（选填，仅 --add-playbook）")
+    parser.add_argument("--quote", default="", help="来源原话或案例（选填，仅 --add-playbook）")
     parser.add_argument("--start-date", help="自定义区间开始日期 YYYY-MM-DD（仅 --period custom）")
     parser.add_argument("--end-date", help="自定义区间结束日期 YYYY-MM-DD（仅 --period custom）")
     parser.add_argument("--topic", default="", help="自定义区间聚焦主题（选填，仅 --period custom）")
@@ -3797,24 +3986,37 @@ def main(argv: Optional[list[str]] = None) -> int:
     state_dir = Path(raw_state).resolve() if os.path.isabs(raw_state) else (cfg_path.parent / raw_state).resolve()
     output_dir = Path(raw_output).resolve() if os.path.isabs(raw_output) else (cfg_path.parent / raw_output).resolve()
 
+    effective_dry = bool(args.dry_run or args.mock_file)
+    if args.add_playbook:
+        store_dir = (state_dir / "dry_run") if effective_dry else state_dir
+        store = MoloStateStore(store_dir)
+        res = create_manual_playbook_card(
+            store=store, cfg=cfg, output_dir=output_dir,
+            category=args.category, title=args.title, actionable_rule=args.rule,
+            insight=args.insight, topic=args.topic, date_str=args.date,
+            source_quote=args.quote, dry_run=effective_dry,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
     if args.distill_playbook:
-        store_dir = (state_dir / "dry_run") if args.dry_run else state_dir
+        store_dir = (state_dir / "dry_run") if effective_dry else state_dir
         store = MoloStateStore(store_dir)
         res = distill_playbook_category(
             store=store, cfg=cfg, output_dir=output_dir,
-            category=args.distill_playbook, dry_run=args.dry_run, force_mock_llm=args.mock_llm,
+            category=args.distill_playbook, dry_run=effective_dry, force_mock_llm=bool(args.mock_llm or args.mock_file),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
     if args.period:
-        store_dir = (state_dir / "dry_run") if args.dry_run else state_dir
+        store_dir = (state_dir / "dry_run") if effective_dry else state_dir
         store = MoloStateStore(store_dir)
         res = run_periodic_review(
             store=store, cfg=cfg, output_dir=output_dir,
             period_type=args.period, target_date=args.date,
             start_date=args.start_date, end_date=args.end_date, focus_topic=args.topic,
-            dry_run=args.dry_run, force_mock_llm=args.mock_llm,
+            dry_run=effective_dry, force_mock_llm=bool(args.mock_llm or args.mock_file),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
