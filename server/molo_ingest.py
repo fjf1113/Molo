@@ -1493,12 +1493,18 @@ class AsyncIngestManager:
                             dev_set.add(str(d))
                 # Prefer explicitly bound active capture devices so retired test devices never permanently block readiness!
                 bound_active: set[str] = set()
+                revoked_only: set[str] = set()
                 try:
                     for (bd,) in self.conn.execute(
                         "select distinct bound_client_device from devices where revoked=0 and role='capture' and bound_client_device is not null"
                     ).fetchall():
                         if bd:
                             bound_active.add(str(bd))
+                    for (rbd,) in self.conn.execute(
+                        "select distinct bound_client_device from devices where revoked=1 and role='capture' and bound_client_device is not null"
+                    ).fetchall():
+                        if rbd and str(rbd) not in bound_active:
+                            revoked_only.add(str(rbd))
                 except sqlite3.OperationalError:
                     pass
                 if bound_active:
@@ -1571,6 +1577,22 @@ class AsyncIngestManager:
                 d_tail_conf = "provisional_tail"
                 d_phone_proof = "none"
 
+                if device is not None:
+                    revoked_only = set()
+                    try:
+                        has_active = self.conn.execute(
+                            "select 1 from devices where revoked=0 and role='capture' and bound_client_device=? limit 1",
+                            (dev,),
+                        ).fetchone()
+                        has_revoked = self.conn.execute(
+                            "select 1 from devices where revoked=1 and role='capture' and bound_client_device=? limit 1",
+                            (dev,),
+                        ).fetchone()
+                        if has_revoked and not has_active:
+                            revoked_only.add(dev)
+                    except sqlite3.OperationalError:
+                        pass
+
                 # Check persisted coverage (only populated by future schema_version >= 2!)
                 day_str = datetime.datetime.fromtimestamp(from_ms / 1000).date().isoformat()
                 cov = self.conn.execute(
@@ -1579,7 +1601,15 @@ class AsyncIngestManager:
                 ).fetchone()
                 has_persisted_cov = bool(cov and int(cov[0] or 0) >= to_ms)
 
-                if ps is None:
+                if dev in revoked_only:
+                    # Explicitly revoked/reinstalled capture device cannot send future heartbeats;
+                    # once its already-uploaded M1 chunks finish ASR (d_mac_ready), it must not block today's review,
+                    # while keeping tail_confidence provisional unless persisted coverage verified it.
+                    d_phone_queue_ready = True
+                    d_track_ready = True
+                    d_tail_conf = "confirmed_complete" if has_persisted_cov else "provisional_tail"
+                    d_phone_proof = "revoked_device_mac_only"
+                elif ps is None:
                     if has_persisted_cov:
                         d_phone_queue_ready = True
                         d_track_ready = True

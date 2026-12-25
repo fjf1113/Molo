@@ -3097,7 +3097,12 @@ def process_single_day(
             "work_cutoff_ms": work_cutoff_ms,
             "override_changes": len(new_changes),
             "stages": {
-                k: {"status": v.get("status"), "new_todos": v.get("new_todos", 0), "second_opinion": v.get("second_opinion_status")}
+                k: {
+                    "status": v.get("status"),
+                    "new_todos": v.get("new_todos", 0),
+                    "second_opinion": v.get("second_opinion_status"),
+                    **({"blocking_reasons": v.get("blocking_reasons")} if v.get("blocking_reasons") else {}),
+                }
                 for k, v in stage_results.items()
             },
             "markdown_path": str(((output_dir / "dry_run") if dry_run else output_dir) / "daily" / f"{date_str}.md"),
