@@ -88,14 +88,53 @@ struct TodayStream: View {
     }
     private func keep(_ it: StreamItem) -> Bool {
         switch (lens, it) {
+        case (.spark, .mark): return true
+        case (.spark, _): return false
         case (_, .mark): return true
         case (.all, _): return true
         case (.focus, .scene(_, let minor)): return !minor
         case (.focus, .gap): return true
         case (.stress, .scene(let s, _)): return (s.stress ?? 0) >= 40 || s.v5?.improve != nil
-        case (.spark, .scene(let s, _)): return s.sparkN > 0
         default: return false
         }
+    }
+
+    /// 按标记时间窗从当天手表心率与重叠场景中匹配心率均值及压力状态（全天标记不硬塞心率）
+    private func markBadge(for mark: MoloContextMark) -> (String, Color, Color)? {
+        if MoloMeta.isAllDayMark(mark) { return nil }
+        let winStart: Int
+        let winEnd: Int
+        if let e = mark.end_ms, e > mark.start_ms {
+            winStart = mark.start_ms
+            winEnd = e
+        } else {
+            winStart = mark.start_ms - 5 * 60_000
+            winEnd = mark.start_ms + 5 * 60_000
+        }
+        let hrSamples = (day.hr ?? []).filter { $0.t >= winStart && $0.t <= winEnd }.map(\.bpm)
+        let overlapping = scenes.filter { $0.a < winEnd && $0.b > winStart }
+        let avgHR: Int? = {
+            if !hrSamples.isEmpty {
+                return Int((hrSamples.reduce(0.0, +) / Double(hrSamples.count)).rounded())
+            }
+            let segHR = overlapping
+                .flatMap(\.segments)
+                .filter { $0.start_ms < winEnd && $0.end_ms > winStart }
+                .compactMap(\.hr)
+            return segHR.isEmpty ? nil : (segHR.reduce(0, +) / segHR.count)
+        }()
+        let maxStress = overlapping.compactMap(\.stress).max()
+        let hrText = avgHR.map { " · ♥ \($0)" } ?? ""
+        if let st = maxStress, st >= 50 {
+            return (String(localized: "压力偏高") + hrText, V5.amber, V5.amberSoft)
+        }
+        if let st = maxStress, st <= 25, (winEnd - winStart) >= 20 * 60_000, mark.tag != "workout" {
+            return (String(localized: "低压专注") + hrText, V5.green, V5.greenSoft)
+        }
+        if let hr = avgHR {
+            return ("♥ \(hr)", V5.blue, V5.blueSoft)
+        }
+        return nil
     }
 
     var body: some View {
@@ -105,7 +144,11 @@ struct TodayStream: View {
             lensBar(all)
             if xray { XrayLine(text: xrayMeta) }
             HStack {
-                Text("叙事时间流 · \(shown.filter { if case .scene = $0 { return true }; return false }.count) 段")
+                if lens == .spark {
+                    Text("我的标记 · \(shown.count) 条")
+                } else {
+                    Text("叙事时间流 · \(shown.filter { if case .scene = $0 { return true }; return false }.count) 段")
+                }
                 Spacer()
                 Text(fullDate)
             }.font(.system(size: 11.5, weight: .semibold)).foregroundStyle(V5.faint).padding(.top, 2)
@@ -115,7 +158,7 @@ struct TodayStream: View {
                 }
             }
             if shown.isEmpty {
-                Text(lens == .spark ? "这天还没有带灵感的段" : lens == .stress ? "这天没有压力明显偏高的段" : "没有要看的段")
+                Text(lens == .spark ? "这天还没有手动场景标记" : lens == .stress ? "这天没有压力明显偏高的段" : "没有要看的段")
                     .font(.system(size: 13.5)).foregroundStyle(V5.sub).frame(maxWidth: .infinity).padding(.vertical, 28).porcelain(20)
             }
             let hidden = all.count - shown.count
@@ -145,7 +188,7 @@ struct TodayStream: View {
 
     private func lensBar(_ all: [StreamItem]) -> some View {
         let n = all.filter { if case .scene = $0 { return true }; return false }.count
-        let names: [(Lens, String)] = [(.focus, String(localized: "只看重点")), (.stress, String(localized: "压力波动")), (.spark, String(localized: "含灵感段")), (.all, String(localized: "全部 \(n)"))]
+        let names: [(Lens, String)] = [(.focus, String(localized: "只看重点")), (.stress, String(localized: "压力波动")), (.spark, String(localized: "我的标记")), (.all, String(localized: "全部 \(n)"))]
         return HStack(spacing: 6) {
             ForEach(names, id: \.0) { k, label in
                 Button { withAnimation(.easeInOut(duration: 0.18)) { lens = k } } label: {
@@ -169,7 +212,7 @@ struct TodayStream: View {
                 switch it {
                 case .scene(let s, let minor): minor ? AnyView(minorRow(s)) : AnyView(card(s))
                 case .gap(let a, let b, let why): AnyView(gapCard(a, b, why))
-                case .mark(let m): AnyView(MoloTimelineMarkRow(mark: m, onTap: { onTapMark(m) }, onDelete: { onDeleteMark(m) }))
+                case .mark(let m): AnyView(MoloTimelineMarkRow(mark: m, badge: markBadge(for: m), onTap: { onTapMark(m) }, onDelete: { onDeleteMark(m) }))
                 }
             }.padding(.bottom, 10)
         }
@@ -294,6 +337,7 @@ struct MonthCalendarSheet: View {
 /// 时间轴内联标记卡（点开可补全主题/起止时间/地点，右侧垃圾桶与长按均支持一键删除）
 struct MoloTimelineMarkRow: View {
     let mark: MoloContextMark
+    var badge: (String, Color, Color)? = nil
     let onTap: () -> Void
     let onDelete: () -> Void
 
@@ -312,42 +356,57 @@ struct MoloTimelineMarkRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 8) {
             Button(action: onTap) {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 6) {
+                    // 顶行：左侧图标 + 时间 + 地点，右侧心率/压力徽章（与普通卡片竖直对齐，绝不挤爆）
+                    HStack(spacing: 5) {
                         Image(systemName: isQuickPin ? "mappin.and.ellipse" : MoloMeta.tagIcon(mark.tag))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(mark.isExcluded ? V5.amber : V5.accent)
                         Text(timeLabel)
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .foregroundStyle(mark.isExcluded ? V5.amber : V5.accent)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        if let loc = mark.location, !loc.isEmpty {
+                            Text("· \(loc)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(V5.sub)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        if let b = badge {
+                            V5Chip(text: b.0, color: b.1, bg: b.2)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    // 次行：场景标签胶囊 + 待同步标志 + 标题（空间充裕不拥挤）
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(isQuickPin ? "快捷打点" : MoloMeta.tagLabel(mark.tag))
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(mark.isExcluded ? V5.amber : V5.sub)
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(mark.isExcluded ? V5.amberSoft : V5.cardSoft, in: Capsule())
-                        if let loc = mark.location, !loc.isEmpty {
-                            Text("· \(loc)").font(.system(size: 11.5)).foregroundStyle(V5.sub).lineLimit(1)
-                        }
+                            .fixedSize(horizontal: true, vertical: false)
                         if mark.source == "ios_pending" {
                             Text("待同步")
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(V5.amber)
                                 .padding(.horizontal, 5).padding(.vertical, 1.5)
                                 .background(V5.amberSoft, in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        Spacer(minLength: 0)
-                    }
-                    if isQuickPin {
-                        Text("待补充主题与时间段 · 点此编辑")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(V5.accent)
-                    } else {
-                        Text(mark.title.isEmpty ? MoloMeta.tagLabel(mark.tag) : mark.title)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(V5.ink)
-                            .multilineTextAlignment(.leading)
+                        if isQuickPin {
+                            Text("待补充主题与时间段 · 点此编辑")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(V5.accent)
+                        } else {
+                            Text(mark.title.isEmpty ? MoloMeta.tagLabel(mark.tag) : mark.title)
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(V5.ink)
+                                .multilineTextAlignment(.leading)
+                        }
                     }
                     if !mark.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(mark.note)
@@ -366,7 +425,7 @@ struct MoloTimelineMarkRow: View {
                 Image(systemName: "trash")
                     .font(.system(size: 13))
                     .foregroundStyle(V5.faint)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 26)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

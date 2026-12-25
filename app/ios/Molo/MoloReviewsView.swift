@@ -29,6 +29,7 @@ final class MoloReviewsVM: ObservableObject {
 
     private var idemCache: [String: String] = [:]
     private var requestedPeriodicType: String = "weekly"
+    private var seenFinishedJobIds: Set<String> = []
     private var loadGen: UInt64 = 0
     private var lastPrefetchAt: Date?
     private var lastPrefetchKey: String = ""
@@ -97,20 +98,25 @@ final class MoloReviewsVM: ObservableObject {
                 dayMarks = []
             }
         }
-        // 未连上家里 Mac 时直接离线可读，不等待多个 12 秒网络超时（演示模式除外）
+        // 未连上家里 Mac 时：若正处于网络微波动的 0.2s 重探窗口先短暂等待，避免误闪「离线模式」
         if !startedDemo && ServerLink.shared.active == nil {
-            isOffline = true
-            offlineSyncedAt = MoloReviewCache.lastSyncedAt
-            cachedDayCount = MoloReviewCache.cachedDailyDates().count
-            errorMsg = nil
-            return
+            for _ in 0..<6 where ServerLink.shared.active == nil && ServerLink.shared.testing {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            if ServerLink.shared.active == nil {
+                isOffline = true
+                offlineSyncedAt = MoloReviewCache.lastSyncedAt
+                cachedDayCount = MoloReviewCache.cachedDailyDates().count
+                errorMsg = nil
+                return
+            }
         }
         async let rList = try? MoloAPI.get("/v1/molo/reviews?limit=30", as: MoloReviewsListResp.self, timeout: 12)
         async let rPb = try? MoloAPI.get("/v1/molo/playbooks", as: MoloPlaybooksResp.self, timeout: 12)
         async let rJobs = try? MoloAPI.get("/v1/molo/jobs", as: MoloJobsResp.self, timeout: 8)
         async let rDays = try? Server.call("/v1/days")
         let (l, p, j, dObj) = await (rList, rPb, rJobs, rDays)
-        guard gen == loadGen && DemoV5.on == startedDemo else { return }
+        guard !Task.isCancelled && gen == loadGen && DemoV5.on == startedDemo else { return }
         if let daysMap = dObj?["days"] as? [String: [String: Any]] {
             let set = Set(daysMap.compactMap { (k, v) in
                 let rec = (v["recorded_ms"] as? Int) ?? 0
@@ -163,21 +169,27 @@ final class MoloReviewsVM: ObservableObject {
                 dayMarks = []
             }
         }
-        guard startedDemo || ServerLink.shared.active != nil else {
-            isOffline = true
-            return
+        if !startedDemo && ServerLink.shared.active == nil {
+            for _ in 0..<6 where ServerLink.shared.active == nil && ServerLink.shared.testing {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            guard ServerLink.shared.active != nil else {
+                isOffline = true
+                return
+            }
         }
         if let resp = try? await MoloAPI.get(path, as: MoloReviewDetailResp.self, timeout: 12) {
-            guard selectedDate == dateStr && DemoV5.on == startedDemo else { return }
+            guard !Task.isCancelled && selectedDate == dateStr && DemoV5.on == startedDemo else { return }
             isOffline = false
             detail = resp
             dayMarks = resp.context_marks ?? []
             cachedDayCount = MoloReviewCache.cachedDailyDates().count
         } else {
-            guard selectedDate == dateStr && DemoV5.on == startedDemo else { return }
+            guard !Task.isCancelled && selectedDate == dateStr && DemoV5.on == startedDemo else { return }
             if detail?.date != dateStr { detail = nil; dayMarks = [] }
             if let mk = try? await MoloAPI.get("/v1/molo/marks?date=\(dateStr)", as: MoloMarksResp.self, timeout: 8) {
-                guard selectedDate == dateStr && DemoV5.on == startedDemo else { return }
+                guard !Task.isCancelled && selectedDate == dateStr && DemoV5.on == startedDemo else { return }
+                isOffline = false
                 dayMarks = mk.marks ?? []
             }
         }
@@ -192,13 +204,23 @@ final class MoloReviewsVM: ObservableObject {
         } else {
             periodicItems = []
         }
-        guard startedDemo || ServerLink.shared.active != nil else {
-            isOffline = true
-            return
+        if !startedDemo && ServerLink.shared.active == nil {
+            for _ in 0..<6 where ServerLink.shared.active == nil && ServerLink.shared.testing {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            guard ServerLink.shared.active != nil else {
+                isOffline = true
+                return
+            }
         }
         if let resp = try? await MoloAPI.get(path, as: MoloPeriodicResp.self, timeout: 12),
            let list = resp.periodic {
-            guard requestedPeriodicType == type && DemoV5.on == startedDemo else { return }
+            guard !Task.isCancelled && requestedPeriodicType == type && DemoV5.on == startedDemo else { return }
+            isOffline = false
+            if !startedDemo && !DemoV5.on {
+                MoloReviewCache.markSyncedNow()
+            }
+            offlineSyncedAt = MoloReviewCache.lastSyncedAt
             periodicItems = list
         }
     }
@@ -364,6 +386,25 @@ final class MoloReviewsVM: ObservableObject {
         }
     }
 
+    func distillPlaybook(category: String) async {
+        guard DemoV5.on || ServerLink.shared.active != nil else {
+            toast = "当前处于离线模式，回家连 Wi-Fi 后再精炼经验库"
+            return
+        }
+        let catZh = category == "work" ? "工作经验" : (category == "social" ? "社交秘诀" : "亲密关系")
+        do {
+            _ = try await MoloAPI.post("/v1/molo/playbooks/distill", json: ["category": category], as: MoloSimpleResp.self, timeout: 25)
+            toast = DemoV5.on ? "演示模式：已精炼合并\(catZh)" : "已启动后台「AI 精炼合并\(catZh)」，完成后将自动刷新"
+            if DemoV5.on {
+                await loadOverview(selectDate: selectedDate)
+            } else {
+                await refreshJobs()
+            }
+        } catch {
+            toast = "精炼启动失败：\(error.localizedDescription)"
+        }
+    }
+
     func deleteMark(_ mark: MoloContextMark) async {
         let synced = await MoloMarkQueue.shared.deleteMark(mark)
         toast = synced ? "已删除场景标记" : "已在本地移除，回家连 Wi-Fi 后自动同步删除"
@@ -374,8 +415,17 @@ final class MoloReviewsVM: ObservableObject {
         if let j = try? await MoloAPI.get("/v1/molo/jobs", as: MoloJobsResp.self, timeout: 8),
            let list = j.jobs {
             let hadRunning = !runningJobs.isEmpty
+            let nowMsVal = Int(Date().timeIntervalSince1970 * 1000)
+            let newlyDone = list.filter { job in
+                job.status == "done"
+                    && !seenFinishedJobIds.contains(job.job_id)
+                    && (job.finished_ms ?? 0) > (nowMsVal - 60_000)
+            }
+            for job in list where job.status != "running" {
+                seenFinishedJobIds.insert(job.job_id)
+            }
             jobs = list
-            if hadRunning && runningJobs.isEmpty {
+            if (hadRunning && runningJobs.isEmpty) || !newlyDone.isEmpty {
                 await loadOverview(selectDate: selectedDate)
                 await loadPeriodic(type: periodicType)
             }
@@ -388,6 +438,7 @@ struct MoloReviewsView: View {
     @StateObject private var vm = MoloReviewsVM()
     @ObservedObject private var markQ = MoloMarkQueue.shared
     @ObservedObject private var remPrefs = MoloReminderPrefsStore.shared
+    @ObservedObject private var serverLink = ServerLink.shared
 
     @State private var topTab: Int = 0          // 0 每日 · 1 周期（周/月/年/自定义） · 2 经验库
     @State private var dailyType: Int = 0       // 0 工作 · 1 生活 · 2 待办 · 3 标记
@@ -463,6 +514,13 @@ struct MoloReviewsView: View {
         }
         .onChange(of: markQ.syncNonce) { _, _ in
             Task { await vm.loadDetail(for: vm.selectedDate) }
+        }
+        .onChange(of: serverLink.active?.id) { _, newId in
+            guard newId != nil, !app.demoDay, vm.isOffline else { return }
+            Task {
+                await vm.loadOverview(selectDate: vm.selectedDate)
+                if topTab == 1 { await vm.loadPeriodic(type: periodicType) }
+            }
         }
         .onChange(of: app.demoDay) { _, _ in
             let todayKey = MoloMeta.dateKey(Date())
@@ -597,50 +655,58 @@ struct MoloReviewsView: View {
         let markCnt = markQ.merged(server: vm.dayMarks, for: vm.selectedDate).count
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                ForEach(recent, id: \.key) { item in
-                    let sel = item.key == vm.selectedDate
-                    let hasGem = vm.reviews.first(where: { $0.date == item.key })?.has_gemini == true
-                    Button {
-                        Task { await vm.loadDetail(for: item.key) }
-                    } label: {
-                        Text(item.label + (hasGem ? " ✦" : ""))
-                            .font(.system(size: 13, weight: sel ? .bold : .medium))
-                            .foregroundStyle(sel ? .white : V5.ink)
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                            .background(sel ? V5.accent : V5.card, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button { showDatePicker = true } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "calendar").font(.system(size: 12, weight: .semibold))
-                        if !isRecent {
-                            Text(String(vm.selectedDate.suffix(5)))
-                                .font(.system(size: 12.5, weight: .bold).monospacedDigit())
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(recent, id: \.key) { item in
+                        let sel = item.key == vm.selectedDate
+                        let hasGem = vm.reviews.first(where: { $0.date == item.key })?.has_gemini == true
+                        Button {
+                            Task { await vm.loadDetail(for: item.key) }
+                        } label: {
+                            Text(item.label + (hasGem ? " ✦" : ""))
+                                .font(.system(size: 13, weight: sel ? .bold : .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(sel ? .white : V5.ink)
+                                .padding(.horizontal, 11).padding(.vertical, 6)
+                                .background(sel ? V5.accent : V5.card, in: Capsule())
                         }
+                        .buttonStyle(.plain)
                     }
-                    .foregroundStyle(isRecent ? V5.ink : .white)
-                    .padding(.horizontal, 11).padding(.vertical, 6)
-                    .background(isRecent ? V5.card : V5.accent, in: Capsule())
-                }
-                .buttonStyle(.plain)
 
-                Spacer(minLength: 0)
-
-                if !isRecent {
-                    Button {
-                        Task { await vm.loadDetail(for: todayKey) }
-                    } label: {
-                        Text("回到今天")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(V5.accent)
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(V5.accentSoft, in: Capsule())
+                    Button { showDatePicker = true } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "calendar").font(.system(size: 12, weight: .semibold))
+                            if !isRecent {
+                                Text(String(vm.selectedDate.suffix(5)))
+                                    .font(.system(size: 12.5, weight: .bold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(isRecent ? V5.ink : .white)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(isRecent ? V5.card : V5.accent, in: Capsule())
                     }
                     .buttonStyle(.plain)
+
+                    if !isRecent {
+                        Button {
+                            Task { await vm.loadDetail(for: todayKey) }
+                        } label: {
+                            Text("回到今天")
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(V5.accent)
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(V5.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
+                .padding(.vertical, 1)
             }
 
             Picker("类型", selection: $dailyType) {
@@ -909,6 +975,9 @@ struct MoloReviewsView: View {
             }
         }()
 
+        let canDistill = (playbookCat != "inbox" && current.count >= 2)
+        let isDistilling = vm.runningJobs.contains { $0.kind == "distill_playbook" }
+
         return VStack(alignment: .leading, spacing: 12) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -916,6 +985,30 @@ struct MoloReviewsView: View {
                     pbChip("work", "工作经验 (\(work.count))")
                     pbChip("social", "社交秘诀 (\(social.count))")
                     pbChip("relationship", "亲密关系 (\(rel.count))")
+                }
+            }
+            if canDistill {
+                HStack(spacing: 8) {
+                    Text("将同类经验去重归并为 1–2 句核心准则，原话折叠保留")
+                        .font(.system(size: 12))
+                        .foregroundStyle(V5.sub)
+                    Spacer(minLength: 6)
+                    Button {
+                        Task { await vm.distillPlaybook(category: playbookCat) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "wand.and.stars").font(.system(size: 11.5, weight: .semibold))
+                            Text(isDistilling ? "精炼中…" : "AI 精炼合并")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 11).padding(.vertical, 6)
+                        .background(V5.accent, in: Capsule())
+                        .foregroundStyle(.white)
+                    }
+                    .disabled(isDistilling)
+                    .buttonStyle(.plain)
                 }
             }
             if current.isEmpty {
@@ -1141,20 +1234,131 @@ struct MoloPlaybookCardView: View {
     var onEdit: () -> Void
     var onDelete: () -> Void
 
+    @State private var showEvidence = false
+
+    private var countBadgeStyle: (bg: Color, fg: Color, ring: Color) {
+        switch card.confirmCount {
+        case ...1:
+            return (V5.accent.opacity(0.11), V5.sub, .clear)
+        case 2:
+            return (V5.accent.opacity(0.24), V5.accent, .clear)
+        case 3:
+            return (V5.accent.opacity(0.52), .white, .clear)
+        case 4:
+            return (V5.accent.opacity(0.80), .white, .clear)
+        default:
+            return (V5.accent, .white, V5.amber.opacity(0.65))
+        }
+    }
+
     var body: some View {
+        let evItems = card.evidence ?? []
+        let hasHistory = !evItems.isEmpty
+        let badge = countBadgeStyle
+        let countText = card.confirmCount > 99 ? "99+" : "\(card.confirmCount)"
+
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(card.title).font(.system(size: 15.5, weight: .bold)).foregroundStyle(V5.ink)
-                Spacer()
-                Text(card.date).font(.system(size: 11.5).monospacedDigit()).foregroundStyle(V5.sub)
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let t = card.topic, !t.isEmpty {
+                        HStack(spacing: 6) {
+                            Text(t)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(V5.accent)
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(V5.accentSoft, in: Capsule())
+                            if card.isPrincipleCard {
+                                Text("核心准则")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(V5.green)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(V5.greenSoft, in: Capsule())
+                            }
+                            Text(card.date)
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(V5.faint)
+                        }
+                    }
+                    Text(card.title)
+                        .font(.system(size: 15.5, weight: .bold))
+                        .foregroundStyle(V5.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Text(countText)
+                    .font(.system(size: card.confirmCount > 9 ? 10.5 : 12, weight: .bold).monospacedDigit())
+                    .foregroundStyle(badge.fg)
+                    .frame(width: 24, height: 24)
+                    .background(badge.bg, in: Circle())
+                    .overlay(Circle().strokeBorder(badge.ring, lineWidth: badge.ring == .clear ? 0 : 1.5))
+                    .accessibilityLabel("已印证 \(card.confirmCount) 次")
             }
-            Text(card.insight).font(.system(size: 13.5)).foregroundStyle(V5.ink).lineSpacing(3)
+
             if let r = card.actionable_rule, !r.isEmpty {
-                Text("准则：\(r)").font(.system(size: 13, weight: .semibold)).foregroundStyle(V5.accent)
+                Text(r)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(V5.accent)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if let q = card.source_quote, !q.isEmpty {
+            if !card.insight.isEmpty && card.insight != (card.actionable_rule ?? "") {
+                Text(card.insight)
+                    .font(.system(size: 13))
+                    .foregroundStyle(V5.sub)
+                    .lineSpacing(2.5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if hasHistory {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { showEvidence.toggle() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: showEvidence ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("已印证 \(card.confirmCount) 次 · \(showEvidence ? "收起" : "查看")历史案例与原话（\(evItems.count)）")
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer()
+                    }
+                    .foregroundStyle(V5.sub)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(V5.cardSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                if showEvidence {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(evItems) { ev in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(ev.date)
+                                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(V5.accent)
+                                    Text(ev.title)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(V5.ink)
+                                        .lineLimit(2)
+                                }
+                                if let q = ev.source_quote, !q.isEmpty {
+                                    Text("原话：「\(q)」")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(V5.sub)
+                                } else if let ins = ev.insight, !ins.isEmpty {
+                                    Text(ins)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(V5.sub)
+                                }
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(V5.cardSoft.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                }
+            } else if let q = card.source_quote, !q.isEmpty {
                 Text("原话：「\(q)」").font(.system(size: 12)).foregroundStyle(V5.sub)
             }
+
             HStack(spacing: 10) {
                 if card.status == "pending" {
                     Button("认可入库") { onApprove() }

@@ -89,7 +89,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -555,6 +555,7 @@ MOLO_ADMIN_OR_MASTER_ONLY = frozenset({
     "/v1/molo/jobs",
     "/v1/molo/playbooks",
     "/v1/molo/playbooks/action",
+    "/v1/molo/playbooks/distill",
     "/v1/molo/todos/action",
     "/v1/molo/marks",
     "/v1/molo/marks/delete",
@@ -660,7 +661,7 @@ ADMIN_API = {("GET", "/v1/day"), ("GET", "/v1/days"), ("GET", "/v1/audio"), ("GE
              ("GET", "/v1/overview"), ("GET", "/v1/labels"), ("POST", "/v1/labels"), ("GET", "/v1/export"),
              ("GET", "/v1/block"), ("POST", "/v1/checks"), ("POST", "/v1/lab"), ("GET", "/v1/suggest"), ("GET", "/v1/scenes"), ("GET", "/v1/summary"), ("GET", "/v1/cards"), ("GET", "/v1/scene"), ("POST", "/v1/teach"),
              ("GET", "/v1/molo/readiness"), ("GET", "/v1/molo/reviews"), ("GET", "/v1/molo/review"), ("POST", "/v1/molo/reviews/rerun"),
-             ("GET", "/v1/molo/jobs"), ("GET", "/v1/molo/playbooks"), ("POST", "/v1/molo/playbooks/action"), ("POST", "/v1/molo/todos/action"),
+             ("GET", "/v1/molo/jobs"), ("GET", "/v1/molo/playbooks"), ("POST", "/v1/molo/playbooks/action"), ("POST", "/v1/molo/playbooks/distill"), ("POST", "/v1/molo/todos/action"),
              ("GET", "/v1/molo/marks"), ("POST", "/v1/molo/marks"), ("POST", "/v1/molo/marks/delete"),
              ("GET", "/v1/molo/speakers"), ("POST", "/v1/molo/speakers"), ("POST", "/v1/molo/speakers/delete"), ("POST", "/v1/molo/speakers/enroll"),
              ("GET", "/v1/molo/periodic"), ("POST", "/v1/molo/periodic/generate"), ("POST", "/v1/molo/periodic/delete"),
@@ -3756,6 +3757,11 @@ async def post_molo_playbook_action(req: web.Request):
     return await molo_review_api.handle_playbook_action(req)
 
 
+async def post_molo_playbook_distill(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_distill_playbook(req)
+
+
 async def post_molo_todo_action(req: web.Request):
     import molo_review_api
     return await molo_review_api.handle_todo_action(req)
@@ -5328,6 +5334,7 @@ def main():
                     web.get("/v1/molo/jobs", get_molo_jobs),
                     web.get("/v1/molo/playbooks", get_molo_playbooks),
                     web.post("/v1/molo/playbooks/action", post_molo_playbook_action),
+                    web.post("/v1/molo/playbooks/distill", post_molo_playbook_distill),
                     web.post("/v1/molo/todos/action", post_molo_todo_action),
                     web.get("/v1/molo/marks", get_molo_marks),
                     web.post("/v1/molo/marks", post_molo_marks),

@@ -1468,12 +1468,26 @@
         onclick: () => { reviewPlaybookCat = k; reviewEditingCardId = null; reviewsView(reviewSelectedDate); },
       }, `${label} (${cnt})`);
       const cards = reviewPlaybookCat === 'inbox' ? (pb.relationship_inbox || []) : (pb[reviewPlaybookCat] || []);
+      const canDistill = reviewPlaybookCat !== 'inbox' && cards.length >= 2;
+      const distillBtn = canDistill ? h('button', {
+        class: 'btn molo-act',
+        onclick: async () => {
+          distillBtn.disabled = true;
+          try {
+            await api('/v1/molo/playbooks/distill', { method: 'POST', body: { category: reviewPlaybookCat } });
+            reviewToast = '已启动后台「AI 精炼合并」，完成后将自动刷新';
+          } catch (e) { reviewToast = '精炼失败：' + e.message; }
+          reviewsView(reviewSelectedDate);
+        },
+      }, 'AI 精炼合并') : null;
       return h('div', {},
-        h('div', { class: 'molo-chips' },
-          catBtn('inbox', '待审批', inboxCount),
-          catBtn('work', '工作经验', (pb.work || []).length),
-          catBtn('social', '社交秘诀', (pb.social || []).length),
-          catBtn('relationship', '亲密关系', (pb.relationship || []).length)),
+        h('div', { class: 'molo-stage-hd', style: 'margin-bottom:8px' },
+          h('div', { class: 'molo-chips', style: 'margin:0' },
+            catBtn('inbox', '待审批', inboxCount),
+            catBtn('work', '工作经验', (pb.work || []).length),
+            catBtn('social', '社交秘诀', (pb.social || []).length),
+            catBtn('relationship', '亲密关系', (pb.relationship || []).length)),
+          distillBtn),
         cards.length
           ? h('div', {}, ...cards.map(c => {
               if (reviewEditingCardId === c.card_id) {
@@ -1508,13 +1522,22 @@
               const delBtn = h('button', { class: 'btn molo-act ghost' }, c.status === 'pending' ? '丢弃' : '删除');
               delBtn.onclick = () => doPlaybookAction(c, 'delete', delBtn);
               btns.push(editBtn, delBtn);
+              const evCnt = Math.max(1, c.evidence_count || (c.evidence ? c.evidence.length : 1));
+              const evList = Array.isArray(c.evidence) ? c.evidence : [];
+              const evBox = evList.length
+                ? h('details', { style: 'margin:6px 0 8px' },
+                    h('summary', { class: 'muted', style: 'cursor:pointer;font-size:12.5px' }, `已印证 ${evCnt} 次 · 展开历史案例与原话（${evList.length}）`),
+                    h('div', { style: 'margin-top:6px;display:flex;flex-direction:column;gap:6px' },
+                      ...evList.map(ev => h('div', { class: 'muted', style: 'font-size:12px;padding:6px 8px;background:rgba(128,128,128,.08);border-radius:8px' },
+                        `${ev.date || ''} ${ev.title || ''}${ev.source_quote ? ' — 「' + ev.source_quote + '」' : ''}`))))
+                : (c.source_quote ? h('p', { class: 'muted molo-quote' }, `原话：「${c.source_quote}」`) : null);
               return h('div', { class: 'card molo-stage' },
                 h('div', { class: 'molo-stage-hd' },
-                  h('h3', {}, c.title),
-                  h('span', { class: 'muted' }, `${c.date}${c.topic ? ' · ' + c.topic : ''}`)),
-                h('p', {}, c.insight),
-                c.actionable_rule ? h('p', { class: 'molo-lead' }, `准则：${c.actionable_rule}`) : null,
-                c.source_quote ? h('p', { class: 'muted molo-quote' }, `原话：「${c.source_quote}」`) : null,
+                  h('h3', {}, `${c.title}`),
+                  h('span', { class: 'molo-pill good' }, `印证 ${evCnt} 次 · ${c.topic || c.date}`)),
+                c.actionable_rule ? h('p', { class: 'molo-lead' }, `${c.actionable_rule}`) : null,
+                c.insight && c.insight !== c.actionable_rule ? h('p', { class: 'muted' }, c.insight) : null,
+                evBox,
                 h('div', { class: 'molo-btn-row' }, ...btns));
             }))
           : h('div', { class: 'card molo-stage' }, h('p', { class: 'muted' }, reviewPlaybookCat === 'inbox' ? '目前没有待审批的经验卡片。' : '该分类暂无经验卡片。')));
