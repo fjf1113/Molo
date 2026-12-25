@@ -301,7 +301,13 @@ final class ServerLink: ObservableObject {
 
     @discardableResult
     func setToken(_ t: String) -> Bool {
-        guard Config.saveToken(t.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+        let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        let changed = trimmed != Config.token
+        guard Config.saveToken(trimmed) else { return false }
+        if changed {
+            MoloReviewCache.clearAll()
+            MoloReminderPrefsStore.shared.reset()
+        }
         choose()
         onChange?()
         return true
@@ -320,8 +326,13 @@ final class ServerLink: ObservableObject {
         guard let (data, resp) = try? await Self.session.data(for: r) else { return String(localized: "连不上家里，稍后再点一次配对链接") }
         let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         guard (resp as? HTTPURLResponse)?.statusCode == 200, let token = o["token"] as? String else { return o["error"] as? String ?? String(localized: "配对没成功") }
+        let oldToken = Config.token
         guard Config.saveToken(token) else {
             return String(localized: "保存配对钥匙失败，请解锁手机后重试")
+        }
+        if token != oldToken {
+            MoloReviewCache.clearAll()
+            MoloReminderPrefsStore.shared.reset()
         }
         paired = true
         if let list = o["endpoints"] as? [[String: Any]], !list.isEmpty { merge(list) }

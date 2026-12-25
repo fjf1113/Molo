@@ -1669,6 +1669,116 @@ class Phase1CTests(unittest.TestCase):
             self.assertTrue(Path(w_res["markdown_path"]).exists())
             self.assertEqual(len(store.list_periodic_reviews("weekly")), 1)
 
+    def test_14_custom_dual_early_reminder_schedule_and_prefs_api(self):
+        """Phase 2: Custom reminder times + native Apple Early Reminder offset + safe atomic prefs API."""
+        import os as _os, sys as _sys
+        srv_dir = str((Path(__file__).resolve().parent.parent / "server").resolve())
+        if srv_dir not in _sys.path:
+            _sys.path.insert(0, srv_dir)
+        import molo_reminders as rem_mod
+        import molo_review_api
+
+        # 1. Schedule resolution: single vs dual native early reminder
+        s_dual = rem_mod.resolve_reminder_schedule({
+            "reminders": {"default_hour": 7, "default_minute": 30, "second_enabled": True, "second_hour": 8, "second_minute": 0}
+        })
+        self.assertEqual(s_dual["apple_due_time"], "08:00")
+        self.assertEqual(s_dual["early_offset_min"], 30)
+        self.assertEqual(s_dual["summary_label"], "07:30 · 08:00")
+
+        s_single = rem_mod.resolve_reminder_schedule({
+            "reminders": {"default_hour": 7, "default_minute": 45, "second_enabled": False, "second_hour": 8, "second_minute": 30}
+        })
+        self.assertEqual(s_single["apple_due_time"], "07:45")
+        self.assertEqual(s_single["early_offset_min"], 0)
+        self.assertEqual(s_single["summary_label"], "07:45")
+
+        # 2. Never silently fall back to osascript when early_offset_min > 0 in production mode
+        no_ek_res = rem_mod.apple_create_reminder(
+            title="带门禁卡", body="测试", dedup_key="dk-noek",
+            due_date=dt.date(2099, 3, 1), hour=8, minute=0,
+            cfg={"reminders": {"use_eventkit": False}}, early_offset_min=30,
+        )
+        self.assertEqual(no_ek_res["status"], "error")
+        self.assertEqual(no_ek_res["error"], "eventkit_required_for_early_reminder")
+
+        # 3. Promote uses current dual schedule, stores apple_due_time ("08:00") as last_synced_due, & survives config change
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir, out_dir = root / "state", root / "output"
+            cfg_path = root / "config.json"
+            cfg = re_mod.load_json(Path(__file__).resolve().parent / "config.example.json", {})
+            cfg["paths"] = {"state_dir": str(state_dir), "output_dir": str(out_dir), "mirror_dirs": []}
+            cfg["reminders"]["default_hour"] = 7
+            cfg["reminders"]["default_minute"] = 30
+            cfg["reminders"]["second_enabled"] = True
+            cfg["reminders"]["second_hour"] = 8
+            cfg["reminders"]["second_minute"] = 0
+            cfg["custom_preserve_key"] = "must_not_be_lost"
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+            store = MoloStateStore(state_dir)
+            with store.write_tx() as conn:
+                conn.execute(
+                    "insert into todos(todo_id, date, stage, category, owner, commitment_level, source_origin, "
+                    "source_key, source_quote, actual_text, title, due_date, due_time, status, version, created_by, dedup_key, manual_locked, pending_op, updated_ms) "
+                    "values('td-dual', '2099-03-01', 'work_base', 'work', 'me', 'candidate', 'codex_primary', "
+                    "'k-d', '明天带材料样品', '明天带材料样品', '明天带材料样品', '2099-03-02', '07:30', 'candidate', 1, 'molo', 'dk-dual', 0, null, 1000)"
+                )
+            seen_argv = []
+            def fake_exec(argv, timeout):
+                seen_argv.append(argv)
+                return 0, "CREATED:apple-dual-1", ""
+
+            code, body = re_mod.apply_todo_action(
+                store=store, cfg=cfg, output_dir=out_dir, todo_id="td-dual",
+                action="promote", expected_version=1, idem_key="idem-dual-1",
+                apple_exec_fn=fake_exec, now_dt=dt.datetime(2099, 3, 1, 20, 0, tzinfo=TZ8),
+            )
+            self.assertEqual(code, 200)
+            self.assertIn("07:30 · 08:00", body.get("message", ""))
+            with store.read_tx() as conn:
+                r = dict(conn.execute("select due_time, last_synced_due, status from todos where todo_id='td-dual'").fetchone())
+            self.assertEqual(r, {"due_time": "08:00", "last_synced_due": "2099-03-02 08:00", "status": "synced"})
+
+            # 3b. Promote MUST preserve an explicitly voice-rescheduled time (e.g. 18:00) instead of overwriting with 08:00!
+            with store.write_tx() as conn:
+                conn.execute(
+                    "insert into todos(todo_id, date, stage, category, owner, commitment_level, source_origin, "
+                    "source_key, source_quote, actual_text, title, due_date, due_time, status, version, created_by, dedup_key, manual_locked, pending_op, updated_ms) "
+                    "values('td-resched', '2099-03-01', 'work_base', 'work', 'me', 'candidate', 'codex_primary', "
+                    "'k-r', '明天带材料样品', '明天带材料样品', '明天带材料样品', '2099-03-02', '18:00', 'candidate', 2, 'molo', 'dk-resched', 0, null, 1000)"
+                )
+            c_rs, b_rs = re_mod.apply_todo_action(
+                store=store, cfg=cfg, output_dir=out_dir, todo_id="td-resched",
+                action="promote", expected_version=2, idem_key="idem-resched-1",
+                apple_exec_fn=fake_exec, now_dt=dt.datetime(2099, 3, 2, 12, 0, tzinfo=TZ8),
+            )
+            self.assertEqual(c_rs, 200, b_rs)
+            with store.read_tx() as conn:
+                r_rs = dict(conn.execute("select due_time, last_synced_due, status from todos where todo_id='td-resched'").fetchone())
+            self.assertEqual(r_rs, {"due_time": "18:00", "last_synced_due": "2099-03-02 18:00", "status": "synced"})
+
+            # 4. Atomic prefs API update preserves unrelated keys and validates >= 5m gap
+            old_env = _os.environ.get("MOLO_REVIEW_CONFIG")
+            _os.environ["MOLO_REVIEW_CONFIG"] = str(cfg_path)
+            try:
+                st_ok, res_ok = molo_review_api._sync_update_reminder_prefs({
+                    "default_hour": 7, "default_minute": 15,
+                    "second_enabled": True, "second_hour": 8, "second_minute": 15,
+                })
+                self.assertEqual(st_ok, 200)
+                self.assertEqual(res_ok["reminders"]["early_offset_min"], 60)
+                reloaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(reloaded.get("custom_preserve_key"), "must_not_be_lost")
+                self.assertEqual(reloaded["reminders"]["default_minute"], 15)
+                self.assertEqual(reloaded["reminders"]["second_minute"], 15)
+            finally:
+                if old_env is None:
+                    _os.environ.pop("MOLO_REVIEW_CONFIG", None)
+                else:
+                    _os.environ["MOLO_REVIEW_CONFIG"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

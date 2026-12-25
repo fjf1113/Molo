@@ -40,6 +40,7 @@ ALLOWED_RELATIONS = frozenset({
 
 _JOBS_LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
+_CFG_WRITE_LOCK = threading.Lock()
 
 _READ_EXEC = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="molo-rev-read")
 _WRITE_EXEC = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="molo-rev-write")
@@ -120,6 +121,13 @@ def _resolve_cfg_path() -> Path:
     if legacy_cfg.exists():
         return legacy_cfg
     return scripts_dir / "config.example.json"
+
+
+def _resolve_writable_cfg_path() -> Path:
+    explicit = os.environ.get("MOLO_REVIEW_CONFIG")
+    if explicit:
+        return Path(os.path.expanduser(explicit)).resolve()
+    return (Path(os.path.expanduser(os.environ.get("MOLO_HOME", "~/.molo"))).resolve() / "review" / "config.json")
 
 
 def _load_scripts():
@@ -763,4 +771,86 @@ async def handle_generate_periodic(req: web.Request) -> web.Response:
         ["--period", pt, "--date", date_str],
         {"period_type": pt, "date": date_str},
     )
+    return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+
+
+# ---------- Phase 2: Customizable & Dual Apple Reminders Preferences ----------
+
+def _sync_get_reminder_prefs() -> dict[str, Any]:
+    _load_scripts()
+    import molo_reminders  # type: ignore[import-not-found]
+    cfg, _, _ = _resolve_paths_and_cfg()
+    sched = molo_reminders.resolve_reminder_schedule(cfg)
+    return {"ok": True, "reminders": sched}
+
+
+def _sync_update_reminder_prefs(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    _, re_mod = _load_scripts()
+    import molo_reminders  # type: ignore[import-not-found]
+    target_path = _resolve_writable_cfg_path()
+    with _CFG_WRITE_LOCK:
+        src_path = target_path if target_path.exists() else _resolve_cfg_path()
+        cfg = re_mod.load_json(src_path, {})
+        if not isinstance(cfg, dict):
+            cfg = {}
+        rem = dict(cfg.get("reminders") or {})
+        rem["default_hour"] = int(payload["default_hour"])
+        rem["default_minute"] = int(payload["default_minute"])
+        rem["second_enabled"] = bool(payload["second_enabled"])
+        rem["second_hour"] = int(payload["second_hour"])
+        rem["second_minute"] = int(payload["second_minute"])
+        cfg["reminders"] = rem
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target_path.parent / f".{target_path.name}.{uuid.uuid4().hex[:8]}.tmp"
+        raw = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, target_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        sched = molo_reminders.resolve_reminder_schedule(cfg)
+    return 200, {"ok": True, "reminders": sched}
+
+
+async def handle_get_reminder_prefs(req: web.Request) -> web.Response:
+    status, body = await _run_bounded("read", _sync_get_reminder_prefs, timeout_sec=10.0)
+    return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+
+
+async def handle_update_reminder_prefs(req: web.Request) -> web.Response:
+    try:
+        o = await req.json()
+        if not isinstance(o, dict):
+            raise ValueError
+    except Exception:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    h1, m1 = o.get("default_hour"), o.get("default_minute")
+    sec_on = o.get("second_enabled", False)
+    h2, m2 = o.get("second_hour", 8), o.get("second_minute", 0)
+    if (
+        isinstance(h1, bool) or not isinstance(h1, int) or not (0 <= h1 <= 23)
+        or isinstance(m1, bool) or not isinstance(m1, int) or not (0 <= m1 <= 59)
+        or not isinstance(sec_on, bool)
+        or isinstance(h2, bool) or not isinstance(h2, int) or not (0 <= h2 <= 23)
+        or isinstance(m2, bool) or not isinstance(m2, int) or not (0 <= m2 <= 59)
+    ):
+        return web.json_response({"error": "invalid_reminder_time"}, status=400)
+    if sec_on and ((h2 * 60 + m2) - (h1 * 60 + m1) < 5):
+        return web.json_response({"error": "second_time_must_be_at_least_5m_after_first"}, status=400)
+    payload = {
+        "default_hour": h1,
+        "default_minute": m1,
+        "second_enabled": sec_on,
+        "second_hour": h2,
+        "second_minute": m2,
+    }
+    status, body = await _run_bounded("write", _sync_update_reminder_prefs, payload, timeout_sec=10.0)
     return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))

@@ -1419,8 +1419,8 @@ def _commit_primary_stage_result(
     ts = now_ms()
     target_date = dt.date.fromisoformat(date_str)
     tomorrow_str = (target_date + dt.timedelta(days=1)).isoformat()
-    rem_cfg = cfg.get("reminders") or {}
-    due_time = f"{int(rem_cfg.get('default_hour', 7)):02d}:{int(rem_cfg.get('default_minute', 30)):02d}"
+    sched = molo_reminders.resolve_reminder_schedule(cfg)
+    due_time = sched["apple_due_time"]
 
     writable_all = [*writable_utts, *work_supp_utts]
     writable_by_key = {u["source_key"]: u for u in writable_all}
@@ -1731,8 +1731,8 @@ def render_daily_markdown_v2(
     cfg: dict[str, Any],
 ) -> str:
     tz = tz_from_cfg(cfg)
-    rem_cfg = cfg.get("reminders") or {}
-    rem_time = f"{int(rem_cfg.get('default_hour', 7)):02d}:{int(rem_cfg.get('default_minute', 30)):02d}"
+    sched = molo_reminders.resolve_reminder_schedule(cfg)
+    rem_time = sched["summary_label"]
     tail_conf = str(day_plan.get("tail_confidence") or "provisional_tail")
     cls_qual = str(day_plan.get("classification_quality") or "gps_complete")
 
@@ -1872,7 +1872,7 @@ def render_daily_markdown_v2(
     lines.append(f"## 次日 {rem_time} 待办与候选清单")
     if todos:
         badge_map = {
-            "synced": "已入07:30提醒",
+            "synced": "已入提醒",
             "candidate": "待确认候选",
             "revoked": "已撤销",
             "needs_recheck_source_changed": "来源变更请核对",
@@ -2438,10 +2438,21 @@ def apply_todo_action(
                 if cur_st not in ("candidate", "revoked", "failed"):
                     conn.execute("delete from api_idempotency where idem_key=?", (idem_key,))
                     return 409, {"error": "cannot_promote_status", "status": cur_st}
+                sched = molo_reminders.resolve_reminder_schedule(cfg)
+                cur_due_time = str(row["due_time"] or "").strip()
+                norm_t = molo_reminders.normalize_text(str(row["title"] or ""))
+                has_resched_ev = conn.execute(
+                    "select 1 from todo_cancel_events where date=? and action='reschedule' and needs_manual_confirm=0 "
+                    "and (target_todo_id=? or (target_title_norm!='' and target_title_norm=?)) limit 1",
+                    (todo_date, todo_id, norm_t),
+                ).fetchone() is not None
+                # 仅当待办未被明确改期且仍为默认时间时，才应用当前提醒配置；保留用户明确改期后的时间（如 18:00）
+                is_default_time = cur_due_time in ("", "07:30", sched["first_time"], sched["apple_due_time"])
+                next_due_time = cur_due_time if (has_resched_ev or not is_default_time) else sched["apple_due_time"]
                 conn.execute(
                     "update todos set pending_op='create', api_op_token=?, manual_locked=1, commitment_level='explicit_me', "
-                    "owner='me', conflict_reason=null, version=version+1, updated_ms=? where todo_id=? and version=?",
-                    (op_ref, ts, todo_id, expected_version),
+                    "owner='me', due_time=?, conflict_reason=null, version=version+1, updated_ms=? where todo_id=? and version=?",
+                    (op_ref, next_due_time, ts, todo_id, expected_version),
                 )
                 store.record_todo_op_result_in_tx(
                     conn, op_ref, todo_id, action, state="pending", status_code=202,

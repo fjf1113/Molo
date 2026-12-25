@@ -1867,5 +1867,136 @@ asyncio.run(main())
 
         asyncio.run(run())
 
+    def test_health_shortcut_role_strict_least_privilege_and_live_revoke(self):
+        """Phase 2: Real HTTP TestServer verifying health_shortcut least privilege, bounds, live PRAGMA revoke, and reminder_prefs auth."""
+        srv_dir = os.path.dirname(os.path.abspath(__file__))
+        rev_dir = os.path.abspath(os.path.join(srv_dir, "..", "review"))
+        code = f"""
+import asyncio, hashlib, json, os, shutil, sqlite3, sys, tempfile
+tmp = tempfile.mkdtemp(prefix="molo_hs_")
+home_tmp = tempfile.mkdtemp(prefix="molo_hs_home_")
+os.makedirs(os.path.join(home_tmp, "review", "state"), exist_ok=True)
+os.makedirs(os.path.join(home_tmp, "review", "output"), exist_ok=True)
+os.environ["MOLO_DATA"] = tmp
+os.environ["MOLO_HOME"] = home_tmp
+os.environ["MOLO_REVIEW_SCRIPTS_DIR"] = {rev_dir!r}
+cfg_dst = os.path.join(home_tmp, "review", "config.json")
+with open(os.path.join({rev_dir!r}, "config.example.json"), encoding="utf-8") as fh:
+    cfg = json.load(fh)
+cfg["paths"]["state_dir"] = os.path.join(home_tmp, "review", "state")
+cfg["paths"]["output_dir"] = os.path.join(home_tmp, "review", "output")
+with open(cfg_dst, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh)
+os.environ["MOLO_REVIEW_CONFIG"] = cfg_dst
+sys.path.insert(0, {srv_dir!r})
+import molo_server as ys
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+async def main():
+    raw_tok = "hs_test_token_0123456789abcdef"
+    tok_h = hashlib.sha256(raw_tok.encode()).hexdigest()
+    cur = ys.db.execute(
+        "insert into devices(name, token_hash, created_ms, last_ms, revoked, role, bound_client_device) "
+        "values('iPhone Health Shortcut', ?, 1000, 1000, 0, 'health_shortcut', NULL)",
+        (tok_h,),
+    )
+    dev_id = cur.lastrowid
+    ys.db.execute("insert into hr values('hr', 1766620800000, 1766620800000, 72.0, NULL, '')")
+    ys.db.commit()
+    ys.load_devices()
+
+    app = web.Application(client_max_size=8 * 1024 * 1024, middlewares=[ys.guard])
+    app.add_routes([
+        web.get("/v1/day", ys.get_day),
+        web.get("/v1/hr", ys.get_hr),
+        web.post("/v1/hr", ys.post_hr),
+        web.post("/v1/health", ys.post_health),
+        web.post("/v1/pair", ys.post_pair),
+        web.post("/v1/chunks", ys.post_chunk),
+        web.get("/admin", ys.admin_file),
+        web.get("/v1/molo/reviews", ys.get_molo_reviews),
+        web.get("/v1/molo/reminder_prefs", ys.get_molo_reminder_prefs),
+        web.post("/v1/molo/reminder_prefs", ys.post_molo_reminder_prefs),
+    ])
+    hs_hdr = {{"Authorization": f"Bearer {{raw_tok}}"}}
+    master_hdr = {{"Authorization": f"Bearer {{ys.TOKEN}}"}}
+    async with TestClient(TestServer(app)) as cli:
+        # 1. Blocked on ALL read/review/pair/admin/chunks routes
+        for meth, path in (
+            ("GET", "/v1/day?date=2099-01-01"),
+            ("GET", "/v1/hr?date=2099-01-01"),
+            ("GET", "/v1/molo/reviews"),
+            ("GET", "/v1/molo/reminder_prefs"),
+            ("POST", "/v1/molo/reminder_prefs"),
+            ("POST", "/v1/pair"),
+            ("GET", "/admin"),
+            ("POST", "/v1/chunks"),
+        ):
+            resp = await cli.request(meth, path, headers=hs_hdr)
+            assert resp.status == 403, f"expected 403 on {{meth}} {{path}}, got {{resp.status}}"
+
+        # 2. Allowed on POST /v1/hr with isolated src and NO legacy empty-src deletion
+        r_hr = await cli.post("/v1/hr", headers=hs_hdr, json={{
+            "device": "spoofed_device",
+            "samples": [{{"kind": "hr", "t": 1766620800000, "v": 68.5, "src": "spoofed_watch"}}],
+        }})
+        assert r_hr.status == 200, await r_hr.text()
+        rows = ys.db.execute("select src, v from hr where t_ms=1766620800000 order by src").fetchall()
+        assert rows == [("", 72.0), (f"ios_shortcut_{{dev_id}}", 68.5)], rows
+
+        # 3. Allowed on POST /v1/health with isolated device & src
+        r_h = await cli.post("/v1/health", headers=hs_hdr, json={{
+            "device": "spoofed",
+            "samples": [{{"kind": "spo2", "t": 1766620800000, "v": 98.0, "src": "evil"}}],
+        }})
+        assert r_h.status == 200, await r_h.text()
+        h_row = ys.db.execute("select device, src, v from health where kind='spo2'").fetchone()
+        assert h_row == (f"shortcut_{{dev_id}}", f"ios_shortcut_{{dev_id}}", 98.0), h_row
+
+        # 4. Out-of-range HR, invalid sleep/workout schemas, & oversized body rejected
+        r_bad = await cli.post("/v1/hr", headers=hs_hdr, json={{"samples": [{{"kind": "hr", "t": 1766620800000, "v": 999.0}}]}})
+        assert r_bad.status == 400, r_bad.status
+        r_bad_sleep = await cli.post("/v1/health", headers=hs_hdr, json={{"samples": [{{"kind": "sleep", "t": 1766620800000}}]}})
+        assert r_bad_sleep.status == 400, r_bad_sleep.status
+        r_bad_wk = await cli.post("/v1/health", headers=hs_hdr, json={{"samples": [{{"kind": "workout", "t": 1766620800000, "s": ["not-a-dict"]}}]}})
+        assert r_bad_wk.status == 400, r_bad_wk.status
+        r_huge = await cli.post("/v1/health", headers=hs_hdr, data=b"x" * (512 * 1024 + 10))
+        assert r_huge.status == 413, r_huge.status
+
+        # 5. Master can GET/POST /v1/molo/reminder_prefs; rejects < 5 min gap
+        r_rp0 = await cli.get("/v1/molo/reminder_prefs", headers=master_hdr)
+        assert r_rp0.status == 200, await r_rp0.text()
+        r_rp_bad = await cli.post("/v1/molo/reminder_prefs", headers=master_hdr, json={{
+            "default_hour": 7, "default_minute": 30, "second_enabled": True, "second_hour": 7, "second_minute": 32,
+        }})
+        assert r_rp_bad.status == 400, r_rp_bad.status
+        r_rp_ok = await cli.post("/v1/molo/reminder_prefs", headers=master_hdr, json={{
+            "default_hour": 7, "default_minute": 20, "second_enabled": True, "second_hour": 8, "second_minute": 10,
+        }})
+        assert r_rp_ok.status == 200, await r_rp_ok.text()
+        j_ok = await r_rp_ok.json()
+        assert j_ok["reminders"]["early_offset_min"] == 50, j_ok
+
+        # 6. External SQLite revoke takes effect IMMEDIATELY via PRAGMA data_version
+        ext = sqlite3.connect(os.path.join(tmp, "molo.db"))
+        ext.execute("update devices set revoked=1 where id=?", (dev_id,))
+        ext.commit()
+        ext.close()
+        r_rev = await cli.post("/v1/hr", headers=hs_hdr, json={{"samples": [{{"kind": "hr", "t": 1766620800000, "v": 68.5}}]}})
+        assert r_rev.status == 401, f"expected 401 after external revoke, got {{r_rev.status}}"
+
+try:
+    asyncio.run(main())
+finally:
+    ys.db.close()
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.rmtree(home_tmp, ignore_errors=True)
+print("HEALTH_SHORTCUT_AND_PREFS_OK")
+"""
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("HEALTH_SHORTCUT_AND_PREFS_OK", proc.stdout)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

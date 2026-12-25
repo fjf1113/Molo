@@ -309,19 +309,132 @@ enum MoloMeta {
     }
 }
 
-// MARK: - MoloAPI 客户端（支持 200 & 202 响应 + 本地缓存）
+// MARK: - 独立持久化离线复盘缓存（Application Support/MoloReviewCache，脱离 30 文件共享缓存）
+
+enum MoloReviewCache {
+    private static let q = DispatchQueue(label: "molo.review.cache")
+    private static let lastSyncKey = "molo.review.cache.lastSyncAt"
+    private static let epochBox = Atomic<UInt64>(0)
+
+    static var epoch: UInt64 { epochBox.value }
+
+    private static var dir: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        var u = base.appendingPathComponent("MoloReviewCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        try? u.setResourceValues(rv)
+        return u
+    }()
+
+    static func fileName(for path: String) -> String {
+        let safe = path.replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "?", with: "_")
+            .replacingOccurrences(of: "=", with: "_")
+            .replacingOccurrences(of: "&", with: "_")
+        return "rev_" + safe + ".json"
+    }
+
+    static func save(_ path: String, data: Data) {
+        let u = dir.appendingPathComponent(fileName(for: path))
+        q.sync {
+            try? data.write(to: u, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+
+    static func load<T: Decodable>(_ path: String, as type: T.Type) -> (T, Date)? {
+        let u = dir.appendingPathComponent(fileName(for: path))
+        var raw: (Data, Date)?
+        q.sync {
+            guard let data = try? Data(contentsOf: u) else { return }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: u.path)
+            let dt = (attrs?[.modificationDate] as? Date) ?? Date()
+            raw = (data, dt)
+        }
+        guard let (data, dt) = raw, let obj = try? JSONDecoder().decode(type, from: data) else { return nil }
+        return (obj, dt)
+    }
+
+    static func saveRaw(_ key: String, data: Data) {
+        let u = dir.appendingPathComponent(fileName(for: key))
+        q.sync {
+            try? data.write(to: u, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+
+    static func loadRaw(_ key: String) -> Data? {
+        let u = dir.appendingPathComponent(fileName(for: key))
+        return q.sync { try? Data(contentsOf: u) }
+    }
+
+    static func cachedDailyDates() -> Set<String> {
+        q.sync {
+            guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return [] }
+            let prefix = "rev__v1_molo_review_date_"
+            var out: Set<String> = []
+            for f in files where f.hasPrefix(prefix) && f.hasSuffix(".json") {
+                let d = String(f.dropFirst(prefix.count).dropLast(5))
+                if d.count == 10 { out.insert(d) }
+            }
+            return out
+        }
+    }
+
+    static func markSyncedNow() {
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastSyncKey)
+    }
+
+    static var lastSyncedAt: Date? {
+        let t = UserDefaults.standard.double(forKey: lastSyncKey)
+        return t > 0 ? Date(timeIntervalSince1970: t) : nil
+    }
+
+    static func clearAll() {
+        epochBox.value &+= 1
+        q.sync {
+            if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for f in files { try? FileManager.default.removeItem(at: f) }
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: lastSyncKey)
+    }
+}
+
+// MARK: - MoloAPI 客户端（支持 200 & 202 响应 + 解码校验后落盘的独立离线缓存）
 
 enum MoloAPI {
+    private static func isReviewCachePath(_ path: String) -> Bool {
+        path.hasPrefix("/v1/molo/review")
+            || path.hasPrefix("/v1/molo/playbooks")
+            || path.hasPrefix("/v1/molo/periodic")
+            || path.hasPrefix("/v1/molo/reminder_prefs")
+    }
+
     private static func cacheKey(_ path: String) -> String {
         "molo_" + path.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "?", with: "_").replacingOccurrences(of: "=", with: "_")
     }
 
     static func cached<T: Decodable>(_ path: String, as: T.Type) -> T? {
-        Cache.load(cacheKey(path), as: T.self)?.0
+        // 复盘/提醒配置严格隔离在独立 MoloReviewCache，绝不回退到旧共享 Cache（防换绑后泄露旧账户缓存）
+        if isReviewCachePath(path) {
+            return MoloReviewCache.load(path, as: T.self)?.0
+        }
+        return Cache.load(cacheKey(path), as: T.self)?.0
+    }
+
+    static func cachedWithDate<T: Decodable>(_ path: String, as: T.Type) -> (T, Date)? {
+        if isReviewCachePath(path) {
+            return MoloReviewCache.load(path, as: T.self)
+        }
+        return Cache.load(cacheKey(path), as: T.self)
     }
 
     static func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval = 15) async throws -> T {
         await Server.ready()
+        let startToken = Config.token
+        let startEpoch = MoloReviewCache.epoch
         var r = try Server.request(path)
         r.timeoutInterval = timeout
         let (data, resp) = try await URLSession.shared.data(for: r)
@@ -331,8 +444,16 @@ enum MoloAPI {
             let msg = o?["error"] as? String ?? "服务返回错误（\(code)）"
             throw Server.Failure(errorDescription: msg)
         }
-        Cache.save(cacheKey(path), data)
-        return try JSONDecoder().decode(T.self, from: data)
+        // 先严格解码校验成功再落盘，且校验发起时的配对会话与缓存代次未变，避免换绑前在途请求回写旧账户数据
+        let decoded = try JSONDecoder().decode(T.self, from: data)
+        if !startToken.isEmpty && Config.token == startToken && MoloReviewCache.epoch == startEpoch {
+            if isReviewCachePath(path) {
+                MoloReviewCache.save(path, data: data)
+            } else {
+                Cache.save(cacheKey(path), data)
+            }
+        }
+        return decoded
     }
 
     static func post<T: Decodable>(_ path: String, json: [String: Any], as: T.Type, timeout: TimeInterval = 40) async throws -> T {
@@ -350,6 +471,94 @@ enum MoloAPI {
             throw Server.Failure(errorDescription: msg)
         }
         return try JSONDecoder().decode(T.self, from: data)
+    }
+}
+
+// MARK: - 自定义提醒时间配置（支持原生到期 + 提前提醒双响）
+
+struct MoloReminderPrefs: Codable, Equatable {
+    var enabled: Bool
+    var default_hour: Int
+    var default_minute: Int
+    var first_time: String?
+    var second_enabled: Bool
+    var second_hour: Int
+    var second_minute: Int
+    var second_time: String?
+    var apple_due_time: String?
+    var early_offset_min: Int?
+    var summary_label: String?
+
+    static let fallback = MoloReminderPrefs(
+        enabled: true,
+        default_hour: 7,
+        default_minute: 30,
+        first_time: "07:30",
+        second_enabled: true,
+        second_hour: 8,
+        second_minute: 0,
+        second_time: "08:00",
+        apple_due_time: "08:00",
+        early_offset_min: 30,
+        summary_label: "07:30 · 08:00"
+    )
+
+    var computedSummary: String {
+        let f = String(format: "%02d:%02d", default_hour, default_minute)
+        let s = String(format: "%02d:%02d", second_hour, second_minute)
+        if second_enabled && ((second_hour * 60 + second_minute) - (default_hour * 60 + default_minute) >= 5) {
+            return "\(f) · \(s)"
+        }
+        return f
+    }
+}
+
+struct MoloReminderPrefsResp: Codable {
+    let ok: Bool?
+    let reminders: MoloReminderPrefs?
+}
+
+@MainActor
+final class MoloReminderPrefsStore: ObservableObject {
+    static let shared = MoloReminderPrefsStore()
+
+    @Published var prefs: MoloReminderPrefs = MoloAPI.cached("/v1/molo/reminder_prefs", as: MoloReminderPrefsResp.self)?.reminders ?? .fallback
+    @Published var saving = false
+
+    var summaryLabel: String { prefs.summary_label ?? prefs.computedSummary }
+
+    func reset() {
+        prefs = .fallback
+    }
+
+    func refresh() async {
+        guard ServerLink.shared.active != nil else { return }
+        if let r = try? await MoloAPI.get("/v1/molo/reminder_prefs", as: MoloReminderPrefsResp.self, timeout: 10),
+           let p = r.reminders {
+            prefs = p
+        }
+    }
+
+    func save(defaultHour: Int, defaultMinute: Int, secondEnabled: Bool, secondHour: Int, secondMinute: Int) async throws {
+        guard ServerLink.shared.active != nil else {
+            throw Server.Failure(errorDescription: "当前处于离线模式，回家连 Wi-Fi 后再修改提醒时间")
+        }
+        saving = true
+        defer { saving = false }
+        let body: [String: Any] = [
+            "default_hour": defaultHour,
+            "default_minute": defaultMinute,
+            "second_enabled": secondEnabled,
+            "second_hour": secondHour,
+            "second_minute": secondMinute,
+        ]
+        let resp = try await MoloAPI.post("/v1/molo/reminder_prefs", json: body, as: MoloReminderPrefsResp.self, timeout: 12)
+        if let updated = resp.reminders {
+            prefs = updated
+            if let raw = try? JSONEncoder().encode(resp) {
+                MoloReviewCache.save("/v1/molo/reminder_prefs", data: raw)
+            }
+        }
     }
 }
 

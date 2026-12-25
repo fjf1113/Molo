@@ -103,8 +103,10 @@ func formatDue(_ comps: DateComponents?) -> String {
 }
 
 func makeDueComponents(y: Int, mo: Int, d: Int, h: Int, mi: Int) -> (DateComponents, Date?) {
+    var gregorian = Calendar(identifier: .gregorian)
+    gregorian.timeZone = TimeZone.current
     var comps = DateComponents()
-    comps.calendar = Calendar.current
+    comps.calendar = gregorian
     comps.timeZone = TimeZone.current
     comps.year = y
     comps.month = mo
@@ -112,8 +114,21 @@ func makeDueComponents(y: Int, mo: Int, d: Int, h: Int, mi: Int) -> (DateCompone
     comps.hour = h
     comps.minute = mi
     comps.second = 0
-    let date = Calendar.current.date(from: comps)
+    let date = gregorian.date(from: comps)
     return (comps, date)
+}
+
+func attachReminderAlarms(_ rem: EKReminder, dueDate: Date?, earlyOffsetMin: Int) {
+    if let existingAlarms = rem.alarms {
+        for a in existingAlarms { rem.removeAlarm(a) }
+    }
+    if let dt = dueDate {
+        // 必须先加到期闹钟、再加负 relativeOffset，iOS 原生「提醒事项 → 提前提醒」才能准确识别并触发两次
+        rem.addAlarm(EKAlarm(absoluteDate: dt))
+    }
+    if earlyOffsetMin > 0 {
+        rem.addAlarm(EKAlarm(relativeOffset: -Double(earlyOffsetMin * 60)))
+    }
 }
 
 let args = CommandLine.arguments
@@ -144,6 +159,7 @@ case "create":
     }
     let acctId = args[11]
     let acctName = args[12]
+    let earlyOffsetMin = args.count >= 14 ? (Int(args[13]) ?? 0) : 0
     guard let cal = findOrCreateCalendar(store, listName: listName, acctId: acctId, acctName: acctName, createIfMissing: true) else {
         fail("calendar_not_found")
     }
@@ -163,9 +179,7 @@ case "create":
     rem.notes = body
     let (comps, dueDt) = makeDueComponents(y: y, mo: mo, d: d, h: h, mi: mi)
     rem.dueDateComponents = comps
-    if let dt = dueDt {
-        rem.addAlarm(EKAlarm(absoluteDate: dt))
-    }
+    attachReminderAlarms(rem, dueDate: dueDt, earlyOffsetMin: earlyOffsetMin)
     do {
         try store.save(rem, commit: true)
         print("CREATED:\(rem.calendarItemIdentifier)")
@@ -237,6 +251,7 @@ case "reschedule":
     }
     let acctId = args[12]
     let acctName = args[13]
+    let earlyOffsetMin = args.count >= 15 ? (Int(args[14]) ?? 0) : 0
     guard let cal = findOrCreateCalendar(store, listName: listName, acctId: acctId, acctName: acctName, createIfMissing: false) else {
         print("NOT_FOUND")
         exit(0)
@@ -271,12 +286,7 @@ case "reschedule":
     }
     let (comps, dueDt) = makeDueComponents(y: y, mo: mo, d: d, h: h, mi: mi)
     target.dueDateComponents = comps
-    if let existingAlarms = target.alarms {
-        for a in existingAlarms { target.removeAlarm(a) }
-    }
-    if let dt = dueDt {
-        target.addAlarm(EKAlarm(absoluteDate: dt))
-    }
+    attachReminderAlarms(target, dueDate: dueDt, earlyOffsetMin: earlyOffsetMin)
     do {
         try store.save(target, commit: true)
         print("RESCHEDULED")
