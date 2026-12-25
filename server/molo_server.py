@@ -2135,12 +2135,14 @@ db.commit()
 HEALTH_KINDS = ("sleep", "workout", "noise", "temp", "sun", "spo2")
 SLEEP_STAGE = {0: "在床上", 1: "睡着", 2: "醒着", 3: "核心", 4: "深睡", 5: "快速眼动"}
 _SLEEP_STAGE_ALIASES = {
-    "inbed": 0, "在床上": 0, "卧床": 0,
+    "inbed": 0, "在床上": 0, "卧床": 0, "卧床时间": 0, "就寝": 0, "就寝时间": 0,
     "asleep": 1, "asleepunspecified": 1, "睡着": 1, "睡眠": 1, "已入睡": 1, "睡眠中": 1,
-    "awake": 2, "醒着": 2, "清醒": 2,
+    "未指定": 1, "未指定睡眠": 1, "睡眠（未指定）": 1, "睡眠(未指定)": 1, "睡眠未指定": 1,
+    "awake": 2, "醒着": 2, "清醒": 2, "清醒时间": 2,
     "asleepcore": 3, "core": 3, "核心": 3, "核心睡眠": 3, "浅睡": 3,
-    "asleepdeep": 4, "deep": 4, "深睡": 4, "深度睡眠": 4,
-    "asleeprem": 5, "rem": 5, "快速眼动": 5, "快速眼动睡眠": 5,
+    "asleepdeep": 4, "deep": 4, "深睡": 4, "深度": 4, "深度睡眠": 4,
+    "asleeprem": 5, "rem": 5, "快速眼动": 5, "快速眼动睡眠": 5, "快速眼动期": 5,
+    "快速动眼": 5, "快速动眼睡眠": 5, "快速动眼期": 5,
 }
 PHONE_KINDS = ("wifi", "conn", "pendant")              # pendant（0.14.2）：吊坠连上 / 断开（带断开前的信号、苹果给的原因）和每次电量
 
@@ -2167,11 +2169,38 @@ def _parse_ts_ms(raw):
                 return int(round(fv * 1000)) if 1_000_000_000 <= fv < 10_000_000_000 else int(fv)
             iv = int(s)
             return iv * 1000 if 1_000_000_000 <= iv < 10_000_000_000 else iv
-        dt_obj = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        try:
+            dt_obj = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError("ts")
         if dt_obj.tzinfo is None:
             dt_obj = dt_obj.astimezone()
         return int(round(dt_obj.timestamp() * 1000))
     raise ValueError("ts")
+
+
+_SHORTCUT_ERR_CODES = frozenset({
+    "body", "samples", "sample", "kind", "ts", "val",
+    "sleep_stage", "workout_meta", "workout_val",
+    "spo2_range", "temp_range", "noise_range", "sun_range",
+    "hr_range", "hrv_range",
+})
+
+
+def _log_shortcut_validation_error(endpoint: str, exc: Exception):
+    """只记录白名单错误码，避免把原始健康/时间文本写进日志，且日志异常不影响返回 400。"""
+    if isinstance(exc, json.JSONDecodeError):
+        code = "json_decode"
+    elif isinstance(exc, KeyError):
+        code = "missing_key"
+    elif isinstance(exc, ValueError) and exc.args and isinstance(exc.args[0], str) and exc.args[0] in _SHORTCUT_ERR_CODES:
+        code = exc.args[0]
+    else:
+        code = type(exc).__name__
+    try:
+        log(f"健康快捷指令 {endpoint} 校验失败: {code}")
+    except Exception:
+        pass
 
 
 def _normalize_shortcut_samples(raw_samples, is_shortcut: bool):
@@ -2228,7 +2257,13 @@ async def post_health(req: web.Request):
                 raise ValueError("val")
             if is_shortcut and kind == "sleep" and isinstance(v, str):
                 mapped = _SLEEP_STAGE_ALIASES.get(re.sub(r"[\s_-]+", "", v.strip().lower()))
-                fv = float(mapped) if mapped is not None else float(v.strip())
+                if mapped is not None:
+                    fv = float(mapped)
+                else:
+                    try:
+                        fv = float(v.strip())
+                    except ValueError:
+                        raise ValueError("sleep_stage")
             else:
                 fv = None if v in (None, "") else float(v)
             if fv is not None and not math.isfinite(fv):
@@ -2262,8 +2297,10 @@ async def post_health(req: web.Request):
                          json.dumps(sx, ensure_ascii=False) if isinstance(sx, (dict, list)) else sx,
                          forced_src if forced_src is not None else str(x.get("src") or "")))
         db.executemany("insert or replace into health values(?,?,?,?,?,?,?)", rows)
-    except (KeyError, ValueError, TypeError, OverflowError):
+    except (KeyError, ValueError, TypeError, OverflowError) as exc:
         db.rollback()
+        if is_shortcut:
+            _log_shortcut_validation_error("/v1/health", exc)
         return web.json_response({"error": "格式不对"}, status=400)
     keep_raw("health", device, body, len(rows))
     db.commit()
@@ -3574,8 +3611,10 @@ async def post_hr(req: web.Request):
             allow_legacy_delete=not is_shortcut,
             strict_bounds=is_shortcut,
         )
-    except (KeyError, ValueError, TypeError, OverflowError):
+    except (KeyError, ValueError, TypeError, OverflowError) as exc:
         db.rollback()
+        if is_shortcut:
+            _log_shortcut_validation_error("/v1/hr", exc)
         return web.json_response({"error": "格式不对"}, status=400)
     keep_raw("hr", device, body, n)
     db.commit()
