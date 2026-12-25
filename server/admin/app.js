@@ -1204,11 +1204,17 @@
       reviewsView(reviewSelectedDate);
     };
 
-    const doGeneratePeriodic = async (ptype, dateStr, btn) => {
+    const doGeneratePeriodic = async (ptype, dateStr, btn, customOpts = null) => {
       if (btn) btn.disabled = true;
       try {
-        await api('/v1/molo/periodic/generate', { method: 'POST', body: { period_type: ptype, date: dateStr } });
-        reviewToast = `已开始生成 ${ptype === 'weekly' ? '周' : '月'}复盘（基于 ${dateStr} 所在周期），完成后自动刷新…`;
+        const body = ptype === 'custom'
+          ? { period_type: 'custom', start_date: customOpts.start_date, end_date: customOpts.end_date, focus_topic: customOpts.focus_topic || '' }
+          : { period_type: ptype, date: dateStr };
+        await api('/v1/molo/periodic/generate', { method: 'POST', body });
+        const nameMap = { weekly: '周', monthly: '月', yearly: '年', custom: '自定义区间' };
+        reviewToast = ptype === 'custom'
+          ? `已开始生成 ${customOpts.start_date} ~ ${customOpts.end_date} 自定义专项复盘，完成后自动刷新…`
+          : `已开始生成 ${nameMap[ptype] || ''}复盘（基于 ${dateStr} 所在周期），完成后自动刷新…`;
       } catch (e) {
         reviewToast = '触发周期汇总失败：' + e.message;
       }
@@ -1500,29 +1506,81 @@
 
     const renderPeriodicSection = () => {
       const items = periodicData.periodic || [];
-      const genBtn = h('button', { class: 'btn molo-act' }, reviewPeriodicType === 'weekly' ? '生成本周复盘汇总' : '生成本月复盘汇总');
-      genBtn.onclick = () => doGeneratePeriodic(reviewPeriodicType, reviewSelectedDate || todayStr, genBtn);
+      const btnTextMap = { weekly: '生成本周复盘汇总', monthly: '生成本月复盘汇总', yearly: '生成本年复盘汇总' };
+      const genBtn = reviewPeriodicType !== 'custom'
+        ? h('button', { class: 'btn molo-act' }, btnTextMap[reviewPeriodicType] || '生成周期复盘')
+        : null;
+      if (genBtn) genBtn.onclick = () => doGeneratePeriodic(reviewPeriodicType, reviewSelectedDate || todayStr, genBtn);
+
+      let customForm = null;
+      if (reviewPeriodicType === 'custom') {
+        const dEnd = reviewSelectedDate || todayStr;
+        const dStartObj = new Date(dEnd + 'T00:00:00');
+        dStartObj.setDate(dStartObj.getDate() - 1);
+        const dStart = `${dStartObj.getFullYear()}-${String(dStartObj.getMonth() + 1).padStart(2, '0')}-${String(dStartObj.getDate()).padStart(2, '0')}`;
+        const sInp = h('input', { class: 'molo-inp', type: 'date', value: dStart });
+        const eInp = h('input', { class: 'molo-inp', type: 'date', value: dEnd });
+        const tInp = h('input', { class: 'molo-inp', type: 'text', placeholder: '聚焦主题（选填，如：周二至周三集中办公专项）' });
+        const runCustomBtn = h('button', { class: 'btn molo-act' }, '生成区间专项复盘');
+        runCustomBtn.onclick = () => {
+          if (!sInp.value || !eInp.value || sInp.value > eInp.value) {
+            reviewToast = '请检查起止日期（开始日期不能晚于结束日期）';
+            return reviewsView(reviewSelectedDate);
+          }
+          doGeneratePeriodic('custom', eInp.value, runCustomBtn, {
+            start_date: sInp.value, end_date: eInp.value, focus_topic: tInp.value.trim(),
+          });
+        };
+        customForm = h('div', { class: 'card molo-stage', style: 'margin-bottom:12px' },
+          h('h3', {}, '新建自定义区间专项复盘'),
+          h('div', { class: 'molo-form-grid' },
+            h('label', {}, '开始日期', sInp),
+            h('label', {}, '结束日期', eInp),
+            h('label', { style: 'grid-column:1 / -1' }, '聚焦主题（选填）', tInp)),
+          h('div', { style: 'margin-top:8px' }, runCustomBtn));
+      }
+
       return h('div', {},
         h('div', { class: 'molo-stage-hd', style: 'margin-bottom:10px' },
           h('div', { class: 'molo-chips', style: 'margin:0' },
             h('button', { class: 'molo-chip' + (reviewPeriodicType === 'weekly' ? ' on' : ''), onclick: () => { reviewPeriodicType = 'weekly'; reviewsView(reviewSelectedDate); } }, '周复盘'),
-            h('button', { class: 'molo-chip' + (reviewPeriodicType === 'monthly' ? ' on' : ''), onclick: () => { reviewPeriodicType = 'monthly'; reviewsView(reviewSelectedDate); } }, '月复盘')),
+            h('button', { class: 'molo-chip' + (reviewPeriodicType === 'monthly' ? ' on' : ''), onclick: () => { reviewPeriodicType = 'monthly'; reviewsView(reviewSelectedDate); } }, '月复盘'),
+            h('button', { class: 'molo-chip' + (reviewPeriodicType === 'yearly' ? ' on' : ''), onclick: () => { reviewPeriodicType = 'yearly'; reviewsView(reviewSelectedDate); } }, '年复盘'),
+            h('button', { class: 'molo-chip' + (reviewPeriodicType === 'custom' ? ' on' : ''), onclick: () => { reviewPeriodicType = 'custom'; reviewsView(reviewSelectedDate); } }, '自定义')),
           genBtn),
+        customForm,
         items.length
           ? h('div', {}, ...items.map(it => {
               const s = it.summary || {};
+              const titleText = (it.period_type === 'custom' && (s.title || s.focus_topic))
+                ? `${s.title || s.focus_topic}（${it.start_date} ~ ${it.end_date}）`
+                : `${it.period_key.split(':').pop()}（${it.start_date} ~ ${it.end_date}）`;
+              const delBtn = it.period_type === 'custom'
+                ? h('button', {
+                    class: 'btn molo-act ghost',
+                    style: 'padding:4px 8px;font-size:12px',
+                    onclick: async () => {
+                      await api('/v1/molo/periodic/delete', { method: 'POST', body: { period_key: it.period_key } });
+                      reviewToast = '已删除该自定义复盘';
+                      reviewsView(reviewSelectedDate);
+                    },
+                  }, '删除')
+                : null;
               return h('div', { class: 'card molo-stage' },
                 h('div', { class: 'molo-stage-hd' },
-                  h('h3', {}, `${it.period_key.split(':').pop()}（${it.start_date} ~ ${it.end_date}）`),
-                  h('span', { class: 'muted' }, `${it.model || it.provider}`)),
+                  h('h3', {}, titleText),
+                  h('div', { style: 'display:flex;gap:8px;align-items:center' },
+                    h('span', { class: 'muted' }, `${it.model || it.provider}`),
+                    delBtn)),
+                s.focus_topic ? h('p', { class: 'muted', style: 'margin-top:-4px' }, `聚焦主题：${s.focus_topic}`) : null,
                 s.headline ? h('p', { class: 'molo-lead' }, s.headline) : null,
                 s.work_summary?.length ? h('div', {}, h('h4', {}, '工作与研发汇总'), renderListBullets(s.work_summary)) : null,
                 s.life_and_social?.length ? h('div', {}, h('h4', {}, '生活与社交观察'), renderListBullets(s.life_and_social)) : null,
                 s.recurring_patterns?.length ? h('div', {}, h('h4', {}, '反复出现的模式'), renderListBullets(s.recurring_patterns)) : null,
                 s.growth_wins?.length ? h('div', {}, h('h4', {}, '亮点与经验沉淀'), renderListBullets(s.growth_wins)) : null,
-                s.next_period_focus?.length ? h('div', {}, h('h4', {}, '下一周期抓手'), renderListBullets(s.next_period_focus)) : null);
+                s.next_period_focus?.length ? h('div', {}, h('h4', {}, '下一阶段抓手'), renderListBullets(s.next_period_focus)) : null);
             }))
-          : h('div', { class: 'card molo-stage' }, h('p', { class: 'muted' }, '暂无已生成的周期汇总，点击右上角按钮即可基于每日复盘一键生成并同步 iCloud Markdown。')));
+          : h('div', { class: 'card molo-stage' }, h('p', { class: 'muted' }, '暂无已生成的周期汇总，点击按钮即可基于每日复盘与场景标记一键生成并同步 iCloud Markdown。')));
     };
 
     const renderSpeakersSection = () => {

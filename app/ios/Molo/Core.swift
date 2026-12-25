@@ -269,6 +269,13 @@ enum Server {
     /// 发一个请求，回来的 JSON 当字典用。不是 200 就把家里说的原因抛出来。
     @discardableResult
     static func call(_ path: String, method: String = "GET", json: [String: Any]? = nil, timeout: TimeInterval = 10) async throws -> [String: Any] {
+        if DemoV5.on {
+            if let d = DemoV5.response(path, method: method, json: json ?? [:]),
+               let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                return o
+            }
+            throw Failure(errorDescription: "演示模式不连接真实服务")
+        }
         await ready()
         var r = try request(path)
         r.httpMethod = method; r.timeoutInterval = timeout
@@ -285,12 +292,14 @@ enum Server {
         return o
     }
     static func audio(lineID: Int) async throws -> Data {
+        if DemoV5.on { throw Failure(errorDescription: "演示模式不播放真实原音") }
         let (data, resp) = try await URLSession.shared.data(for: request("/v1/audio?id=\(lineID)"))
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw Failure(errorDescription: String(localized: "这句的原始声音不在了")) }
         return data
     }
     /// 这一天的数据。带上手里那份的 rev：没变过就回 nil（不用重画，也省流量）。
     static func day(_ date: String, rev: String? = nil) async throws -> DayData? {
+        if DemoV5.on { return Demo.day(for: MoloMeta.date(from: date)) }
         await ready()
         let (data, resp) = try await URLSession.shared.data(for: request("/v1/day?date=\(date)&lite=1" + (rev.map { "&rev=\($0)" } ?? "")))
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
@@ -306,6 +315,11 @@ enum Server {
     }
     /// 一段时间里的原文，一页一页取（0.16）。回 (这一页, 下一页的游标；没了是 nil)
     static func lines(from a: Int, to b: Int, after: String? = nil, limit: Int = 150) async throws -> ([Line], String?) {
+        if DemoV5.on {
+            let ref = Date(timeIntervalSince1970: Double(a) / 1000.0)
+            let ls = (Demo.day(for: ref)?.segments.flatMap(\.lines) ?? []).filter { $0.t >= a && $0.t <= b }
+            return (Array(ls.prefix(limit)), nil)
+        }
         await ready()
         var r = try request("/v1/lines?from=\(a)&to=\(b)&limit=\(limit)" + (after.map { "&after=\($0)" } ?? ""))
         r.timeoutInterval = 15
@@ -317,6 +331,10 @@ enum Server {
     }
     /// 最近的几句（倒着取，设置页教声音用）
     static func recentLines(from a: Int, to b: Int, minDur: Int, limit: Int) async throws -> [Line] {
+        if DemoV5.on {
+            let ls = Demo.day(for: Date())?.segments.flatMap(\.lines) ?? []
+            return Array(ls.reversed().prefix(limit))
+        }
         await ready()
         let (data, resp) = try await URLSession.shared.data(for: request("/v1/lines?from=\(a)&to=\(b)&desc=1&min_dur=\(minDur)&limit=\(limit)"))
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw Failure(errorDescription: String(localized: "家里的服务出错了")) }

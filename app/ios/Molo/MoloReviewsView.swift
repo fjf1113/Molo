@@ -29,6 +29,7 @@ final class MoloReviewsVM: ObservableObject {
 
     private var idemCache: [String: String] = [:]
     private var requestedPeriodicType: String = "weekly"
+    private var loadGen: UInt64 = 0
     private var lastPrefetchAt: Date?
     private var lastPrefetchKey: String = ""
     private var prefetchTask: Task<Void, Never>?
@@ -47,9 +48,43 @@ final class MoloReviewsVM: ObservableObject {
         return jobs.first { $0.status == "failed" && ($0.finished_ms ?? 0) > cutoff }
     }
 
+    /// 切换演示模式开关时立刻作废在途请求与预缓存任务，并从当前模式的权威数据源（Demo 或真实本地缓存）干净重置内存态
+    func resetForModeChange(selectDate: String) {
+        loadGen &+= 1
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        selectedDate = selectDate
+        jobs = []
+        toast = nil
+        errorMsg = nil
+        let revResp = MoloAPI.cached("/v1/molo/reviews?limit=30", as: MoloReviewsListResp.self)
+        reviews = revResp?.reviews ?? []
+        quotas = revResp?.quotas
+        pendingInboxTotal = revResp?.pending_inbox_total ?? 0
+        let det = MoloAPI.cached("/v1/molo/review?date=\(selectDate)", as: MoloReviewDetailResp.self)
+        detail = det
+        dayMarks = det?.context_marks ?? []
+        playbooks = MoloAPI.cached("/v1/molo/playbooks", as: MoloPlaybooksResp.self)?.playbooks
+            ?? MoloPlaybookBuckets(work: [], social: [], relationship: [], relationship_inbox: [])
+        periodicItems = MoloAPI.cached("/v1/molo/periodic?type=\(requestedPeriodicType)", as: MoloPeriodicResp.self)?.periodic ?? []
+        if DemoV5.on {
+            recordedDays = []
+        } else if let d = MoloReviewCache.loadRaw("recorded_days"),
+                  let arr = try? JSONDecoder().decode([String].self, from: d) {
+            recordedDays = Set(arr)
+        } else {
+            recordedDays = []
+        }
+        cachedDayCount = MoloReviewCache.cachedDailyDates().count
+        offlineSyncedAt = MoloReviewCache.lastSyncedAt
+    }
+
     func loadOverview(selectDate: String? = nil) async {
+        loadGen &+= 1
+        let gen = loadGen
+        let startedDemo = DemoV5.on
         loading = true
-        defer { loading = false }
+        defer { if gen == loadGen { loading = false } }
         if let d = selectDate, !d.isEmpty { selectedDate = d }
         // 离线优先：先立刻回显本地已缓存日期详情；若切到了未缓存日期则清空旧日详情避免串日展示
         let dPath = "/v1/molo/review?date=\(selectedDate)"
@@ -62,8 +97,8 @@ final class MoloReviewsVM: ObservableObject {
                 dayMarks = []
             }
         }
-        // 未连上家里 Mac 时直接离线可读，不等待多个 12 秒网络超时
-        if ServerLink.shared.active == nil {
+        // 未连上家里 Mac 时直接离线可读，不等待多个 12 秒网络超时（演示模式除外）
+        if !startedDemo && ServerLink.shared.active == nil {
             isOffline = true
             offlineSyncedAt = MoloReviewCache.lastSyncedAt
             cachedDayCount = MoloReviewCache.cachedDailyDates().count
@@ -75,6 +110,7 @@ final class MoloReviewsVM: ObservableObject {
         async let rJobs = try? MoloAPI.get("/v1/molo/jobs", as: MoloJobsResp.self, timeout: 8)
         async let rDays = try? Server.call("/v1/days")
         let (l, p, j, dObj) = await (rList, rPb, rJobs, rDays)
+        guard gen == loadGen && DemoV5.on == startedDemo else { return }
         if let daysMap = dObj?["days"] as? [String: [String: Any]] {
             let set = Set(daysMap.compactMap { (k, v) in
                 let rec = (v["recorded_ms"] as? Int) ?? 0
@@ -82,7 +118,7 @@ final class MoloReviewsVM: ObservableObject {
                 return (rec > 0 || sents > 0) ? k : nil
             })
             recordedDays = set
-            if let encoded = try? JSONEncoder().encode(Array(set).sorted()) {
+            if !startedDemo && !DemoV5.on, let encoded = try? JSONEncoder().encode(Array(set).sorted()) {
                 MoloReviewCache.saveRaw("recorded_days", data: encoded)
             }
         }
@@ -91,7 +127,9 @@ final class MoloReviewsVM: ObservableObject {
             reviews = l.reviews ?? []
             quotas = l.quotas
             pendingInboxTotal = l.pending_inbox_total ?? 0
-            MoloReviewCache.markSyncedNow()
+            if !startedDemo && !DemoV5.on {
+                MoloReviewCache.markSyncedNow()
+            }
             offlineSyncedAt = MoloReviewCache.lastSyncedAt
             errorMsg = nil
         } else {
@@ -102,14 +140,18 @@ final class MoloReviewsVM: ObservableObject {
         if let p, let buckets = p.playbooks { playbooks = buckets }
         if let j, let list = j.jobs { jobs = list }
         await loadDetail(for: selectedDate)
+        guard gen == loadGen && DemoV5.on == startedDemo else { return }
         cachedDayCount = MoloReviewCache.cachedDailyDates().count
         if !isOffline {
-            scheduleOfflinePrefetch()
+            if !startedDemo && !DemoV5.on {
+                scheduleOfflinePrefetch()
+            }
             await MoloPersonaStore.shared.refresh()
         }
     }
 
     func loadDetail(for dateStr: String) async {
+        let startedDemo = DemoV5.on
         selectedDate = dateStr
         let path = "/v1/molo/review?date=\(dateStr)"
         if detail?.date != dateStr {
@@ -121,27 +163,28 @@ final class MoloReviewsVM: ObservableObject {
                 dayMarks = []
             }
         }
-        guard ServerLink.shared.active != nil else {
+        guard startedDemo || ServerLink.shared.active != nil else {
             isOffline = true
             return
         }
         if let resp = try? await MoloAPI.get(path, as: MoloReviewDetailResp.self, timeout: 12) {
-            guard selectedDate == dateStr else { return }
+            guard selectedDate == dateStr && DemoV5.on == startedDemo else { return }
             isOffline = false
             detail = resp
             dayMarks = resp.context_marks ?? []
             cachedDayCount = MoloReviewCache.cachedDailyDates().count
         } else {
-            guard selectedDate == dateStr else { return }
+            guard selectedDate == dateStr && DemoV5.on == startedDemo else { return }
             if detail?.date != dateStr { detail = nil; dayMarks = [] }
             if let mk = try? await MoloAPI.get("/v1/molo/marks?date=\(dateStr)", as: MoloMarksResp.self, timeout: 8) {
-                guard selectedDate == dateStr else { return }
+                guard selectedDate == dateStr && DemoV5.on == startedDemo else { return }
                 dayMarks = mk.marks ?? []
             }
         }
     }
 
     func loadPeriodic(type: String) async {
+        let startedDemo = DemoV5.on
         requestedPeriodicType = type
         let path = "/v1/molo/periodic?type=\(type)"
         if let cached = MoloAPI.cached(path, as: MoloPeriodicResp.self)?.periodic {
@@ -149,13 +192,13 @@ final class MoloReviewsVM: ObservableObject {
         } else {
             periodicItems = []
         }
-        guard ServerLink.shared.active != nil else {
+        guard startedDemo || ServerLink.shared.active != nil else {
             isOffline = true
             return
         }
         if let resp = try? await MoloAPI.get(path, as: MoloPeriodicResp.self, timeout: 12),
            let list = resp.periodic {
-            guard requestedPeriodicType == type else { return }
+            guard requestedPeriodicType == type && DemoV5.on == startedDemo else { return }
             periodicItems = list
         }
     }
@@ -177,6 +220,10 @@ final class MoloReviewsVM: ObservableObject {
             _ = try? await MoloAPI.get("/v1/molo/periodic?type=weekly", as: MoloPeriodicResp.self, timeout: 12)
             if Task.isCancelled { return }
             _ = try? await MoloAPI.get("/v1/molo/periodic?type=monthly", as: MoloPeriodicResp.self, timeout: 12)
+            if Task.isCancelled { return }
+            _ = try? await MoloAPI.get("/v1/molo/periodic?type=yearly", as: MoloPeriodicResp.self, timeout: 12)
+            if Task.isCancelled { return }
+            _ = try? await MoloAPI.get("/v1/molo/periodic?type=custom", as: MoloPeriodicResp.self, timeout: 12)
             for chunkStart in stride(from: 0, to: recentDates.count, by: 2) {
                 if Task.isCancelled || ServerLink.shared.active == nil { return }
                 let pair = Array(recentDates[chunkStart..<min(chunkStart + 2, recentDates.count)])
@@ -195,8 +242,13 @@ final class MoloReviewsVM: ObservableObject {
     }
 
     func rerun(date: String, stage: String) async {
-        guard ServerLink.shared.active != nil else {
+        guard DemoV5.on || ServerLink.shared.active != nil else {
             toast = "当前处于离线模式，回家连 Wi-Fi（或按需开启 Tailscale）后再补跑"
+            return
+        }
+        if DemoV5.on {
+            toast = "演示模式：已模拟刷新 \(date) 复盘（真机连 M1 时将触发真实双模型补跑）"
+            await loadDetail(for: date)
             return
         }
         do {
@@ -209,21 +261,66 @@ final class MoloReviewsVM: ObservableObject {
     }
 
     func generatePeriodic(type: String) async {
-        guard ServerLink.shared.active != nil else {
+        guard DemoV5.on || ServerLink.shared.active != nil else {
             toast = "当前处于离线模式，回家连 Wi-Fi（或按需开启 Tailscale）后再生成"
             return
         }
+        let label = type == "weekly" ? "周" : type == "monthly" ? "月" : type == "yearly" ? "年" : "周期"
         do {
             _ = try await MoloAPI.post("/v1/molo/periodic/generate", json: ["period_type": type, "date": selectedDate], as: MoloSimpleResp.self)
-            toast = "已开始生成\(type == "weekly" ? "周" : "月")复盘，完成后自动同步 iCloud"
-            await refreshJobs()
+            if DemoV5.on {
+                toast = "演示模式：已即时生成示例\(label)复盘"
+                await loadPeriodic(type: type)
+            } else {
+                toast = "已开始生成\(label)复盘，完成后自动同步 iCloud"
+                await refreshJobs(periodicType: type)
+            }
         } catch {
             toast = "生成失败：\(error.localizedDescription)"
         }
     }
 
+    func generateCustomPeriodic(start: String, end: String, topic: String) async {
+        guard DemoV5.on || ServerLink.shared.active != nil else {
+            toast = "当前处于离线模式，回家连 Wi-Fi（或按需开启 Tailscale）后再生成"
+            return
+        }
+        let cleanTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            _ = try await MoloAPI.post("/v1/molo/periodic/generate", json: [
+                "period_type": "custom",
+                "start_date": start,
+                "end_date": end,
+                "focus_topic": cleanTopic,
+            ], as: MoloSimpleResp.self)
+            if DemoV5.on {
+                toast = "演示模式：已生成 \(start) ~ \(end) 自定义专项复盘"
+                await loadPeriodic(type: "custom")
+            } else {
+                toast = "已开始生成 \(start) ~ \(end) 自定义专项复盘，完成后自动同步 iCloud"
+                await refreshJobs(periodicType: "custom")
+            }
+        } catch {
+            toast = "生成失败：\(error.localizedDescription)"
+        }
+    }
+
+    func deletePeriodic(_ item: MoloPeriodicItem) async {
+        guard DemoV5.on || ServerLink.shared.active != nil else {
+            toast = "当前处于离线模式，回家连 Wi-Fi 后再删除"
+            return
+        }
+        do {
+            _ = try await MoloAPI.post("/v1/molo/periodic/delete", json: ["period_key": item.period_key], as: MoloSimpleResp.self)
+            toast = "已删除该自定义复盘"
+            await loadPeriodic(type: item.period_type)
+        } catch {
+            toast = "删除失败：\(error.localizedDescription)"
+        }
+    }
+
     func todoAction(_ td: MoloTodoItem, action: String) async {
-        guard ServerLink.shared.active != nil else {
+        guard DemoV5.on || ServerLink.shared.active != nil else {
             toast = "当前处于离线模式，回家连 Wi-Fi 后再操作提醒事项"
             return
         }
@@ -245,7 +342,7 @@ final class MoloReviewsVM: ObservableObject {
     }
 
     func playbookAction(_ card: MoloPlaybookCard, action: String, edits: [String: Any]? = nil) async {
-        guard ServerLink.shared.active != nil else {
+        guard DemoV5.on || ServerLink.shared.active != nil else {
             toast = "当前处于离线模式，回家连 Wi-Fi 后再修改经验库"
             return
         }
@@ -292,10 +389,13 @@ struct MoloReviewsView: View {
     @ObservedObject private var markQ = MoloMarkQueue.shared
     @ObservedObject private var remPrefs = MoloReminderPrefsStore.shared
 
-    @State private var topTab: Int = 0          // 0 每日 · 1 周月 · 2 经验库（人物画像统一放「设置」栏）
+    @State private var topTab: Int = 0          // 0 每日 · 1 周期（周/月/年/自定义） · 2 经验库
     @State private var dailyType: Int = 0       // 0 工作 · 1 生活 · 2 待办 · 3 标记
     @State private var modelTab: Int = 0        // 0 主视角 · 1 Gemini
     @State private var periodicType: String = "weekly"
+    @State private var customStartDate: Date = Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? Date()
+    @State private var customEndDate: Date = Date()
+    @State private var customTopic: String = ""
     @State private var playbookCat: String = "work"
 
     @State private var showMarkEditor = false
@@ -371,6 +471,15 @@ struct MoloReviewsView: View {
         .onChange(of: markQ.syncNonce) { _, _ in
             Task { await vm.loadDetail(for: vm.selectedDate) }
         }
+        .onChange(of: app.demoDay) { _, _ in
+            let todayKey = MoloMeta.dateKey(Date())
+            vm.resetForModeChange(selectDate: todayKey)
+            Task {
+                await vm.loadOverview(selectDate: todayKey)
+                await MoloPersonaStore.shared.refresh()
+                if topTab == 1 { await vm.loadPeriodic(type: periodicType) }
+            }
+        }
         .task {
             while !Task.isCancelled {
                 if !vm.runningJobs.isEmpty { await vm.refreshJobs(periodicType: periodicType) }
@@ -396,7 +505,7 @@ struct MoloReviewsView: View {
             }
             Picker("分区", selection: $topTab) {
                 Text("每日").tag(0)
-                Text("周/月").tag(1)
+                Text("周期").tag(1)
                 Text(vm.pendingInboxTotal > 0 ? "经验(\(vm.pendingInboxTotal))" : "经验库").tag(2)
             }
             .pickerStyle(.segmented)
@@ -412,7 +521,15 @@ struct MoloReviewsView: View {
 
     @ViewBuilder
     private var banners: some View {
-        if vm.isOffline {
+        if app.demoDay {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles.rectangle.stack.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(V5.accent)
+                Text("演示模式 · 当前为全量虚构示例数据（含双复盘、周/月/年/自定义专项与经验库），不会改动你的真实记录。")
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(V5.accent)
+            }
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(V5.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+        } else if vm.isOffline {
             HStack(spacing: 8) {
                 Image(systemName: "icloud.slash").font(.system(size: 12, weight: .semibold)).foregroundStyle(V5.amber)
                 let tsText: String = {
@@ -590,7 +707,7 @@ struct MoloReviewsView: View {
     }
 
     private var marksCard: some View {
-        let allMarks = markQ.merged(server: vm.dayMarks, for: vm.selectedDate)
+        let allMarks = app.demoDay ? vm.dayMarks : markQ.merged(server: vm.dayMarks, for: vm.selectedDate)
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("\(vm.selectedDate) 场景标记").font(.system(size: 16, weight: .bold)).foregroundStyle(V5.ink)
@@ -659,36 +776,125 @@ struct MoloReviewsView: View {
         .padding(15).frame(maxWidth: .infinity, alignment: .leading).porcelain(20)
     }
 
-    // MARK: 1. 周/月复盘汇总
+    // MARK: 1. 周期复盘汇总（周报 / 月报 / 年报 / 自定义区间）
 
     private var periodicSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Picker("周期", selection: $periodicType) {
-                    Text("周复盘").tag("weekly")
-                    Text("月复盘").tag("monthly")
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: periodicType) { _, t in Task { await vm.loadPeriodic(type: t) } }
-
-                Button {
-                    Task { await vm.generatePeriodic(type: periodicType) }
-                } label: {
-                    Text("生成").font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(V5.accent, in: Capsule()).foregroundStyle(.white)
-                }.buttonStyle(.plain)
+        let labelMap = ["weekly": "周报", "monthly": "月报", "yearly": "年报", "custom": "自定义区间复盘"]
+        let curLabel = labelMap[periodicType] ?? "周期复盘"
+        return VStack(alignment: .leading, spacing: 12) {
+            Picker("周期", selection: $periodicType) {
+                Text("周报").tag("weekly")
+                Text("月报").tag("monthly")
+                Text("年报").tag("yearly")
+                Text("自定义").tag("custom")
             }
+            .pickerStyle(.segmented)
+            .onChange(of: periodicType) { _, t in Task { await vm.loadPeriodic(type: t) } }
+
+            if periodicType == "custom" {
+                customRangeBuilderCard
+            } else {
+                HStack {
+                    Text(periodicType == "weekly" ? "按当前选中日期所在自然周汇总"
+                         : periodicType == "monthly" ? "优先聚合月内周报 + 每日复盘"
+                         : "优先聚合全年各月月报 + 经验沉淀")
+                        .font(.system(size: 12.5)).foregroundStyle(V5.sub)
+                    Spacer()
+                    Button {
+                        Task { await vm.generatePeriodic(type: periodicType) }
+                    } label: {
+                        Text("生成\(curLabel)").font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(V5.accent, in: Capsule()).foregroundStyle(.white)
+                    }.buttonStyle(.plain)
+                }
+            }
+
             if vm.periodicItems.isEmpty {
-                Text("暂无已生成的\(periodicType == "weekly" ? "周" : "月")复盘，点击右上角「生成」即可汇总每日复盘并同步 iCloud Markdown。")
+                Text(periodicType == "custom"
+                     ? "暂无自定义区间专项复盘。选择起止日期（如周二到周三两天集中办公），点上方按钮即可一键分析并同步 iCloud。"
+                     : "暂无已生成的\(curLabel)，点击上方「生成\(curLabel)」即可汇总复盘并同步 iCloud Markdown。")
                     .font(.system(size: 13.5)).foregroundStyle(V5.sub)
                     .padding(20).frame(maxWidth: .infinity).porcelain(20)
             } else {
                 ForEach(vm.periodicItems) { it in
-                    MoloPeriodicCardView(item: it)
+                    MoloPeriodicCardView(
+                        item: it,
+                        onDelete: it.period_type == "custom" ? { Task { await vm.deletePeriodic(it) } } : nil
+                    )
                 }
             }
         }
+    }
+
+    private var customRangeBuilderCard: some View {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let startKey = MoloMeta.dateKey(customStartDate)
+        let endKey = MoloMeta.dateKey(customEndDate)
+        let spanDays = max(1, (cal.dateComponents([.day], from: cal.startOfDay(for: customStartDate), to: cal.startOfDay(for: customEndDate)).day ?? 0) + 1)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("自定义区间专项复盘").font(.system(size: 15, weight: .bold)).foregroundStyle(V5.ink)
+                Spacer()
+                Text("共 \(spanDays) 天").font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(V5.accent)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(V5.accentSoft, in: Capsule())
+            }
+            HStack(spacing: 8) {
+                presetRangeBtn("近 2 天") {
+                    customEndDate = today
+                    customStartDate = cal.date(byAdding: .day, value: -1, to: today) ?? today
+                }
+                presetRangeBtn("近 3 天") {
+                    customEndDate = today
+                    customStartDate = cal.date(byAdding: .day, value: -2, to: today) ?? today
+                }
+                presetRangeBtn("本周至今") {
+                    let wd = (cal.component(.weekday, from: today) + 5) % 7
+                    customEndDate = today
+                    customStartDate = cal.date(byAdding: .day, value: -wd, to: today) ?? today
+                }
+            }
+            HStack(spacing: 10) {
+                DatePicker("开始", selection: $customStartDate, in: ...today, displayedComponents: .date)
+                    .labelsHidden()
+                    .onChange(of: customStartDate) { _, s in
+                        if s > customEndDate { customEndDate = s }
+                    }
+                Text("至").font(.system(size: 13)).foregroundStyle(V5.sub)
+                DatePicker("结束", selection: $customEndDate, in: ...today, displayedComponents: .date)
+                    .labelsHidden()
+                    .onChange(of: customEndDate) { _, e in
+                        if e < customStartDate { customStartDate = e }
+                    }
+                Spacer()
+            }
+            TextField("聚焦主题（选填，如：周二至周三集中办公专项）", text: $customTopic)
+                .font(.system(size: 13.5))
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(V5.cardSoft, in: RoundedRectangle(cornerRadius: 11))
+            Button {
+                Task { await vm.generateCustomPeriodic(start: startKey, end: endKey, topic: customTopic) }
+            } label: {
+                Label("分析 \(startKey) ~ \(endKey) 生成专项总结", systemImage: "sparkles")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .frame(maxWidth: .infinity).padding(.vertical, 10)
+                    .background(V5.accent, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(.white)
+            }.buttonStyle(.plain)
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading).porcelain(18)
+    }
+
+    private func presetRangeBtn(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(V5.ink)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(V5.cardSoft, in: Capsule())
+        }.buttonStyle(.plain)
     }
 
     // MARK: 2. 经验库（全量审批 / 编辑 / 删除）
@@ -1042,25 +1248,55 @@ struct MoloPlaybookEditSheet: View {
 
 struct MoloPeriodicCardView: View {
     let item: MoloPeriodicItem
+    var onDelete: (() -> Void)? = nil
 
     var body: some View {
         let slug = item.period_key.split(separator: ":").last.map(String.init) ?? item.period_key
         let s = item.summary
+        let customTitle = [s?.title, s?.focus_topic].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+        let heading: String = {
+            if item.period_type == "custom", let ct = customTitle {
+                return ct
+            }
+            if item.period_type == "yearly" {
+                return "\(slug) 年度复盘"
+            }
+            return "\(slug)（\(item.start_date) ~ \(item.end_date)）"
+        }()
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("\(slug)（\(item.start_date) ~ \(item.end_date)）")
-                    .font(.system(size: 15, weight: .bold)).foregroundStyle(V5.ink)
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(heading)
+                        .font(.system(size: 15, weight: .bold)).foregroundStyle(V5.ink)
+                    if item.period_type == "custom" || item.period_type == "yearly" {
+                        Text("\(item.start_date) ~ \(item.end_date)")
+                            .font(.system(size: 11.5).monospacedDigit()).foregroundStyle(V5.sub)
+                    }
+                }
                 Spacer()
-                Text(item.model ?? item.provider ?? "").font(.system(size: 11)).foregroundStyle(V5.sub)
+                HStack(spacing: 8) {
+                    Text(item.model ?? item.provider ?? "").font(.system(size: 11)).foregroundStyle(V5.sub)
+                    if let onDelete {
+                        Button(role: .destructive, action: onDelete) {
+                            Image(systemName: "trash").font(.system(size: 12)).foregroundStyle(V5.sub)
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+            if let topic = s?.focus_topic, !topic.isEmpty {
+                Label("聚焦主题：\(topic)", systemImage: "scope")
+                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(V5.accent)
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(V5.accentSoft, in: Capsule())
             }
             if let h = s?.headline, !h.isEmpty {
                 Text(h).font(.system(size: 14.5, weight: .semibold)).foregroundStyle(V5.ink)
             }
-            sec("工作与研发汇总", s?.work_summary)
+            sec("工作与项目汇总", s?.work_summary)
             sec("生活与社交观察", s?.life_and_social)
             sec("反复出现的模式", s?.recurring_patterns)
             sec("亮点与经验沉淀", s?.growth_wins)
-            sec("下一周期抓手", s?.next_period_focus)
+            sec(item.period_type == "yearly" ? "明年行动抓手" : item.period_type == "custom" ? "后续行动抓手" : "下一周期抓手", s?.next_period_focus)
         }
         .padding(15).frame(maxWidth: .infinity, alignment: .leading).porcelain(20)
     }

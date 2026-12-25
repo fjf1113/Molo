@@ -1794,6 +1794,91 @@ class Phase1CTests(unittest.TestCase):
                 else:
                     _os.environ["MOLO_REVIEW_CONFIG"] = old_env
 
+    def test_15_yearly_and_custom_periodic_reviews(self):
+        """Phase 2: Yearly rollup and custom date-range sprint review (with focus_topic + delete)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            store = MoloStateStore(tdir / "state")
+            out_dir = tdir / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            cfg = {"timezone": "Asia/Shanghai", "llm": {"allow_paid_api_fallback": False}, "paths": {"icloud_mirror_dir": ""}}
+
+            # Seed two daily stage_runs + one context_mark + one todo across Tue–Wed (2026-12-22 ~ 2026-12-23)
+            with store.write_tx() as conn:
+                for d_str, hl in (
+                    ("2026-12-22", "周二完成集中攻关第一阶段"),
+                    ("2026-12-23", "周三锁定最终架构方案"),
+                ):
+                    conn.execute(
+                        "insert into stage_runs(date, stage, status, primary_json, updated_ms) values(?, 'work_base', 'done', ?, 1000)",
+                        (d_str, json.dumps({"headline": hl, "highlights": [hl]}, ensure_ascii=False)),
+                    )
+                conn.execute(
+                    "insert into todos(todo_id, date, stage, category, owner, commitment_level, source_origin, "
+                    "source_key, source_quote, actual_text, title, due_date, due_time, status, version, created_by, dedup_key, manual_locked, pending_op, updated_ms) "
+                    "values('td-c1', '2026-12-22', 'work_base', 'work', 'me', 'committed', 'codex_primary', "
+                    "'k1', '明早提交测试报告', '明早提交测试报告', '提交测试报告', '2026-12-23', '07:30', 'synced', 1, 'molo', 'dk-c1', 0, null, 1000)"
+                )
+            store.upsert_context_mark(
+                mark_id="mk-c1", date_str="2026-12-22", start_ms=1797897600000, end_ms=1797901200000,
+                tag="meeting", location="302会议室", title="集中办公启动会", note="明确两天交付目标",
+                exclude_from_review=False,
+            )
+
+            # 1. Custom 2-day sprint review with focus_topic
+            c_res = re_mod.run_periodic_review(
+                store=store, cfg=cfg, output_dir=out_dir,
+                period_type="custom", start_date="2026-12-22", end_date="2026-12-23",
+                focus_topic="周二至周三集中办公专项", force_mock_llm=True,
+            )
+            self.assertTrue(c_res["ok"], c_res)
+            self.assertEqual(c_res["period_type"], "custom")
+            self.assertEqual(c_res["start_date"], "2026-12-22")
+            self.assertEqual(c_res["end_date"], "2026-12-23")
+            self.assertEqual(c_res["summary"].get("focus_topic"), "周二至周三集中办公专项")
+            self.assertTrue(Path(c_res["markdown_path"]).exists())
+            self.assertIn("周二至周三集中办公专项", Path(c_res["markdown_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(len(store.list_periodic_reviews("custom")), 1)
+
+            # 2. Invalid custom range rejected (start > end & >= 367 inclusive days)
+            with self.assertRaises(ValueError):
+                re_mod.run_periodic_review(
+                    store=store, cfg=cfg, output_dir=out_dir,
+                    period_type="custom", start_date="2026-12-24", end_date="2026-12-22", force_mock_llm=True,
+                )
+            with self.assertRaises(ValueError):
+                re_mod.run_periodic_review(
+                    store=store, cfg=cfg, output_dir=out_dir,
+                    period_type="custom", start_date="2024-01-01", end_date="2025-01-01", force_mock_llm=True,
+                )
+
+            # 3. Yearly review aggregates across the year (including monthly rollup fallback)
+            y_res = re_mod.run_periodic_review(
+                store=store, cfg=cfg, output_dir=out_dir,
+                period_type="yearly", target_date="2026-12-25", force_mock_llm=True,
+            )
+            self.assertTrue(y_res["ok"], y_res)
+            self.assertEqual(y_res["period_key"], "yearly:2026")
+            self.assertEqual(y_res["start_date"], "2026-01-01")
+            self.assertEqual(y_res["end_date"], "2026-12-31")
+            self.assertEqual(len(store.list_periodic_reviews("yearly")), 1)
+
+            # 4. Sanitizer protects iOS Codable from non-string title / object bullets
+            san = re_mod.molo_llm._sanitize_periodic_data(
+                {"title": 12345, "headline": "ok", "work_summary": ["有效", {"bad": 1}, 99]},
+                ("work_summary", "life_and_social"),
+            )
+            self.assertEqual(san["title"], "")
+            self.assertEqual(san["work_summary"], ["有效"])
+
+            # 5. Delete custom review clears both DB row and pending mirror delivery_outbox
+            del_rec = store.delete_periodic_review(c_res["period_key"])
+            self.assertIsNotNone(del_rec)
+            self.assertEqual(len(store.list_periodic_reviews("custom")), 0)
+            with store.read_tx() as conn:
+                ob = conn.execute("select count(*) from delivery_outbox where rel_path=?", (del_rec["rel_path"],)).fetchone()[0]
+            self.assertEqual(ob, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

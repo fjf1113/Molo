@@ -1509,3 +1509,19 @@ class MoloStateStore:
             )
             row = conn.execute("select * from periodic_reviews where period_key=?", (period_key,)).fetchone()
             return dict(row)
+
+    def delete_periodic_review(self, period_key: str) -> Optional[dict[str, Any]]:
+        with self.write_tx() as conn:
+            row = conn.execute("select * from periodic_reviews where period_key=?", (period_key,)).fetchone()
+            if not row:
+                return None
+            rec = dict(row)
+            slug = period_key.split(":", 1)[-1]
+            rel_path = f"{rec['period_type']}/{slug}.md"
+            conn.execute("delete from periodic_reviews where period_key=?", (period_key,))
+            conn.execute(
+                "delete from delivery_outbox where target_key=? or rel_path=?",
+                (f"mirror:{rel_path}", rel_path),
+            )
+            rec["rel_path"] = rel_path
+            return rec

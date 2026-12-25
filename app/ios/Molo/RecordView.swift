@@ -21,7 +21,7 @@ struct RecordView: View {
     var isToday: Bool { Calendar.current.isDateInToday(app.date) }
     var day: DayData? { app.day.flatMap { $0.date == app.dateKey ? $0 : nil } }
     var scenes: [DayScene] { day == nil ? [] : app.scenes }          // 在 AppModel 里算好的，不在这里每次重算
-    private var combinedMarks: [MoloContextMark] { markQ.merged(server: dayMarks, for: app.dateKey) }
+    private var combinedMarks: [MoloContextMark] { app.demoDay ? dayMarks : markQ.merged(server: dayMarks, for: app.dateKey) }
 
     var body: some View {
         let _ = Config.arg("-perf") != nil ? Self._printChanges() : ()
@@ -78,6 +78,7 @@ struct RecordView: View {
         }
         .onChange(of: xray) { _, on in UIImpactFeedbackGenerator(style: .light).impactOccurred(); _ = on }
         .onChange(of: markQ.syncNonce) { _, _ in Task { await loadDayMarks() } }
+        .onChange(of: app.demoDay) { _, _ in Task { await loadDayMarks() } }
     }
 
     /// 设备页点了曲线上的一段 / 标记：等这一天的场景到了就打开那一段
@@ -139,15 +140,16 @@ struct RecordView: View {
 
     private func loadDayMarks() async {
         let reqDate = app.dateKey
+        let startedDemo = DemoV5.on
         if dayMarks.contains(where: { $0.date != reqDate }) {
             dayMarks = []
         }
         if let resp = try? await MoloAPI.get("/v1/molo/marks?date=\(reqDate)", as: MoloMarksResp.self, timeout: 8),
            let list = resp.marks {
-            guard app.dateKey == reqDate else { return }
+            guard app.dateKey == reqDate && DemoV5.on == startedDemo else { return }
             dayMarks = list
         } else {
-            guard app.dateKey == reqDate else { return }
+            guard app.dateKey == reqDate && DemoV5.on == startedDemo else { return }
             dayMarks = []
         }
     }
