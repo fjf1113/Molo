@@ -7,9 +7,9 @@
 
 # Molo-MomentLog（默录）
 
-**个人全链路 AI 记忆吊坠与双模型复盘系统** · 硬件 ¥100+ · 全本地运行 · 物理开关断电
+**个人全链路 AI 记忆吊坠与多视角复盘系统** · `¥100+ DIY` · `全本地运行` · `物理开关断电`
 
-[核心特性](#features) · [三形态吊坠](#hardware) · [全链路架构](#architecture) · [部署指南](#quickstart) · [致谢与许可](#credits)
+[界面一览](#screenshots) · [核心特性](#features) · [全链路架构](#architecture) · [模块化硬件](#hardware) · [部署指南](#quickstart) · [致谢与许可](#credits)
 
 <table>
   <tr>
@@ -31,7 +31,83 @@
 </div>
 
 **Molo-MomentLog（默录）** 是一款完全运行在你自己设备上的 **个人 AI 记忆与成长系统**。
-无需云端订阅，也无需担心隐私外泄——白天戴上一枚 ¥100+ DIY 轻巧吊坠，晚上回到家，它会自动把零散对话整理成清晰的时间轴、深度复盘、待办提醒与可复用的个人经验库。
+无需云端订阅，也无需担心隐私外泄——白天戴上一枚轻巧的模块化小吊坠，晚上回到家，它会自动把零散对话整理成清晰的时间轴、深度复盘、待办提醒与可复用的个人经验库。
+
+---
+
+<a id="screenshots"></a>
+
+## 界面一览（自动适配浅色 / 深色模式）
+
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-device-dark.jpg">
+        <img src="docs/media/screenshots/app-device-light.jpg" width="100%" alt="Molo 3D 吊坠与一键打点">
+      </picture><br>
+      <sub><b>设备与一键打点</b><br>3D 形态切换 · 随时记录此刻</sub>
+    </td>
+    <td align="center" width="25%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-marks-dark.jpg">
+        <img src="docs/media/screenshots/app-marks-light.jpg" width="100%" alt="Molo 自定义场景标记与体征">
+      </picture><br>
+      <sub><b>场景标记与体征</b><br>心率压力联动 · 娱乐自动过滤</sub>
+    </td>
+    <td align="center" width="25%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-review-dark.jpg">
+        <img src="docs/media/screenshots/app-review-light.jpg" width="100%" alt="Molo 双模型深度复盘">
+      </picture><br>
+      <sub><b>双视角深度复盘</b><br>盲点洞察 · 高情商替代话术</sub>
+    </td>
+    <td align="center" width="25%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-playbook-dark.jpg">
+        <img src="docs/media/screenshots/app-playbook-light.jpg" width="100%" alt="Molo 个人经验库精炼">
+      </picture><br>
+      <sub><b>个人经验库精炼</b><br>AI 合并去重 · 印证次数渐变</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>展开查看更多界面截图（叙事时间流 · 待办提醒 · 经验审批 · App 内 3D 透视拆解）</summary>
+<br>
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-timeline-dark.jpg">
+        <img src="docs/media/screenshots/app-timeline-light.jpg" width="100%" alt="Molo 叙事时间流">
+      </picture><br>
+      <sub><b>叙事时间流</b><br>睡眠与全天对话一目了然</sub>
+    </td>
+    <td align="center" width="25%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-todos-dark.jpg">
+        <img src="docs/media/screenshots/app-todos-light.jpg" width="100%" alt="Molo 待办与提醒衔接">
+      </picture><br>
+      <sub><b>待办提醒衔接</b><br>原话溯源 · 一键入系统提醒</sub>
+    </td>
+    <td align="center" width="25%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-inbox-dark.jpg">
+        <img src="docs/media/screenshots/app-inbox-light.jpg" width="100%" alt="Molo 待审批经验收件箱">
+      </picture><br>
+      <sub><b>经验审批收件箱</b><br>敏感关系卡片先审后入库</sub>
+    </td>
+    <td align="center" width="25%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-explode-dark.jpg">
+        <img src="docs/media/screenshots/app-explode-light.jpg" width="100%" alt="Molo App 内 3D 透视拆解">
+      </picture><br>
+      <sub><b>App 内 3D 拆解</b><br>实时透视电池与模块化结构</sub>
+    </td>
+  </tr>
+</table>
+</details>
 
 ---
 
@@ -78,14 +154,15 @@
 
 <a id="hardware"></a>
 
-## 三形态模块化硬件（¥100+ DIY）
+## 三形态模块化硬件
 
-核心物料：`XIAO nRF52840 Sense` + `502030` 带保护板锂电池 + `SS12D00G3` 拨动开关 + PETG 三形态可换后盖打印件（3D 文件见 [`hardware/`](hardware/)）。
+核心物料：`XIAO nRF52840 Sense` + `502030` 带保护板锂电池 + `SS12D00G3` 拨动开关 + 7 件模块化 PETG 打印件（3D STL 文件见 [`hardware/3ways_petg/`](hardware/3ways_petg/)）。
 
 <p align="center">
-  <img src="hardware/enclosure/stl/00_v3.0真实STL六视角渲染图.png" width="48%" alt="Molo 外壳六视角工程渲染">
-  &nbsp;
-  <img src="hardware/enclosure/stl/02_硬件入壳与正面外观.png" width="48%" alt="Molo 内部器件排布">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/hardware-blueprint-dark.png">
+    <img src="docs/media/hardware-blueprint-light.png" width="100%" alt="Molo 7 件模块化 PETG 外壳拆解与内部装配剖视图">
+  </picture>
 </p>
 
 ### 物理硬开关安全接线
