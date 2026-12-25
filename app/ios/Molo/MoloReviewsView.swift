@@ -402,7 +402,6 @@ struct MoloReviewsView: View {
     @State private var editingMark: MoloContextMark? = nil
     @State private var showDatePicker = false
     @State private var editingCard: MoloPlaybookCard?
-    @State private var showAskAI = false
 
     var body: some View {
         NavigationStack {
@@ -424,9 +423,6 @@ struct MoloReviewsView: View {
             }
             .background(V5Background())
             .navigationBarHidden(true)
-            .safeAreaInset(edge: .bottom) {
-                askAIBar.padding(.horizontal, 16).padding(.bottom, 6)
-            }
         }
         .sheet(isPresented: $showMarkEditor) {
             MoloMarkEditorSheet(defaultDate: MoloMeta.date(from: vm.selectedDate)) {
@@ -452,9 +448,6 @@ struct MoloReviewsView: View {
                 Task { await vm.playbookAction(card, action: "edit", edits: edits) }
             }
             .presentationDetents([.medium, .large])
-        }
-        .sheet(isPresented: $showAskAI) {
-            AskAISheet(seed: "") { }.presentationDetents([.large])
         }
         .task {
             let seed = app.openReviewDate
@@ -946,19 +939,6 @@ struct MoloReviewsView: View {
                 .foregroundStyle(sel ? .white : V5.ink)
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(sel ? V5.accent : V5.card, in: Capsule())
-        }.buttonStyle(.plain)
-    }
-
-    private var askAIBar: some View {
-        Button { showAskAI = true } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles").foregroundStyle(V5.accent)
-                Text("问 AI：回顾某天说过的话或寻找线索…").font(.system(size: 13.5)).foregroundStyle(V5.sub)
-                Spacer()
-            }
-            .padding(.horizontal, 14).padding(.vertical, 11)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(V5.border, lineWidth: 0.7))
         }.buttonStyle(.plain)
     }
 }
