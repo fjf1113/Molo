@@ -42,31 +42,39 @@
 <table>
   <tr>
     <td align="center" width="25%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-device-dark.jpg">
-        <img src="docs/media/screenshots/app-device-light.jpg" width="100%" alt="Molo 3D 吊坠与一键打点">
-      </picture><br>
+      <a href="docs/media/screenshots/app-device-light.jpg">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-device-dark.jpg">
+          <img src="docs/media/screenshots/app-device-light.jpg" width="100%" alt="Molo 3D 吊坠与一键打点">
+        </picture>
+      </a><br>
       <sub><b>设备与一键打点</b><br>3D 形态切换 · 随时记录此刻</sub>
     </td>
     <td align="center" width="25%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-marks-dark.jpg">
-        <img src="docs/media/screenshots/app-marks-light.jpg" width="100%" alt="Molo 自定义场景标记与体征">
-      </picture><br>
+      <a href="docs/media/screenshots/app-marks-light.jpg">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-marks-dark.jpg">
+          <img src="docs/media/screenshots/app-marks-light.jpg" width="100%" alt="Molo 自定义场景标记与体征">
+        </picture>
+      </a><br>
       <sub><b>场景标记与体征</b><br>心率压力联动 · 娱乐自动过滤</sub>
     </td>
     <td align="center" width="25%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-review-dark.jpg">
-        <img src="docs/media/screenshots/app-review-light.jpg" width="100%" alt="Molo 双模型深度复盘">
-      </picture><br>
+      <a href="docs/media/screenshots/app-review-light.jpg">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-review-dark.jpg">
+          <img src="docs/media/screenshots/app-review-light.jpg" width="100%" alt="Molo 双模型深度复盘">
+        </picture>
+      </a><br>
       <sub><b>双视角深度复盘</b><br>盲点洞察 · 高情商替代话术</sub>
     </td>
     <td align="center" width="25%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-playbook-dark.jpg">
-        <img src="docs/media/screenshots/app-playbook-light.jpg" width="100%" alt="Molo 个人经验库精炼">
-      </picture><br>
+      <a href="docs/media/screenshots/app-playbook-light.jpg">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-playbook-dark.jpg">
+          <img src="docs/media/screenshots/app-playbook-light.jpg" width="100%" alt="Molo 个人经验库精炼">
+        </picture>
+      </a><br>
       <sub><b>个人经验库精炼</b><br>AI 合并去重 · 印证次数渐变</sub>
     </td>
   </tr>
@@ -78,31 +86,39 @@
 <table>
   <tr>
     <td align="center" width="25%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-timeline-dark.jpg">
-        <img src="docs/media/screenshots/app-timeline-light.jpg" width="100%" alt="Molo 叙事时间流">
-      </picture><br>
+      <a href="docs/media/screenshots/app-timeline-light.jpg">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-timeline-dark.jpg">
+          <img src="docs/media/screenshots/app-timeline-light.jpg" width="100%" alt="Molo 叙事时间流">
+        </picture>
+      </a><br>
       <sub><b>叙事时间流</b><br>睡眠与全天对话一目了然</sub>
     </td>
     <td align="center" width="25%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-todos-dark.jpg">
-        <img src="docs/media/screenshots/app-todos-light.jpg" width="100%" alt="Molo 待办与提醒衔接">
-      </picture><br>
+      <a href="docs/media/screenshots/app-todos-light.jpg">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-todos-dark.jpg">
+          <img src="docs/media/screenshots/app-todos-light.jpg" width="100%" alt="Molo 待办与提醒衔接">
+        </picture>
+      </a><br>
       <sub><b>待办提醒衔接</b><br>原话溯源 · 一键入系统提醒</sub>
     </td>
     <td align="center" width="25%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-inbox-dark.jpg">
-        <img src="docs/media/screenshots/app-inbox-light.jpg" width="100%" alt="Molo 待审批经验收件箱">
-      </picture><br>
+      <a href="docs/media/screenshots/app-inbox-light.jpg">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-inbox-dark.jpg">
+          <img src="docs/media/screenshots/app-inbox-light.jpg" width="100%" alt="Molo 待审批经验收件箱">
+        </picture>
+      </a><br>
       <sub><b>经验审批收件箱</b><br>敏感关系卡片先审后入库</sub>
     </td>
     <td align="center" width="25%">
-      <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-explode-dark.jpg">
-        <img src="docs/media/screenshots/app-explode-light.jpg" width="100%" alt="Molo App 内 3D 透视拆解">
-      </picture><br>
+      <a href="docs/media/screenshots/app-explode-light.jpg">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-explode-dark.jpg">
+          <img src="docs/media/screenshots/app-explode-light.jpg" width="100%" alt="Molo App 内 3D 透视拆解">
+        </picture>
+      </a><br>
       <sub><b>App 内 3D 拆解</b><br>实时透视电池与模块化结构</sub>
     </td>
   </tr>
@@ -137,10 +153,12 @@
 ## 全链路架构
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/media/architecture-dark.png">
-    <img src="docs/media/architecture-light.png" width="100%" alt="Molo 全本地个人 AI 记忆与双模型复盘全链路架构图">
-  </picture>
+  <a href="docs/media/architecture-light.png">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/media/architecture-dark.png">
+      <img src="docs/media/architecture-light.png" width="100%" alt="Molo 全本地个人 AI 记忆与双模型复盘全链路架构图">
+    </picture>
+  </a>
 </p>
 
 | 阶段 | 流程 | 关键设计 |
@@ -159,19 +177,23 @@
 核心物料：`XIAO nRF52840 Sense` + `502030` 带保护板锂电池 + `SS12D00G3` 拨动开关 + 7 件模块化 PETG 打印件（3D STL 文件见 [`hardware/3ways_petg/`](hardware/3ways_petg/)）。
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/media/hardware-blueprint-dark.png">
-    <img src="docs/media/hardware-blueprint-light.png" width="100%" alt="Molo 7 件模块化 PETG 外壳拆解与内部装配剖视图">
-  </picture>
+  <a href="docs/media/hardware-blueprint-light.png">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/media/hardware-blueprint-dark.png">
+      <img src="docs/media/hardware-blueprint-light.png" width="100%" alt="Molo 7 件模块化 PETG 外壳拆解与内部装配剖视图">
+    </picture>
+  </a>
 </p>
 
 ### 物理硬开关安全接线
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/media/wiring-dark.png">
-    <img src="docs/media/wiring-light.png" width="100%" alt="物理硬开关安全接线示意">
-  </picture>
+  <a href="docs/media/wiring-light.png">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/media/wiring-dark.png">
+      <img src="docs/media/wiring-light.png" width="100%" alt="物理硬开关安全接线示意">
+    </picture>
+  </a>
 </p>
 
 > [!CAUTION]
