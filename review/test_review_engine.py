@@ -1614,7 +1614,7 @@ class Phase1CTests(unittest.TestCase):
             day_data = {
                 "date": "2099-02-02",
                 "rev": "rev-p1c",
-                "stays": [{"start_ms": to_ms(2099, 2, 2, 9, 0), "end_ms": to_ms(2099, 2, 2, 17, 0), "lat": 40.1155, "lon": 116.2515, "name": "公司"}],
+                "stays": [{"start_ms": to_ms(2099, 2, 2, 9, 0), "end_ms": to_ms(2099, 2, 2, 17, 0), "lat": 39.9042, "lon": 116.4074, "name": "公司"}],
                 "segments": [{
                     "start_ms": to_ms(2099, 2, 2, 10, 15), "end_ms": to_ms(2099, 2, 2, 12, 20), "device": "iphone-a",
                     "lines": [
