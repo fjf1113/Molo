@@ -1068,15 +1068,23 @@
   const genIdem = prefix => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const MARK_TAGS = [
     ['meeting', '开会 / 评审'],
-    ['one_on_one', '1对1 汇报/沟通'],
-    ['social', '关键社交 / 饭局'],
+    ['one_on_one', '1对1 沟通 / 汇报'],
+    ['overtime', '加班'],
+    ['business_trip', '出差'],
     ['relationship', '亲密关系 / 深聊'],
+    ['social', '社交 / 饭局'],
+    ['workout', '健身 / 运动'],
+    ['vacation', '休假'],
+    ['idea', '灵感 / 备忘'],
     ['entertainment', '娱乐 / 刷视频（复盘过滤）'],
-    ['idea', '灵感 / 个人备忘'],
-    ['travel', '出差 / 休假 / 加班'],
-    ['custom', '自定义标记'],
+    ['custom', '自定义标签…'],
   ];
-  const MARK_TAG_MAP = Object.fromEntries(MARK_TAGS);
+  const MARK_TAG_MAP = Object.fromEntries([...MARK_TAGS, ['travel', '出差 / 休假 / 加班'], ['custom', '自定义标记']]);
+  const formatMarkTag = tag => {
+    const s = String(tag || 'custom');
+    if (s.startsWith('custom:')) return s.slice(7).trim() || '自定义标记';
+    return MARK_TAG_MAP[s] || s;
+  };
   const SPEAKER_RELS = [
     ['partner', '亲密伴侣'],
     ['direct_boss', '直系领导'],
@@ -1373,24 +1381,30 @@
 
     const renderMarksPanel = () => {
       const tagSel = h('select', { class: 'molo-inp' }, MARK_TAGS.map(([k, lbl]) => h('option', { value: k }, lbl)));
+      const customTagInp = h('input', { class: 'molo-inp', type: 'text', maxlength: 16, placeholder: '自定义标签名（如：看诊 / 备课）', style: 'display:none;margin-top:6px' });
       const locInp = h('input', { class: 'molo-inp', type: 'text', placeholder: '地点（如：办公室 / 会议室 / 家里）' });
       const startInp = h('input', { class: 'molo-inp', type: 'time', value: '09:30' });
       const endInp = h('input', { class: 'molo-inp', type: 'time', value: '11:00' });
       const titleInp = h('input', { class: 'molo-inp', type: 'text', placeholder: '场景/会议主题（如：Q4 硬件续航方案评审）' });
       const noteInp = h('textarea', { class: 'molo-inp', rows: 2, placeholder: '补充上下文：关键参会人、讨论核心、你希望 AI 重点关注什么…' });
       const exclChk = h('input', { type: 'checkbox' });
-      tagSel.onchange = () => { exclChk.checked = (tagSel.value === 'entertainment'); };
+      tagSel.onchange = () => {
+        exclChk.checked = (tagSel.value === 'entertainment');
+        customTagInp.style.display = (tagSel.value === 'custom') ? '' : 'none';
+      };
       const saveBtn = h('button', { class: 'btn molo-act' }, '保存场景标记');
       saveBtn.onclick = async () => {
         saveBtn.disabled = true;
         try {
+          const customName = customTagInp.value.trim().slice(0, 16);
+          const finalTag = (tagSel.value === 'custom' && customName) ? `custom:${customName}` : tagSel.value;
           await api('/v1/molo/marks', {
             method: 'POST',
             body: {
               date: reviewSelectedDate,
               start_ms: msFromDateHHMM(reviewSelectedDate, startInp.value),
               end_ms: endInp.value ? msFromDateHHMM(reviewSelectedDate, endInp.value) : null,
-              tag: tagSel.value,
+              tag: finalTag,
               location: locInp.value.trim(),
               title: titleInp.value.trim(),
               note: noteInp.value.trim(),
@@ -1411,7 +1425,7 @@
         h('div', { class: 'card molo-stage' },
           h('div', { class: 'molo-stage-hd' }, h('h3', {}, `为 ${reviewSelectedDate} 添加场景 / 会议上下文`), rerunDayBtn),
           h('div', { class: 'molo-form-grid' },
-            h('label', {}, '类型', tagSel),
+            h('label', {}, '类型', tagSel, customTagInp),
             h('label', {}, '地点（选填）', locInp),
             h('label', {}, '开始时间', startInp),
             h('label', {}, '结束时间', endInp)),
@@ -1433,13 +1447,15 @@
                   } catch (e) { reviewToast = '删除失败：' + e.message; }
                   reviewsView(reviewSelectedDate);
                 };
-                const span = m.end_ms ? `${hhmmFromMs(m.start_ms)}–${hhmmFromMs(m.end_ms)}` : hhmmFromMs(m.start_ms);
+                const sHH = hhmmFromMs(m.start_ms);
+                const eHH = m.end_ms ? hhmmFromMs(m.end_ms) : '';
+                const span = (sHH === '00:00' && eHH === '23:59') ? '全天' : (eHH ? `${sHH}–${eHH}` : sHH);
                 return h('div', { class: 'molo-todo' },
                   h('div', { class: 'molo-todo-main' },
                     h('div', { class: 'molo-todo-top' },
-                      h('span', { class: 'molo-pill ' + (m.exclude_from_review ? 'warn' : 'good') }, MARK_TAG_MAP[m.tag] || m.tag),
+                      h('span', { class: 'molo-pill ' + (m.exclude_from_review ? 'warn' : 'good') }, formatMarkTag(m.tag)),
                       h('span', { class: 'muted' }, `${span}${m.location ? ' · ' + m.location : ''}${m.exclude_from_review ? ' · 复盘自动忽略' : ''}`)),
-                    h('div', { class: 'molo-todo-title' }, m.title || '（无标题）'),
+                    h('div', { class: 'molo-todo-title' }, m.title || formatMarkTag(m.tag)),
                     m.note ? h('div', { class: 'muted molo-quote' }, m.note) : null),
                   h('div', { class: 'molo-todo-acts' }, delBtn));
               }))

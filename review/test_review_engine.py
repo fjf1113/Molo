@@ -1879,6 +1879,37 @@ class Phase1CTests(unittest.TestCase):
                 ob = conn.execute("select count(*) from delivery_outbox where rel_path=?", (del_rec["rel_path"],)).fetchone()[0]
             self.assertEqual(ob, 0)
 
+    def test_16_scene_tags_custom_and_allday_formatting(self) -> None:
+        """Split business_trip/vacation/overtime/workout tags, custom:<name> validation, and all-day formatting."""
+        import sys
+        srv_dir = str(Path(__file__).resolve().parent.parent / "server")
+        if srv_dir not in sys.path:
+            sys.path.insert(0, srv_dir)
+        import molo_review_api as api_mod
+
+        for ok_tag in ("workout", "business_trip", "vacation", "overtime", "travel", "custom"):
+            self.assertEqual(api_mod._normalize_mark_tag(ok_tag), ok_tag)
+        self.assertEqual(api_mod._normalize_mark_tag("custom:  备课  "), "custom:备课")
+        self.assertEqual(api_mod._normalize_mark_tag("custom:A\u3000B"), "custom:A B")
+        self.assertEqual(api_mod._normalize_mark_tag("custom:" + "👍🏽" * 8), "custom:" + "👍🏽" * 8)
+        for bad_tag in ("custom:", "custom:   ", "custom:" + "长" * 33, "custom:bad\nline", "custom: \nFoo\t ", "unknown_slug"):
+            self.assertIsNone(api_mod._normalize_mark_tag(bad_tag), f"Expected None for {bad_tag!r}")
+
+        self.assertEqual(molo_llm.format_tag_label("custom:看诊"), "看诊")
+        self.assertEqual(molo_llm.format_tag_label("workout"), "健身/运动")
+        self.assertEqual(molo_llm.format_tag_label("business_trip"), "出差")
+        self.assertEqual(molo_llm.format_tag_label("vacation"), "休假")
+        self.assertEqual(molo_llm.format_tag_label("overtime"), "加班")
+
+        s_ms = to_ms(2026, 12, 26, 0, 0)
+        e_ms = to_ms(2026, 12, 26, 23, 59)
+        ctx = molo_llm.format_user_context_prefix([
+            {"start_ms": s_ms, "end_ms": e_ms, "tag": "business_trip", "location": "上海", "title": "客户评审", "note": ""},
+            {"start_ms": to_ms(2026, 12, 26, 19, 0), "end_ms": to_ms(2026, 12, 26, 20, 0), "tag": "custom:看诊", "location": "", "title": "复查", "note": ""},
+        ])
+        self.assertIn("[全天 | 出差 | 地点:上海] 客户评审", ctx)
+        self.assertIn("[19:00-20:00 | 看诊] 复查", ctx)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

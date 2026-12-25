@@ -437,7 +437,7 @@ struct MoloReviewsView: View {
             .presentationDetents([.large])
         }
         .sheet(isPresented: $showDatePicker) {
-            MonthCalendarSheet(selected: MoloMeta.date(from: vm.selectedDate)) { picked in
+            MonthCalendarSheet(selected: MoloMeta.date(from: vm.selectedDate), allowFuture: true) { picked in
                 showDatePicker = false
                 Task { await vm.loadDetail(for: MoloMeta.dateKey(picked)) }
             }
@@ -716,18 +716,21 @@ struct MoloReviewsView: View {
                     .font(.system(size: 13)).foregroundStyle(V5.sub).padding(.vertical, 14)
             } else {
                 ForEach(allMarks) { mk in
+                    let isQuickPin = mk.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && mk.tag == "custom" && mk.end_ms == nil
+                    let isAllDay = MoloMeta.isAllDayMark(mk)
+                    let timeText = isAllDay ? "全天" : (mk.end_ms != nil ? "\(clock(mk.start_ms))–\(clock(mk.end_ms!))" : clock(mk.start_ms))
                     HStack(alignment: .top, spacing: 10) {
                         Button { editingMark = mk } label: {
                             HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: mk.title.isEmpty ? "mappin.and.ellipse" : MoloMeta.tagIcon(mk.tag))
+                                Image(systemName: isQuickPin ? "mappin.and.ellipse" : MoloMeta.tagIcon(mk.tag))
                                     .foregroundStyle(mk.isExcluded ? V5.amber : V5.accent)
                                     .frame(width: 24, height: 24)
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
-                                        Text(mk.title.isEmpty && mk.tag == "custom" ? "快捷打点" : MoloMeta.tagLabel(mk.tag))
+                                        Text(isQuickPin ? "快捷打点" : MoloMeta.tagLabel(mk.tag))
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(mk.isExcluded ? V5.amber : V5.accent)
-                                        Text(mk.end_ms != nil ? "\(clock(mk.start_ms))–\(clock(mk.end_ms!))" : clock(mk.start_ms))
+                                        Text(timeText)
                                             .font(.system(size: 11.5).monospacedDigit()).foregroundStyle(V5.sub)
                                         if let loc = mk.location, !loc.isEmpty {
                                             Text("· \(loc)").font(.system(size: 11.5)).foregroundStyle(V5.sub)
@@ -736,9 +739,9 @@ struct MoloReviewsView: View {
                                             Text("待同步").font(.system(size: 10.5, weight: .bold)).foregroundStyle(V5.amber)
                                         }
                                     }
-                                    Text(mk.title.isEmpty ? "待补充主题 · 点此编辑" : mk.title)
-                                        .font(.system(size: 14.5, weight: mk.title.isEmpty ? .medium : .semibold))
-                                        .foregroundStyle(mk.title.isEmpty ? V5.accent : V5.ink)
+                                    Text(isQuickPin ? "待补充主题 · 点此编辑" : (mk.title.isEmpty ? MoloMeta.tagLabel(mk.tag) : mk.title))
+                                        .font(.system(size: 14.5, weight: isQuickPin ? .medium : .semibold))
+                                        .foregroundStyle(isQuickPin ? V5.accent : V5.ink)
                                     if !mk.note.isEmpty {
                                         Text(mk.note).font(.system(size: 12.5)).foregroundStyle(V5.sub)
                                     }

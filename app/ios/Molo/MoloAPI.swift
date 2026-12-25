@@ -244,29 +244,191 @@ struct MoloSimpleResp: Codable {
     let seconds: Double?
 }
 
+// MARK: - 用户自定义场景标签（支持自定义名称 + 可选图标，持久化于本机）
+
+struct MoloCustomTag: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var icon: String
+}
+
+/// 线程安全且无 @MainActor 隔离的自定义标签图标缓存，供 SwiftUI 视图与后台 AppIntents 共享读取
+private final class MoloCustomTagIconCache: @unchecked Sendable {
+    static let shared = MoloCustomTagIconCache()
+    private let lock = NSLock()
+    private var map: [String: String]
+
+    private init() {
+        if let d = UserDefaults.standard.data(forKey: "molo_custom_tags_v1"),
+           let arr = try? JSONDecoder().decode([MoloCustomTag].self, from: d) {
+            map = Dictionary(uniqueKeysWithValues: arr.map { ($0.name, $0.icon) })
+        } else {
+            map = [:]
+        }
+    }
+
+    func icon(for key: String) -> String? {
+        lock.lock()
+        let hit = map[key]
+        lock.unlock()
+        return hit
+    }
+
+    func replaceAll(_ next: [String: String]) {
+        lock.lock()
+        map = next
+        lock.unlock()
+    }
+}
+
+@MainActor
+final class MoloCustomTagStore: ObservableObject {
+    static let shared = MoloCustomTagStore()
+    nonisolated static let storeKey = "molo_custom_tags_v1"
+
+    static let iconPalette: [String] = [
+        "bookmark.fill",
+        "tag.fill",
+        "star.fill",
+        "book.fill",
+        "graduationcap.fill",
+        "cup.and.saucer.fill",
+        "fork.knife",
+        "car.fill",
+        "cross.case.fill",
+        "wrench.and.screwdriver.fill",
+        "music.note",
+        "gamecontroller.fill",
+    ]
+
+    @Published private(set) var items: [MoloCustomTag] = []
+
+    private init() {
+        if let d = UserDefaults.standard.data(forKey: Self.storeKey),
+           let arr = try? JSONDecoder().decode([MoloCustomTag].self, from: d) {
+            items = arr
+            MoloCustomTagIconCache.shared.replaceAll(Dictionary(uniqueKeysWithValues: arr.map { ($0.name, $0.icon) }))
+        }
+    }
+
+    nonisolated static func cachedIcon(forCustomName name: String) -> String {
+        let key = sanitizeName(name)
+        guard !key.isEmpty else { return "bookmark.fill" }
+        return MoloCustomTagIconCache.shared.icon(for: key) ?? "bookmark.fill"
+    }
+
+    nonisolated static func sanitizeName(_ raw: String) -> String {
+        var scalars: [UnicodeScalar] = []
+        scalars.reserveCapacity(raw.unicodeScalars.count)
+        for sc in raw.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(sc) || sc.properties.isDefaultIgnorableCodePoint {
+                continue
+            }
+            if CharacterSet.whitespacesAndNewlines.contains(sc) {
+                scalars.append(" ")
+            } else {
+                scalars.append(sc)
+            }
+        }
+        let collapsed = String(String.UnicodeScalarView(scalars))
+            .split(separator: " ", omittingEmptySubsequences: true)
+            .joined(separator: " ")
+        var out = ""
+        var count = 0
+        for ch in collapsed {
+            let scLen = ch.unicodeScalars.count
+            if count + scLen > 16 { break }
+            out.append(ch)
+            count += scLen
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func save() {
+        MoloCustomTagIconCache.shared.replaceAll(Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.icon) }))
+        if let d = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(d, forKey: Self.storeKey)
+        }
+    }
+
+    @discardableResult
+    func upsert(name: String, icon: String) -> String {
+        let clean = Self.sanitizeName(name)
+        guard !clean.isEmpty else { return "custom" }
+        let safeIcon = icon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "bookmark.fill" : icon
+        if let idx = items.firstIndex(where: { $0.name == clean }) {
+            items[idx].icon = safeIcon
+        } else {
+            items.insert(MoloCustomTag(id: UUID().uuidString, name: clean, icon: safeIcon), at: 0)
+            if items.count > 24 { items = Array(items.prefix(24)) }
+        }
+        save()
+        return "custom:\(clean)"
+    }
+
+    func delete(id: String) {
+        items.removeAll { $0.id == id }
+        save()
+    }
+
+    func icon(forCustomName name: String) -> String {
+        Self.cachedIcon(forCustomName: name)
+    }
+}
+
 // MARK: - 场景标签与人物关系常量
 
 enum MoloMeta {
     static let markTags: [(String, String, String)] = [
         ("meeting", "开会 / 评审", "person.3.fill"),
-        ("one_on_one", "1对1 汇报/沟通", "person.2.fill"),
-        ("social", "关键社交 / 饭局", "sparkles"),
+        ("one_on_one", "1对1 沟通 / 汇报", "person.2.fill"),
+        ("overtime", "加班", "clock.badge.exclamationmark"),
+        ("business_trip", "出差", "suitcase.fill"),
         ("relationship", "亲密关系 / 深聊", "heart.fill"),
+        ("social", "社交 / 饭局", "sparkles"),
+        ("workout", "健身 / 运动", "figure.run"),
+        ("vacation", "休假", "sun.max.fill"),
+        ("idea", "灵感 / 备忘", "lightbulb.fill"),
         ("entertainment", "娱乐 / 刷视频（过滤）", "play.tv.fill"),
-        ("idea", "灵感 / 个人备忘", "lightbulb.fill"),
-        ("travel", "出差 / 休假 / 加班", "airplane"),
-        ("custom", "自定义标记", "bookmark.fill"),
+        ("custom", "自定义标签…", "bookmark.fill"),
     ]
 
     static func tagLabel(_ key: String) -> String {
-        markTags.first { $0.0 == key }?.1 ?? key
+        if key.hasPrefix("custom:") {
+            let name = String(key.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? "自定义标记" : name
+        }
+        if key == "custom" { return "自定义标记" }
+        if key == "travel" { return "出差 / 休假 / 加班" }
+        return markTags.first { $0.0 == key }?.1 ?? key
     }
 
     static func tagIcon(_ key: String) -> String {
-        markTags.first { $0.0 == key }?.2 ?? "bookmark.fill"
+        if key.hasPrefix("custom:") {
+            let name = String(key.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? "bookmark.fill" : MoloCustomTagStore.cachedIcon(forCustomName: name)
+        }
+        if key == "travel" { return "airplane" }
+        return markTags.first { $0.0 == key }?.2 ?? "bookmark.fill"
     }
 
-    static let presetLocations: [String] = ["办公室", "会议室", "实验楼", "家里", "餐厅", "外出"]
+    static func isAllDayMark(_ mk: MoloContextMark) -> Bool {
+        guard let endMs = mk.end_ms, endMs > mk.start_ms else { return false }
+        let cal = Calendar.current
+        let s = cal.dateComponents([.hour, .minute], from: Date(timeIntervalSince1970: Double(mk.start_ms) / 1000.0))
+        let e = cal.dateComponents([.hour, .minute], from: Date(timeIntervalSince1970: Double(endMs) / 1000.0))
+        return s.hour == 0 && s.minute == 0 && e.hour == 23 && e.minute == 59
+    }
+
+    static func allDayBounds(for dateStr: String) -> (startMs: Int, endMs: Int) {
+        let base = date(from: dateStr)
+        let cal = Calendar.current
+        let s = cal.startOfDay(for: base)
+        let e = cal.date(bySettingHour: 23, minute: 59, second: 59, of: s) ?? s
+        return (Int(s.timeIntervalSince1970 * 1000), Int(e.timeIntervalSince1970 * 1000) + 999)
+    }
+
+    static let presetLocations: [String] = ["办公室", "会议室", "家里", "健身房", "餐厅", "外出"]
 
     static let speakerRelations: [(String, String)] = [
         ("partner", "亲密伴侣"),
@@ -901,6 +1063,133 @@ final class MoloMarkQueue: ObservableObject {
         save()
         await flushAndWait()
         return !pending.contains(where: { $0.local_id == stableId })
+    }
+
+    /// 批量原子落盘多日/多条标记，再统一发起单次 flush，避免离线保存跨多天时重复重试或中途丢失
+    @discardableResult
+    func submitBatch(_ batch: [(markId: String?, date: String, startMs: Int, endMs: Int?, tag: String, location: String, title: String, note: String, exclude: Bool)]) async -> Bool {
+        guard !batch.isEmpty else { return true }
+        if DemoV5.on {
+            for entry in batch {
+                var payload: [String: Any] = [
+                    "date": entry.date,
+                    "start_ms": entry.startMs,
+                    "tag": entry.tag,
+                    "location": entry.location,
+                    "title": entry.title,
+                    "note": entry.note,
+                    "exclude_from_review": entry.exclude,
+                ]
+                if let mid = entry.markId { payload["mark_id"] = mid }
+                if let e = entry.endMs { payload["end_ms"] = e }
+                _ = DemoV5.response("/v1/molo/marks", method: "POST", json: payload)
+            }
+            syncNonce += 1
+            return true
+        }
+        var ids: [String] = []
+        ids.reserveCapacity(batch.count)
+        for entry in batch {
+            let stableId = entry.markId ?? ("mk-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased())
+            ids.append(stableId)
+            let rev = nextRev(for: stableId)
+            let item = PendingContextMark(
+                local_id: stableId,
+                date: entry.date,
+                start_ms: entry.startMs,
+                end_ms: entry.endMs,
+                tag: entry.tag,
+                location: entry.location,
+                title: entry.title,
+                note: entry.note,
+                exclude_from_review: entry.exclude,
+                rev: rev,
+                not_before_ms: 0
+            )
+            pendingDeletes.remove(stableId)
+            recentlySynced.removeValue(forKey: stableId)
+            if let idx = pending.firstIndex(where: { $0.local_id == stableId }) {
+                pending[idx] = item
+            } else {
+                pending.append(item)
+            }
+        }
+        save()
+        await flushAndWait()
+        let pendingIds = Set(pending.map { $0.local_id })
+        return ids.allSatisfy { !pendingIds.contains($0) }
+    }
+
+    /// 供系统快捷指令（AppIntents）调用：0ms 先原子持久化落盘手机离线队列，再以严格有界超时尝试同步 M1（离线不阻塞自动化）
+    @discardableResult
+    func enqueueForShortcutBatch(
+        _ batch: [(date: String, startMs: Int, endMs: Int?, tag: String, location: String, title: String, note: String, exclude: Bool)],
+        timeoutSec: Double = 2.5
+    ) async -> Bool {
+        guard !batch.isEmpty else { return true }
+        if DemoV5.on {
+            return await submitBatch(batch.map { (nil, $0.date, $0.startMs, $0.endMs, $0.tag, $0.location, $0.title, $0.note, $0.exclude) })
+        }
+        var ids: [String] = []
+        ids.reserveCapacity(batch.count)
+        for entry in batch {
+            let stableId = "mk-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+            ids.append(stableId)
+            let rev = nextRev(for: stableId)
+            let item = PendingContextMark(
+                local_id: stableId,
+                date: entry.date,
+                start_ms: entry.startMs,
+                end_ms: entry.endMs,
+                tag: entry.tag,
+                location: entry.location,
+                title: entry.title,
+                note: entry.note,
+                exclude_from_review: entry.exclude,
+                rev: rev,
+                not_before_ms: 0
+            )
+            pendingDeletes.remove(stableId)
+            recentlySynced.removeValue(forKey: stableId)
+            pending.append(item)
+        }
+        save()
+        flush()
+        let deadline = UInt64(max(0.3, timeoutSec) * 1_000_000_000)
+        let currentFlush = self.flushTask
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            var resumed = false
+            let finish: @MainActor () -> Void = {
+                guard !resumed else { return }
+                resumed = true
+                cont.resume()
+            }
+            Task { @MainActor in
+                await currentFlush?.value
+                finish()
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: deadline)
+                finish()
+            }
+        }
+        let pendingIds = Set(pending.map { $0.local_id })
+        return ids.allSatisfy { !pendingIds.contains($0) }
+    }
+
+    @discardableResult
+    func enqueueForShortcut(
+        date: String,
+        startMs: Int,
+        endMs: Int?,
+        tag: String,
+        location: String = "",
+        title: String,
+        note: String = "",
+        exclude: Bool = false,
+        timeoutSec: Double = 2.5
+    ) async -> Bool {
+        await enqueueForShortcutBatch([(date, startMs, endMs, tag, location, title, note, exclude)], timeoutSec: timeoutSec)
     }
 
     func flush() {

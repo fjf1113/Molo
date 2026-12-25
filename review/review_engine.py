@@ -3313,7 +3313,8 @@ def run_periodic_review(
         for m in mk_rows:
             loc = f" @{m['location']}" if m["location"] else ""
             note_part = f"（{m['note']}）" if m["note"] else ""
-            mk_lines.append(f"- [{m['date']}|{m['tag']}{loc}] {m['title'] or '打点'}{note_part}")
+            tag_zh = molo_llm.format_tag_label(m["tag"])
+            mk_lines.append(f"- [{m['date']}|{tag_zh}{loc}] {m['title'] or '打点'}{note_part}")
         if mk_lines:
             priority_blocks.append("### 本区间用户场景标记（高优先级线索）\n" + "\n".join(mk_lines))
 
