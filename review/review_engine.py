@@ -3126,12 +3126,36 @@ def retry_pending_deliveries(
     return {"date": date_str, "retried_delivery": True, "reminder_ops": rem_ops, "mirror_ops": mir_ops}
 
 
-def _period_bounds(period_type: str, ref_date: dt.date) -> tuple[str, str, str]:
+def _period_bounds(
+    period_type: str,
+    ref_date: dt.date,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    focus_topic: str = "",
+) -> tuple[str, str, str]:
     if period_type == "weekly":
         iso_y, iso_w, _ = ref_date.isocalendar()
         start = ref_date - dt.timedelta(days=ref_date.weekday())
         end = start + dt.timedelta(days=6)
         return f"weekly:{iso_y}-W{iso_w:02d}", start.isoformat(), end.isoformat()
+    if period_type == "yearly":
+        start = dt.date(ref_date.year, 1, 1)
+        end = dt.date(ref_date.year, 12, 31)
+        return f"yearly:{ref_date.year:04d}", start.isoformat(), end.isoformat()
+    if period_type == "custom":
+        if not start_date or not end_date:
+            raise ValueError("custom_period_requires_start_and_end_date")
+        sd = dt.date.fromisoformat(start_date)
+        ed = dt.date.fromisoformat(end_date)
+        if sd > ed:
+            raise ValueError("custom_period_start_after_end")
+        if (ed - sd).days >= 366:
+            raise ValueError("custom_period_exceeds_366_days")
+        slug = f"{sd.isoformat()}_to_{ed.isoformat()}"
+        topic_clean = " ".join(focus_topic.strip().split())
+        if topic_clean:
+            slug = f"{slug}_{molo_llm.sha256_short(topic_clean, 6)}"
+        return f"custom:{slug}", sd.isoformat(), ed.isoformat()
     start = ref_date.replace(day=1)
     if ref_date.month == 12:
         end = ref_date.replace(year=ref_date.year + 1, month=1, day=1) - dt.timedelta(days=1)
@@ -3143,8 +3167,21 @@ def _period_bounds(period_type: str, ref_date: dt.date) -> tuple[str, str, str]:
 def render_periodic_markdown(
     period_type: str, period_key: str, start_date: str, end_date: str, data: dict[str, Any], provider: str, model: str
 ) -> str:
-    label = "周复盘" if period_type == "weekly" else "月复盘"
+    label_map = {
+        "weekly": "周复盘",
+        "monthly": "月复盘",
+        "yearly": "年复盘",
+        "custom": "自定义区间专项复盘",
+    }
+    label = label_map.get(period_type, "周期复盘")
     slug = period_key.split(":", 1)[-1]
+    custom_title = str(data.get("title") or "").strip()
+    focus_topic = str(data.get("focus_topic") or "").strip()
+    heading = (
+        f"# {custom_title}（{start_date} ~ {end_date}）"
+        if (period_type == "custom" and custom_title)
+        else f"# {slug} Molo {label}（{start_date} ~ {end_date}）"
+    )
     lines = [
         "---",
         f"period_key: {period_key}",
@@ -3157,17 +3194,20 @@ def render_periodic_markdown(
         f"updated_at: {dt.datetime.now().isoformat(timespec='seconds')}",
         "---",
         "",
-        f"# {slug} Molo {label}（{start_date} ~ {end_date}）",
-        "",
-        f"**主线**：{data.get('headline') or ''}",
+        heading,
         "",
     ]
+    if focus_topic:
+        lines.append(f"**聚焦主题**：{focus_topic}")
+        lines.append("")
+    lines.append(f"**主线**：{data.get('headline') or ''}")
+    lines.append("")
     for title, key in (
         ("## 一、工作与研发项目汇总", "work_summary"),
         ("## 二、生活、社交与亲密关系观察", "life_and_social"),
         ("## 三、反复出现的模式与盲点", "recurring_patterns"),
         ("## 四、可复用亮点与经验沉淀", "growth_wins"),
-        ("## 五、下一周期行动抓手", "next_period_focus"),
+        ("## 五、下一阶段行动抓手", "next_period_focus"),
     ):
         arr = data.get(key) or []
         if arr:
@@ -3185,6 +3225,9 @@ def run_periodic_review(
     output_dir: Path,
     period_type: str,
     target_date: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    focus_topic: str = "",
     dry_run: bool = False,
     force_mock_llm: bool = False,
     llm_runner_fn: Optional[Callable[[list[str], str, bool, int, dict[str, str]], tuple[int, str, str]]] = None,
@@ -3192,11 +3235,39 @@ def run_periodic_review(
     tz = tz_from_cfg(cfg)
     now = dt.datetime.now(tz)
     ref = dt.date.fromisoformat(target_date) if target_date else now.date()
-    period_key, start_d, end_d = _period_bounds(period_type, ref)
+    focus_clean = " ".join(str(focus_topic or "").strip().split())[:80]
+    period_key, start_d, end_d = _period_bounds(
+        period_type, ref, start_date=start_date, end_date=end_date, focus_topic=focus_clean
+    )
     slug = period_key.split(":", 1)[-1]
 
     blocks: list[str] = []
-    if period_type == "monthly":
+    priority_blocks: list[str] = []
+    covered_months: dict[str, tuple[str, int]] = {}
+    if period_type == "yearly":
+        # Prefer monthly rollups strictly inside the year; fallback to strictly in-year weekly & newer daily reviews
+        with store.read_tx() as conn:
+            m_rows = conn.execute(
+                "select period_key, start_date, end_date, summary_json, updated_ms from periodic_reviews "
+                "where period_type='monthly' and status='done' and start_date>=? and end_date<=? order by start_date asc",
+                (start_d, end_d),
+            ).fetchall()
+            for r in m_rows:
+                blocks.append(f"### 月报 {r['period_key']} ({r['start_date']}~{r['end_date']})\n{r['summary_json'] or '{}'}")
+                ym = str(r["start_date"])[:7]
+                prev = covered_months.get(ym)
+                cur_u = int(r["updated_ms"] or 0)
+                if prev is None or cur_u >= prev[1]:
+                    covered_months[ym] = (str(r["end_date"]), cur_u)
+            w_rows = conn.execute(
+                "select period_key, start_date, end_date, summary_json from periodic_reviews "
+                "where period_type='weekly' and status='done' and start_date>=? and end_date<=? order by start_date asc",
+                (start_d, end_d),
+            ).fetchall()
+            for r in w_rows:
+                if str(r["start_date"])[:7] not in covered_months:
+                    blocks.append(f"### 周报 {r['period_key']} ({r['start_date']}~{r['end_date']})\n{r['summary_json'] or '{}'}")
+    elif period_type == "monthly":
         # Prefer weekly rollups inside this month, supplemented by daily reviews
         with store.read_tx() as conn:
             w_rows = conn.execute(
@@ -3209,7 +3280,7 @@ def run_periodic_review(
 
     with store.read_tx() as conn:
         sr_rows = conn.execute(
-            "select date, stage, primary_json, second_opinion_json from stage_runs "
+            "select date, stage, primary_json, second_opinion_json, updated_ms from stage_runs "
             "where status='done' and date>=? and date<=? order by date asc, stage asc",
             (start_d, end_d),
         ).fetchall()
@@ -3218,17 +3289,55 @@ def run_periodic_review(
             "where status in ('active','approved') and date>=? and date<=? order by date asc",
             (start_d, end_d),
         ).fetchall()
+        mk_rows = (
+            conn.execute(
+                "select date, start_ms, end_ms, tag, location, title, note from context_marks "
+                "where date>=? and date<=? and coalesce(exclude_from_review, 0)=0 order by date asc, start_ms asc limit 40",
+                (start_d, end_d),
+            ).fetchall()
+            if period_type in ("weekly", "custom")
+            else []
+        )
+        td_rows = (
+            conn.execute(
+                "select date, title, due_date, status from todos "
+                "where date>=? and date<=? and status in ('synced','candidate') order by date asc limit 25",
+                (start_d, end_d),
+            ).fetchall()
+            if period_type == "custom"
+            else []
+        )
+
+    if mk_rows:
+        mk_lines = []
+        for m in mk_rows:
+            loc = f" @{m['location']}" if m["location"] else ""
+            note_part = f"（{m['note']}）" if m["note"] else ""
+            mk_lines.append(f"- [{m['date']}|{m['tag']}{loc}] {m['title'] or '打点'}{note_part}")
+        if mk_lines:
+            priority_blocks.append("### 本区间用户场景标记（高优先级线索）\n" + "\n".join(mk_lines))
+
+    if td_rows:
+        td_lines = [f"- [{t['date']}|{t['status']}] {t['title']}（目标 {t['due_date'] or ''}）" for t in td_rows]
+        priority_blocks.append("### 本区间关键待办\n" + "\n".join(td_lines))
 
     for r in sr_rows:
+        if period_type == "yearly":
+            ym = str(r["date"])[:7]
+            cov = covered_months.get(ym)
+            if cov is not None and str(r["date"]) <= cov[0] and int(r["updated_ms"] or 0) <= cov[1]:
+                continue
         try:
             p = json.loads(r["primary_json"]) if r["primary_json"] else {}
         except ValueError:
             p = {}
-        compact = {
-            k: p.get(k)
-            for k in ("headline", "life_headline", "highlights", "tech_and_project", "communication_and_org", "work_supplement", "social_playbook", "growth_insights")
-            if p.get(k)
-        }
+        keep_keys = (
+            "headline", "life_headline", "highlights", "tech_and_project",
+            "communication_and_org", "work_supplement", "social_playbook", "growth_insights",
+        )
+        compact = {k: p.get(k) for k in keep_keys if p.get(k)}
+        if period_type == "custom" and p.get("relationship_coach"):
+            compact["relationship_coach"] = p.get("relationship_coach")
         if r["second_opinion_json"]:
             try:
                 so = json.loads(r["second_opinion_json"])
@@ -3240,42 +3349,56 @@ def run_periodic_review(
         blocks.append(f"### {r['date']} / {r['stage']}\n{json.dumps(compact, ensure_ascii=False)}")
 
     if pb_rows:
-        pb_lines = [f"- [{r['date']}|{r['display_category']}] {r['title']}：{r['actionable_rule']}" for r in pb_rows[:30]]
+        cap = 60 if period_type == "yearly" else 30
+        pb_lines = [f"- [{r['date']}|{r['display_category']}] {r['title']}：{r['actionable_rule']}" for r in pb_rows[:cap]]
         blocks.append("### 本周期已确认经验卡\n" + "\n".join(pb_lines))
 
-    if not blocks:
+    all_blocks = priority_blocks + blocks
+    if not all_blocks:
         return {"ok": False, "period_key": period_key, "status": "empty", "reason": "no_daily_reviews_in_period"}
 
     llm_res = molo_llm.run_periodic_review_llm(
         store=store, period_type=period_type, period_key=period_key,
-        start_date=start_d, end_date=end_d, source_digest="\n\n".join(blocks),
-        cfg=cfg, quota_day_key=now.date().isoformat(),
+        start_date=start_d, end_date=end_d, source_digest="\n\n".join(all_blocks),
+        cfg=cfg, quota_day_key=now.date().isoformat(), focus_topic=focus_clean,
         force_mock=force_mock_llm, runner_fn=llm_runner_fn,
     )
     if not llm_res.get("ok"):
         return {"ok": False, "period_key": period_key, "status": llm_res.get("status", "failed"), "reason": llm_res.get("reason")}
 
-    data = llm_res["data"]
+    data = dict(llm_res["data"] or {})
+    if focus_clean:
+        data["focus_topic"] = focus_clean
+        if not str(data.get("title") or "").strip():
+            data["title"] = focus_clean
     prov = str(llm_res.get("provider") or "codex")
     model = str(llm_res.get("model") or "")
     rel_path = f"{period_type}/{slug}.md"
     base_out = (output_dir / "dry_run") if dry_run else output_dir
     md_path = base_out / rel_path
     md_text = render_periodic_markdown(period_type, period_key, start_d, end_d, data, prov, model)
-    atomic_write_text(md_path, md_text)
 
-    store.upsert_periodic_review(
-        period_key=period_key, period_type=period_type, start_date=start_d, end_date=end_d,
-        status="done", provider=prov, model=model, summary_data=data, markdown_path=str(md_path),
-    )
-    if not dry_run:
-        with store.write_tx() as conn:
-            store.bump_outbox_in_tx(conn, f"mirror:{rel_path}", "mirror", rel_path=rel_path)
-        _record_local_rendered(store, rel_path, md_text, None, dry_run=False)
-        flush_delivery_outbox(store, cfg, output_dir, dry_run=False)
+    lock_path = store.db_path.parent / f".periodic_{molo_llm.sha256_short(period_key, 12)}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            atomic_write_text(md_path, md_text)
+            store.upsert_periodic_review(
+                period_key=period_key, period_type=period_type, start_date=start_d, end_date=end_d,
+                status="done", provider=prov, model=model, summary_data=data, markdown_path=str(md_path),
+            )
+            if not dry_run:
+                with store.write_tx() as conn:
+                    store.bump_outbox_in_tx(conn, f"mirror:{rel_path}", "mirror", rel_path=rel_path)
+                _record_local_rendered(store, rel_path, md_text, None, dry_run=False)
+                flush_delivery_outbox(store, cfg, output_dir, dry_run=False)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
     return {
         "ok": True, "period_key": period_key, "period_type": period_type,
-        "start_date": start_d, "end_date": end_d, "provider": prov, "model": model,
+        "start_date": start_d, "end_date": end_d, "focus_topic": focus_clean,
+        "provider": prov, "model": model,
         "summary": data, "markdown_path": str(md_path),
     }
 
@@ -3285,7 +3408,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--config", help="配置文件路径（默认 scripts/config.json）")
     parser.add_argument("--date", help="要复盘的日期 YYYY-MM-DD（默认今天）")
     parser.add_argument("--stage", default="both", choices=("both", "work_base", "evening_base", "late_delta", "correction_delta"))
-    parser.add_argument("--period", choices=("weekly", "monthly"), help="生成周报或月报汇总（基于 --date 所在周/月）")
+    parser.add_argument("--period", choices=("weekly", "monthly", "yearly", "custom"), help="生成周报、月报、年报或自定义区间专项复盘")
+    parser.add_argument("--start-date", help="自定义区间开始日期 YYYY-MM-DD（仅 --period custom）")
+    parser.add_argument("--end-date", help="自定义区间结束日期 YYYY-MM-DD（仅 --period custom）")
+    parser.add_argument("--topic", default="", help="自定义区间聚焦主题（选填，仅 --period custom）")
     parser.add_argument("--backfill", type=int, default=0, help="补算最近 N 天（含今天）")
     parser.add_argument("--force", action="store_true", help="显式允许跳过历史 readiness 等待门禁")
     parser.add_argument("--mock-file", help="使用本地模拟 JSON 文件（强制安全演练模式）")
@@ -3322,6 +3448,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = run_periodic_review(
             store=store, cfg=cfg, output_dir=output_dir,
             period_type=args.period, target_date=args.date,
+            start_date=args.start_date, end_date=args.end_date, focus_topic=args.topic,
             dry_run=args.dry_run, force_mock_llm=args.mock_llm,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))

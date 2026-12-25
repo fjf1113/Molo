@@ -563,6 +563,7 @@ MOLO_ADMIN_OR_MASTER_ONLY = frozenset({
     "/v1/molo/speakers/enroll",
     "/v1/molo/periodic",
     "/v1/molo/periodic/generate",
+    "/v1/molo/periodic/delete",
     "/v1/molo/reminder_prefs",
 })
 READONLY_AGENT_ALLOWED = frozenset({
@@ -662,7 +663,7 @@ ADMIN_API = {("GET", "/v1/day"), ("GET", "/v1/days"), ("GET", "/v1/audio"), ("GE
              ("GET", "/v1/molo/jobs"), ("GET", "/v1/molo/playbooks"), ("POST", "/v1/molo/playbooks/action"), ("POST", "/v1/molo/todos/action"),
              ("GET", "/v1/molo/marks"), ("POST", "/v1/molo/marks"), ("POST", "/v1/molo/marks/delete"),
              ("GET", "/v1/molo/speakers"), ("POST", "/v1/molo/speakers"), ("POST", "/v1/molo/speakers/delete"), ("POST", "/v1/molo/speakers/enroll"),
-             ("GET", "/v1/molo/periodic"), ("POST", "/v1/molo/periodic/generate"),
+             ("GET", "/v1/molo/periodic"), ("POST", "/v1/molo/periodic/generate"), ("POST", "/v1/molo/periodic/delete"),
              ("GET", "/v1/molo/reminder_prefs"), ("POST", "/v1/molo/reminder_prefs")}
 ADMIN_HEADERS = {"Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
                  "X-Robots-Tag": "noindex", "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'"}
@@ -3830,6 +3831,11 @@ async def post_molo_periodic_generate(req: web.Request):
     return await molo_review_api.handle_generate_periodic(req)
 
 
+async def post_molo_periodic_delete(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_delete_periodic(req)
+
+
 async def get_molo_reminder_prefs(req: web.Request):
     import molo_review_api
     return await molo_review_api.handle_get_reminder_prefs(req)
@@ -5293,6 +5299,7 @@ def main():
                     web.post("/v1/molo/speakers/enroll", post_molo_speaker_enroll),
                     web.get("/v1/molo/periodic", get_molo_periodic),
                     web.post("/v1/molo/periodic/generate", post_molo_periodic_generate),
+                    web.post("/v1/molo/periodic/delete", post_molo_periodic_delete),
                     web.get("/v1/molo/reminder_prefs", get_molo_reminder_prefs),
                     web.post("/v1/molo/reminder_prefs", post_molo_reminder_prefs)])
     log(f"Molo 服务 {VERSION} 启动：0.0.0.0:{PORT}，数据在 {DATA}，转写走 {ASR}（备用 {VOICE}）")

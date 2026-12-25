@@ -1,18 +1,651 @@
 import Foundation
 
-/// 演示模式下 v5 接口的回答（不连家里）：曲线用演示那一天的心率现算，洞察 / 灵感 / 观测台是编好的（人名、事情都是编的，照原型 design/v5-*）。
-/// 录屏、截图用；真数据时一行都不走。
+/// 演示模式全栈内存数据（开启「用演示数据」或 -demo 时启用，完全不连家里服务、不写磁盘缓存、零真实隐私信息）。
+/// 覆盖 Molo 2.0 全部核心链路：
+/// 1. 「今日」时间流 + Apple Watch 睡眠 / 心率 / HRV / 运动 + 结构化场景标记 + 单段详情
+/// 2. 「总结」每日双复盘（Codex 主视角 + Gemini 第二视角 + 待办审批 + 标记）
+/// 3. 「周期」周报 / 月报 / 年报 / 自定义区间专项复盘（含现场模拟生成与删除）
+/// 4. 「经验库」待审批收件箱 / 工作经验 / 社交秘诀 / 亲密关系（含现场认可/编辑/删除）
+/// 5. 「人物画像」虚构关键人物列表
 enum DemoV5 {
-    static var on = Config.demo
+    static var on = Config.demo {
+        didSet {
+            if on { ensureInitialized() }
+        }
+    }
 
-    /// 演示里的自由文字各有一份英文（界面是英文时用）。标签、主题、时段这些固定名称照旧写中文，显示时由 `displayName` 翻译。
-    private static func t(_ zh: String, _ en: String) -> String { L10n.zh ? zh : en }
-    private static func dayKey() -> String { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: Date()) }
+    private static let lock = NSLock()
+    private static var initialized = false
+    private static var marksByDate: [String: [[String: Any]]] = [:]
+    private static var todosByDate: [String: [[String: Any]]] = [:]
+    private static var playbookCards: [[String: Any]] = []
+    private static var periodicStore: [[String: Any]] = []
+    private static var personasStore: [[String: Any]] = []
+
+    private static func dayKey(_ offsetDays: Int = 0) -> String {
+        let cal = Calendar.current
+        let d = cal.date(byAdding: .day, value: offsetDays, to: Date()) ?? Date()
+        return MoloMeta.dateKey(d)
+    }
+
+    private static func at(_ h: Int, _ m: Int, offsetDays: Int = 0) -> Int {
+        let cal = Calendar.current
+        let d = cal.date(byAdding: .day, value: offsetDays, to: Date()) ?? Date()
+        return Int(cal.startOfDay(for: d).timeIntervalSince1970 * 1000) + (h * 60 + m) * 60_000
+    }
+
+    private static func queryParam(_ path: String, _ name: String) -> String? {
+        guard let qIdx = path.firstIndex(of: "?") else { return nil }
+        let query = String(path[path.index(after: qIdx)...])
+        for part in query.split(separator: "&") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 && String(kv[0]) == name {
+                return String(kv[1]).removingPercentEncoding ?? String(kv[1])
+            }
+        }
+        return nil
+    }
+
+    // MARK: - 内存演示数据初始化（全虚构人设：陈屿 / 周明 / 林航 / 苏晚）
+
+    private static func ensureInitialized() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !initialized else { return }
+        initialized = true
+
+        let d0 = dayKey(0)
+        let d1 = dayKey(-1)
+        let d2 = dayKey(-2)
+
+        personasStore = [
+            [
+                "speaker_id": "demo_partner",
+                "display_name": "苏晚",
+                "relation": "partner",
+                "persona_note": "看重情绪先被接住再讨论方案；下班疲惫时不急着给建议，先共情沟通效果最好。",
+                "voice_enrolled": true,
+                "voice_samples": 4,
+                "voice_seconds": 38.5,
+            ],
+            [
+                "speaker_id": "demo_boss",
+                "display_name": "周明",
+                "relation": "direct_boss",
+                "persona_note": "产品研发总监，偏好「结论先行 + 风险边界 + 备选方案」，讨厌空泛承诺。",
+                "voice_enrolled": true,
+                "voice_samples": 3,
+                "voice_seconds": 29.0,
+            ],
+            [
+                "speaker_id": "demo_lin",
+                "display_name": "林航",
+                "relation": "colleague",
+                "persona_note": "固件架构师，技术扎实但较内敛，1对1私下聊往往能听到最真实的风险判断。",
+                "voice_enrolled": true,
+                "voice_samples": 3,
+                "voice_seconds": 31.2,
+            ],
+        ]
+
+        marksByDate = [
+            d0: [
+                [
+                    "mark_id": "demo-mk-1",
+                    "date": d0,
+                    "start_ms": at(9, 30),
+                    "end_ms": at(10, 45),
+                    "tag": "meeting",
+                    "location": "会议室",
+                    "title": "Q4 硬件续航方案评审",
+                    "note": "周明、林航参会，明确 32 小时待机目标与方案 A 路径",
+                    "exclude_from_review": 0,
+                    "source": "ios",
+                ],
+                [
+                    "mark_id": "demo-mk-2",
+                    "date": d0,
+                    "start_ms": at(12, 10),
+                    "end_ms": at(13, 15),
+                    "tag": "one_on_one",
+                    "location": "西岸咖啡馆",
+                    "title": "和林航 1对1 对齐低功耗与测试周期",
+                    "note": "先把灯效联动延后，保核心蓝牙稳定性",
+                    "exclude_from_review": 0,
+                    "source": "ios",
+                ],
+                [
+                    "mark_id": "demo-mk-3",
+                    "date": d0,
+                    "start_ms": at(19, 20),
+                    "end_ms": at(20, 20),
+                    "tag": "relationship",
+                    "location": "滨江步道",
+                    "title": "晚饭后散步聊下月川西行程",
+                    "note": "不排特种兵行程，留一天湖边放空",
+                    "exclude_from_review": 0,
+                    "source": "ios",
+                ],
+                [
+                    "mark_id": "demo-mk-4",
+                    "date": d0,
+                    "start_ms": at(21, 15),
+                    "end_ms": at(21, 45),
+                    "tag": "entertainment",
+                    "location": "家里",
+                    "title": "刷播客与短视频（复盘跳过）",
+                    "note": "纯放松内容，已标过滤省 Token",
+                    "exclude_from_review": 1,
+                    "source": "ios",
+                ],
+            ],
+            d1: [
+                [
+                    "mark_id": "demo-mk-y1",
+                    "date": d1,
+                    "start_ms": at(10, 0, offsetDays: -1),
+                    "end_ms": at(11, 30, offsetDays: -1),
+                    "tag": "meeting",
+                    "location": "实验楼",
+                    "title": "第一轮功耗摸底与天线净空测试",
+                    "note": "记录 40ms 合包与休眠唤醒波形",
+                    "exclude_from_review": 0,
+                    "source": "ios",
+                ],
+            ],
+            d2: [
+                [
+                    "mark_id": "demo-mk-y2",
+                    "date": d2,
+                    "start_ms": at(15, 0, offsetDays: -2),
+                    "end_ms": at(16, 15, offsetDays: -2),
+                    "tag": "social",
+                    "location": "外出",
+                    "title": "拜访结构件试产厂技术负责人",
+                    "note": "确认哑光表面工艺与公差底线",
+                    "exclude_from_review": 0,
+                    "source": "ios",
+                ],
+            ],
+        ]
+
+        let tomorrowKey = dayKey(1)
+        todosByDate = [
+            d0: [
+                [
+                    "todo_id": "demo-td-1",
+                    "date": d0,
+                    "category": "work",
+                    "title": "上午 09:30 前把方案 A 实测功耗曲线与风险清单发给周明",
+                    "due_date": tomorrowKey,
+                    "due_time": "07:30",
+                    "status": "synced",
+                    "version": 1,
+                    "source_quote": "明天上午九点半前我把实测数据和风险清单打包发您。",
+                ],
+                [
+                    "todo_id": "demo-td-2",
+                    "date": d0,
+                    "category": "work",
+                    "title": "下班前把冻结外框的 STEP 文件发试产厂排期",
+                    "due_date": tomorrowKey,
+                    "due_time": "07:30",
+                    "status": "synced",
+                    "version": 1,
+                    "source_quote": "今天下班前我先发一版冻结外框的 STEP 给厂里排期。",
+                ],
+                [
+                    "todo_id": "demo-td-3",
+                    "date": d0,
+                    "category": "life",
+                    "title": "和团队对齐下月川西旅行的年假排期",
+                    "due_date": tomorrowKey,
+                    "due_time": "07:30",
+                    "status": "candidate",
+                    "version": 1,
+                    "source_quote": "我明天把休假排期先和团队对齐一下。",
+                ],
+            ],
+            d1: [
+                [
+                    "todo_id": "demo-td-y1",
+                    "date": d1,
+                    "category": "work",
+                    "title": "整理 40ms 合包与 20ms 对比功耗表供次日评审",
+                    "due_date": d0,
+                    "due_time": "07:30",
+                    "status": "synced",
+                    "version": 1,
+                    "source_quote": "明早评审前把两组电流对比拉成一页表。",
+                ],
+            ],
+            d2: [],
+        ]
+
+        playbookCards = [
+            [
+                "card_id": "demo-pb-inbox-1",
+                "display_category": "relationship",
+                "date": d0,
+                "topic": "亲密关系节奏",
+                "title": "高压工作日下班后，先做 3 分钟情绪缓冲再聊安排",
+                "insight": "晚上散步时主动说出「今天下午评审差点抢话」，立刻化解了白天回消息简短带来的误会，随后讨论旅行节奏非常顺畅。",
+                "actionable_rule": "白天高强度开会后，见面先用一句透明状态同步（如「今天开会有点耗电，先缓五分钟」）替代沉默。",
+                "source_quote": "你今天下午是不是又开会开得脑壳疼？看你回消息都特别简短。",
+                "status": "pending",
+                "version": 1,
+            ],
+            [
+                "card_id": "demo-pb-work-1",
+                "display_category": "work",
+                "date": d0,
+                "topic": "硬件评审与向上汇报",
+                "title": "遇到进度施压时，用「先冻结外框 + 后补内部公差」做分阶段解耦",
+                "insight": "面对模具排期紧张，硬顶「还没测完不能发」容易激化矛盾；把已锁定的 95% 外框先行释放给工厂排期，既守住了质量底线，又给了总监确定性。",
+                "actionable_rule": "向上汇报卡点前，永远自带一个「先行解锁 80% 依赖 + 明确剩余 20% 截止日」的折中方案。",
+                "source_quote": "今天下班前我先发一版冻结外框的 STEP 给厂里排期，内部卡扣周四补最终公差。",
+                "status": "active",
+                "version": 1,
+            ],
+            [
+                "card_id": "demo-pb-work-2",
+                "display_category": "work",
+                "date": d1,
+                "topic": "研发范围控制",
+                "title": "需求与测试周期冲突时，果断砍次要体验保核心稳定性",
+                "insight": "通过 1对1 提前听出工程师对良率波动的真实担忧，主动将次要灯效联动延后，换取了通宵压测窗口与团队信任。",
+                "actionable_rule": "重大评审后 2 小时内，找最沉默的关键执行人做一次 15 分钟非正式 1对1 排雷。",
+                "source_quote": "要不咱们先保核心续航和蓝牙稳定性，把次要灯效联动挪到下一个小版本？",
+                "status": "active",
+                "version": 1,
+            ],
+            [
+                "card_id": "demo-pb-work-3",
+                "display_category": "work",
+                "date": d2,
+                "topic": "跨厂协同",
+                "title": "结构件外协沟通必须落到可测量公差与首件验收标准",
+                "insight": "口头说「手感好一点、哑光自然一点」极易返工；把回弹力度区间与表面 Ra 粗度写进试产确认单后，工厂响应提速一倍。",
+                "actionable_rule": "对外协/供应商任何定性描述，交付前必须翻译成 1~2 个可测量的数字或实物样板。",
+                "source_quote": "表面按粗纹哑光样板 B2 验收，按键触发行程控制在 0.6±0.1mm。",
+                "status": "active",
+                "version": 1,
+            ],
+            [
+                "card_id": "demo-pb-social-1",
+                "display_category": "social",
+                "date": d0,
+                "topic": "高压会议控场",
+                "title": "察觉自己语气变急或打断对方时，当场停 2 秒并简短致歉再接方案",
+                "insight": "下午心率冲到 99 bpm 时险些抢话，及时补了一句「抱歉刚才急了打断您，您说得对」后，全场防备瞬间卸下，折中方案一次通过。",
+                "actionable_rule": "高压评审被追问时，先复述对方最关心的那一个目标（如「保证节前试产」），再抛自己的技术约束。",
+                "source_quote": "抱歉我刚才急了打断您——您说得对，今天下班前我先发一版冻结外框。",
+                "status": "active",
+                "version": 1,
+            ],
+            [
+                "card_id": "demo-pb-social-2",
+                "display_category": "social",
+                "date": d2,
+                "topic": "商务与跨组破冰",
+                "title": "向技术负责人请教前，先亮出自己已经做完的对比实验",
+                "insight": "带着实测波形图和对比表去拜访工厂技术负责人，对方从应付式接待立刻切换成深入讨论工艺细节。",
+                "actionable_rule": "找大佬或外部专家讨论问题，用「我先做了 A/B 对比，卡在 C 点」开场，不要空手问「您觉得怎么做」。",
+                "status": "active",
+                "version": 1,
+            ],
+            [
+                "card_id": "demo-pb-rel-1",
+                "display_category": "relationship",
+                "date": d1,
+                "topic": "共同决策",
+                "title": "规划旅行和周末安排时，先对齐「想要的感觉」再排具体行程",
+                "insight": "以前习惯先拉满时间表让对方觉得像出差，这次先听对方表达「想在湖边发呆一天」，两人很快达成松弛又有期待的方案。",
+                "actionable_rule": "生活计划别套用项目甘特图，每天最多锁 1 个核心锚点，其余留白。",
+                "source_quote": "川西那趟我想多留一天在湖边发呆，别排太满。",
+                "status": "approved",
+                "version": 1,
+            ],
+            [
+                "card_id": "demo-pb-rel-2",
+                "display_category": "relationship",
+                "date": d2,
+                "topic": "日常正向反馈",
+                "title": "把心里认可的细节直接说出口，而不是默认对方知道",
+                "insight": "主动夸了一句对方提前做好的攻略结构清晰，对方明显开心了一整晚。",
+                "actionable_rule": "每周至少 2 次针对具体小事说出「谢谢你提前想到这个，让我省心很多」。",
+                "status": "approved",
+                "version": 1,
+            ],
+        ]
+
+        let cal = Calendar.current
+        let todayDate = Date()
+        let curYear = cal.component(.year, from: todayDate)
+        let curMonth = cal.component(.month, from: todayDate)
+        let prevMonthDate = cal.date(byAdding: .month, value: -1, to: todayDate) ?? todayDate
+        let prevMonthStr = String(format: "%04d-%02d", cal.component(.year, from: prevMonthDate), cal.component(.month, from: prevMonthDate))
+        let curMonthStr = String(format: "%04d-%02d", curYear, curMonth)
+        let wkStart = dayKey(-4)
+        let wkEnd = dayKey(0)
+        let prevWkStart = dayKey(-11)
+        let prevWkEnd = dayKey(-5)
+        let tueStr = dayKey(-1)
+        let wedStr = dayKey(0)
+
+        periodicStore = [
+            // 周报
+            [
+                "period_key": "weekly:\(curYear)-W52",
+                "period_type": "weekly",
+                "start_date": wkStart,
+                "end_date": wkEnd,
+                "status": "done",
+                "provider": "codex",
+                "model": "gpt-6.3-astra",
+                "summary": [
+                    "title": "",
+                    "focus_topic": "",
+                    "headline": "本周围绕「硬件 32h 续航攻坚」跑通了方案冻结，并在高压评审中练出了「先停 2 秒 + 分阶段解耦」的稳态沟通。",
+                    "work_summary": [
+                        "40ms 蓝牙合包实测降耗 28% 且零丢包，确认方案 A 为量产主路径。",
+                        "主动砍掉次要灯效联动，为固件通宵压测腾出关键缓冲窗。",
+                        "面对试产厂排期压力，采用「先发冻结外框 STEP + 后补内部卡扣公差」成功解锁模具排期。",
+                    ],
+                    "life_and_social": [
+                        "周三傍晚 38 分钟滨江快走显著拉回 HRV（从评审时 41ms 恢复到 69ms）。",
+                        "和苏晚达成川西旅行「每天只定 1 个锚点、留一天湖边放空」共识，亲密氛围松弛。",
+                    ],
+                    "recurring_patterns": [
+                        "心率轨迹显示：上午 09:30–11:30 表达最清晰平稳（66 bpm），14:00 后的跨组施压会最易触发急躁抢话。",
+                        "工程师真话多出现在会后非正式 1对1，正式大评审上容易报喜不报忧。",
+                    ],
+                    "growth_wins": [
+                        "现场察觉自己打断周明后，2 秒内主动致歉并抛出折中方案，沟通成熟度明显跃升。",
+                        "坚持用 Molo 场景标记隔离娱乐刷视频时段，复盘信噪比显著提升。",
+                    ],
+                    "next_period_focus": [
+                        "把「冻结外框先排期」沉淀为团队试产标准 checklist。",
+                        "下午高压会前固定看一眼 1 句话备忘：先复述对方目标，再讲技术约束。",
+                        "周内至少保留 3 次傍晚 30 分钟快走，防止高压累积到周末。",
+                    ],
+                ],
+            ],
+            [
+                "period_key": "weekly:\(curYear)-W51",
+                "period_type": "weekly",
+                "start_date": prevWkStart,
+                "end_date": prevWkEnd,
+                "status": "done",
+                "provider": "codex",
+                "model": "gpt-6.3-astra",
+                "summary": [
+                    "title": "",
+                    "focus_topic": "",
+                    "headline": "上周完成试产供应商筛选与结构件公差摸底，为本周集中攻坚铺平了数据底座。",
+                    "work_summary": [
+                        "完成 3 家结构件厂打样对比，锁定哑光表面工艺与卡扣公差基准。",
+                        "梳理出蓝牙断连自愈与离线队列压测指标，明确验收口径。",
+                    ],
+                    "life_and_social": [
+                        "周末聚餐尝试「先亮实验对比再请教专家」，收获远超预期。",
+                        "连续两晚熬夜过方案导致睡眠跌破 6 小时，次日下午专注度明显下降。",
+                    ],
+                    "recurring_patterns": [
+                        "一旦进入临近交付期，容易把项目排期习惯带进周末家庭安排里。",
+                    ],
+                    "growth_wins": [
+                        "建立「每场外协沟通必须留数字验收标准」的习惯，避免返工扯皮。",
+                    ],
+                    "next_period_focus": [
+                        "下周严守 23:45 前入睡红线，优先保障深睡与次日决策质量。",
+                    ],
+                ],
+            ],
+            // 月报
+            [
+                "period_key": "monthly:\(curMonthStr)",
+                "period_type": "monthly",
+                "start_date": "\(curMonthStr)-01",
+                "end_date": wkEnd,
+                "status": "done",
+                "provider": "codex",
+                "model": "gpt-6.3-astra",
+                "summary": [
+                    "title": "",
+                    "focus_topic": "",
+                    "headline": "本月从「单点技术救火」彻底转向「系统化节奏掌控」：硬件续航、试产排期与亲密生活三条线首次实现同频稳定。",
+                    "work_summary": [
+                        "硬件主线完成从原型验证 → 32h 续航方案锁定 → 外壳外框冻结的连续三级跳。",
+                        "跨部门协作逐步形成「会前 1对1 排雷 + 会上结论先行 + 会后书面边界」三板斧。",
+                        "累计沉淀 11 条高复用工作经验卡，核心项目返工率较上月下降约 40%。",
+                    ],
+                    "life_and_social": [
+                        "本月平均睡眠回升至 7 小时 05 分，傍晚快走成为最有效的情绪切换阀。",
+                        "亲密关系沟通从「讲道理给方案」转向「先同步状态、先接情绪」，摩擦次数减半。",
+                    ],
+                    "recurring_patterns": [
+                        "每次连续 2 天睡眠不足 6.5 小时，次日下午必然出现评审语气偏硬的信号。",
+                        "用「场景标记 + 娱乐过滤」标注后，每日复盘提炼准确度明显高于纯自动切段。",
+                    ],
+                    "growth_wins": [
+                        "面对高层质疑不再本能防御，能用分阶段解耦方案把压力转化为推进杠杆。",
+                        "开始有意识地把每次 1对1 对话里的隐性风险前置消化。",
+                    ],
+                    "next_period_focus": [
+                        "下月紧盯首批试产良率复盘，把公差经验反哺进内部设计规范。",
+                        "完成川西年假充电，验证团队在自己离岗 4 天时的自运转能力。",
+                    ],
+                ],
+            ],
+            [
+                "period_key": "monthly:\(prevMonthStr)",
+                "period_type": "monthly",
+                "start_date": "\(prevMonthStr)-01",
+                "end_date": "\(prevMonthStr)-30",
+                "status": "done",
+                "provider": "gemini",
+                "model": "gemini-4-neon-high",
+                "summary": [
+                    "title": "",
+                    "focus_topic": "",
+                    "headline": "上月是高密度试错期，摸清了续航瓶颈与跨组协同痛点，明确了本月聚焦主线。",
+                    "work_summary": [
+                        "完成第一代原型机连续 14 天全天候佩戴测试，定位出 3 处关键功耗漏点。",
+                        "推动固件、结构、采购三方建立统一周同步节奏。",
+                    ],
+                    "life_and_social": [
+                        "工作节奏偏紧时容易忽略晚间情绪切换，月底开始引入睡前复盘意识。",
+                    ],
+                    "recurring_patterns": [
+                        "多线并行时容易对次要功能过度完美主义，挤占核心压测时间。",
+                    ],
+                    "growth_wins": [
+                        "敢于公开暴露早期原型缺陷，反而赢得了团队更坦诚的技术讨论。",
+                    ],
+                    "next_period_focus": [
+                        "次月做减法：死守核心续航与稳定性，次要需求统一进下一版池。",
+                    ],
+                ],
+            ],
+            // 年报
+            [
+                "period_key": "yearly:\(curYear)",
+                "period_type": "yearly",
+                "start_date": "\(curYear)-01-01",
+                "end_date": "\(curYear)-12-31",
+                "status": "done",
+                "provider": "codex",
+                "model": "gpt-6.3-astra",
+                "summary": [
+                    "title": "\(curYear) 年度个人成长与项目总复盘",
+                    "focus_topic": "",
+                    "headline": "这一年最大的跃迁不是多做了几个版本，而是从「靠硬拼熬夜兜底的骨干工程师」，进化为「懂取舍、稳控场、能带节奏的产品架构师」。",
+                    "work_summary": [
+                        "全年主导完成 2 代硬件架构迭代，核心待机续航从 12 小时突破至 32 小时以上，建立完整功耗与结构试产验收体系。",
+                        "向上沟通完成关键升级：从汇报「做了多少苦劳」转向「结论 + 风险边界 + 分阶段解耦选项」，高层决策一次通过率显著提升。",
+                        "全年通过 Molo 沉淀 42 条经实战检验的经验法则，逐步形成个人《研发管理与跨组协同手册》。",
+                    ],
+                    "life_and_social": [
+                        "体能与生理数据（睡眠、HRV、心率峰值）首次与情绪波动建立起可观测闭环——看懂了自己「缺觉 → 下午急躁」的固定触发链。",
+                        "与苏晚的相处从「各自消化压力」走向「坦诚状态同步 + 留白式共同规划」，关系安全感与松弛感达到近三年新高。",
+                    ],
+                    "recurring_patterns": [
+                        "上半年反复踩坑「什么都想一次做完美」导致尾声抢工期；下半年学会主动砍次要特性后，交付质量与心态同步反转。",
+                        "在公开大评审上容易防御心过重，而会后 1对1 深度交流几乎每次都能挖出最值钱的解法。",
+                    ],
+                    "growth_wins": [
+                        "把「察觉情绪抬头 → 停 2 秒 → 复述对方目标」从书本道理练成了肌肉记忆。",
+                        "坚持每天 5 分钟翻看 Molo 双视角复盘，让隐性对话经验真正变成可检索的复利资产。",
+                    ],
+                    "next_period_focus": [
+                        "明年将个人经验库进一步提炼为团队级设计评审模板，放大杠杆而不是靠个人救火。",
+                        "把「每周 3 次有氧 + 睡眠 ≥ 7h」设为全年硬指标，用好身体托住高强度思考。",
+                        "拓展 3~5 位行业外跨界交流对象，打破单一工科思维同温层。",
+                    ],
+                ],
+            ],
+            // 自定义区间专项复盘
+            [
+                "period_key": "custom:\(tueStr)_to_\(wedStr)_sprint",
+                "period_type": "custom",
+                "start_date": tueStr,
+                "end_date": wedStr,
+                "status": "done",
+                "provider": "codex",
+                "model": "gpt-6.3-astra",
+                "summary": [
+                    "title": "周二至周三 · 硬件续航集中攻坚两天专项复盘",
+                    "focus_topic": "两天集中办公续航与试产定版",
+                    "headline": "两天高密度集中办公成功把续航与模具排期两颗硬钉子全部拔掉，核心胜负手是「中午 1对1 排雷 + 下午外框先冻结」。",
+                    "work_summary": [
+                        "Day 1（\(tueStr)）：在实验楼完成 40ms 合包与休眠电流摸底，拿到 28% 降耗硬数据，直接消除了路线分歧。",
+                        "Day 2（\(wedStr) 上午）：Q4 评审会 75 分钟高效定调，锁定方案 A 与 32 小时目标，明确次日 09:30 数据交付点。",
+                        "Day 2（\(wedStr) 午间与下午）：西岸咖啡 1对1 听出林航对测试周期的顾虑，果断把灯效联动后移；下午用「先发冻结外框 STEP」化解周明对节前试产的担忧。",
+                    ],
+                    "life_and_social": [
+                        "两天高强度运转中，Day 2 下午心率飙至 99 bpm（HRV 降至 41ms）是压力拐点，傍晚 38 分钟滨江快走及时把状态拉回稳态。",
+                        "晚间向苏晚坦诚交代白天高压状态，避免了冷场误会。",
+                    ],
+                    "recurring_patterns": [
+                        "连续两天密集攻坚时，Day 2 下午 14:30 前后是最容易情绪上头的脆弱窗口。",
+                        "用户亲手打的 4 条场景标记（会议室/西岸咖啡/滨江步道/娱乐过滤）让跨天因果链还原非常完整。",
+                    ],
+                    "growth_wins": [
+                        "集中办公采用「第一天拿实测数据 → 第二天定方案并解耦排期」的两日节奏极高效，值得复制到下次重大节点。",
+                    ],
+                    "next_period_focus": [
+                        "明早 09:30 前交付方案 A 功耗曲线与风险清单，闭环本次两天攻坚。",
+                        "周四前补齐内部卡扣最终公差给试产厂，跟踪通宵固件压测零丢包结果。",
+                    ],
+                ],
+            ],
+            [
+                "period_key": "custom:\(dayKey(-6))_to_\(dayKey(-5))_trip",
+                "period_type": "custom",
+                "start_date": dayKey(-6),
+                "end_date": dayKey(-5),
+                "status": "done",
+                "provider": "gemini",
+                "model": "gemini-4-neon-high",
+                "summary": [
+                    "title": "上周末短途出行与亲密沟通复盘",
+                    "focus_topic": "周末短途放松与沟通节奏",
+                    "headline": "两天不带电脑的轻旅行验证了「每天只留 1 个核心安排」的松弛节奏，睡眠与情绪恢复效果极佳。",
+                    "work_summary": [
+                        "周末完全离线未处理零碎消息，反而周一上午灵感产出最高。",
+                    ],
+                    "life_and_social": [
+                        "路途中遇到餐厅排队 40 分钟没有互相埋怨，随手换到附近小馆反而聊得很开心。",
+                        "两人明确了下月川西行的核心诉求：看风景 + 留白发呆，不打卡赶路。",
+                    ],
+                    "recurring_patterns": [
+                        "提前降低对「完美行程」的执念，出行幸福感反而成倍上升。",
+                    ],
+                    "growth_wins": [
+                        "把工作中的「效率优先」关在门外，周末真正做到高质量陪伴。",
+                    ],
+                    "next_period_focus": [
+                        "下月长途旅行沿用「每日单锚点 + 弹性半天」原则。",
+                    ],
+                ],
+            ],
+        ]
+    }
+
+    // MARK: - 统一 Demo 路由（覆盖原 v5 接口 + 全部 Molo 2.0 复盘/周期/经验/标记接口）
 
     static func response(_ path: String, method: String = "GET", json: [String: Any] = [:]) -> Data? {
+        ensureInitialized()
         let p = path.split(separator: "?").first.map(String.init) ?? path
         let o: Any?
         switch (method, p) {
+        // --- Molo 2.0 总结 / 复盘 / 周期 / 经验库 / 标记 / 人物 ---
+        case ("GET", "/v1/days"):
+            o = ["days": [
+                dayKey(0): ["recorded_ms": 48_960_000, "sentences": 20],
+                dayKey(-1): ["recorded_ms": 42_120_000, "sentences": 18],
+                dayKey(-2): ["recorded_ms": 38_400_000, "sentences": 14],
+            ]]
+        case ("GET", "/v1/scene"):
+            let reqDate = queryParam(path, "date") ?? dayKey(0)
+            let reqA = Int(queryParam(path, "a") ?? "") ?? 0
+            o = sceneDetail(dateStr: reqDate, a: reqA)
+        case ("GET", "/v1/molo/reviews"):
+            o = moloReviewsList()
+        case ("GET", "/v1/molo/review"):
+            let d = queryParam(path, "date") ?? dayKey(0)
+            o = moloReviewDetail(dateStr: d)
+        case ("GET", "/v1/molo/jobs"):
+            o = ["ok": true, "jobs": []]
+        case ("GET", "/v1/molo/status"), ("GET", "/v1/status"):
+            o = ["ok": true, "pending_chunks": 0, "pending_ms": 0, "processing_chunks": 0, "buffered_chunks": 0, "failed_chunks": 0, "sentences": 20]
+        case ("GET", "/v1/molo/reminder_prefs"):
+            o = ["ok": true, "reminders": [
+                "enabled": true, "default_hour": 7, "default_minute": 30, "first_time": "07:30",
+                "second_enabled": true, "second_hour": 8, "second_minute": 0, "second_time": "08:00",
+                "weekend_mode": "off", "weekend_hour": 9, "weekend_minute": 30,
+                "weekend_second_enabled": false, "weekend_second_hour": 10, "weekend_second_minute": 0,
+                "weekend_summary_label": "不提醒", "apple_due_time": "08:00", "early_offset_min": 30,
+                "summary_label": "工作日 07:30 · 08:00",
+            ]]
+        case ("GET", "/v1/molo/marks"):
+            let d = queryParam(path, "date") ?? dayKey(0)
+            lock.lock()
+            let list = marksByDate[d] ?? []
+            lock.unlock()
+            o = ["ok": true, "marks": list]
+        case ("POST", "/v1/molo/marks"):
+            o = upsertDemoMark(json)
+        case ("POST", "/v1/molo/marks/delete"):
+            o = deleteDemoMark(json)
+        case ("GET", "/v1/molo/speakers"):
+            lock.lock()
+            let list = personasStore
+            lock.unlock()
+            o = ["ok": true, "personas": list]
+        case ("POST", "/v1/molo/speakers"):
+            o = ["ok": true, "message": "演示模式：人物画像已更新（仅内存演示）"]
+        case ("GET", "/v1/molo/playbooks"):
+            o = moloPlaybooksResp()
+        case ("POST", "/v1/molo/playbooks/action"):
+            o = applyDemoPlaybookAction(json)
+        case ("POST", "/v1/molo/todos/action"):
+            o = applyDemoTodoAction(json)
+        case ("GET", "/v1/molo/periodic"):
+            let pt = queryParam(path, "type")
+            lock.lock()
+            let list = pt == nil ? periodicStore : periodicStore.filter { ($0["period_type"] as? String) == pt }
+            lock.unlock()
+            o = ["ok": true, "periodic": list]
+        case ("POST", "/v1/molo/periodic/generate"):
+            o = generateDemoPeriodic(json)
+        case ("POST", "/v1/molo/periodic/delete"):
+            o = deleteDemoPeriodic(json)
+        case ("POST", "/v1/molo/reviews/rerun"):
+            o = ["ok": true, "already_running": false, "message": "演示模式：已刷新复盘视图"]
+
+        // --- 原 v5 今日 / 节律 / 观测 / 问 AI ---
         case ("GET", "/v1/rhythm"): o = rhythm()
         case ("GET", "/v1/insights"): o = ["insights": insights, "at": nowMs() - 3_600_000, "busy": false]
         case ("GET", "/v1/sparks"):
@@ -20,85 +653,665 @@ enum DemoV5 {
             let list = view == "saved" ? sparks.filter { $0["saved"] as? Bool == true } : view == "filtered" ? rescue : sparks
             o = ["view": view, "ttl_h": 48, "sparks": list, "counts": ["recent": sparks.count, "saved": sparks.filter { $0["saved"] as? Bool == true }.count, "filtered": rescue.count]]
         case ("GET", "/v1/observability/today"): o = observability()
-        case ("GET", "/v1/marks"): o = ["date": dayKey(), "marks": [["t": at(10, 18), "scene": t("科技园工位", "Desk at the office"), "a": at(9, 30), "doing": t("一个人梳理设计稿", "Working through the design alone")]]]
+        case ("GET", "/v1/marks"):
+            o = ["date": dayKey(0), "marks": [
+                ["t": at(9, 30), "scene": "会议室", "a": at(9, 30), "doing": "Q4 硬件续航方案评审"],
+                ["t": at(12, 10), "scene": "西岸咖啡馆", "a": at(12, 10), "doing": "和林航 1对1 排雷"],
+            ]]
         case ("GET", "/v1/prefs/focus"): o = focus
         case ("PUT", "/v1/prefs/focus"): o = focus.merging(json) { $1 }
         case ("POST", "/v1/ask"):
-            o = ["q": json["q"] ?? "", "answer": t("你这几天反复在说同一件事：主界面要安静，想查证据时再一键透视 [1]。午饭时林峰也补了一句：要能看到 AI 过滤掉了什么 [2]。", "You keep coming back to one idea these days: the main screen stays quiet, and one tap shows the evidence when you want it [1]. At lunch Finn added: you should be able to see what the AI filtered out [2]."),
-                 "quotes": [["n": 1, "id": 1, "t": at(10, 18), "when": t("今天 10:18", "Today 10:18"), "who": t("我", "Me"), "text": t("主界面不用放一堆开关，做一个像透视镜一样的切换。", "The main screen doesn't need a pile of switches. Make one toggle that works like an X-ray.")],
-                            ["n": 2, "id": 2, "t": at(12, 41), "when": t("今天 12:41", "Today 12:41"), "who": t("别人", "Other"), "text": t("要能看到 AI 过滤掉了什么，不然老担心好点子被扔。", "I need to see what the AI filtered out, or I'll keep worrying it threw away a good idea.")]],
-                 "spark": t("主界面安静，证据按需透视", "Quiet main screen, evidence on demand")]
-        case ("POST", "/v1/sparks/synthesize"):
-            o = ["title": t("安静的界面，透明的 AI", "A quiet interface, a transparent AI"), "text": t("这几条想法连起来是一个原则：平时只给结论，证据和被过滤的东西随时能翻。\n· 首页只放判断，X-Ray 一键看依据（12-08）\n· 灵感 48 小时自动清，收藏才留（12-08）\n· 打捞池让人不怕 AI 漏掉好点子（12-07）", "These ideas add up to one principle: show conclusions by default, and keep the evidence and everything filtered out one tap away.\n· Home shows only the verdict; X-Ray shows the basis in one tap (Dec 8)\n· Sparks clear after 48 hours unless saved (Dec 8)\n· A rescue pool, so you never fear the AI dropped a good idea (Dec 7)"), "n": 2]
+            o = [
+                "q": json["q"] ?? "",
+                "answer": "这两天你和团队的核心共识非常明确：先把待机拉到 32 小时以上（40ms 蓝牙合包已实测降耗 28%）[1]，同时面对节前模具排期压力，先发冻结外框 STEP 给工厂排期，内部卡扣周四补最终公差 [2]。",
+                "quotes": [
+                    ["n": 1, "id": 1, "t": at(9, 48), "when": "今天 09:48", "who": "林航", "text": "蓝牙发包间隔从 20ms 调到 40ms 合并发送后，实测平均电流降了 28%，丢包率还是 0。"],
+                    ["n": 2, "id": 2, "t": at(14, 49), "when": "今天 14:49", "who": "我", "text": "今天下班前我先发一版冻结外框的 STEP 给厂里排期，内部卡扣周四补最终公差。"],
+                ],
+                "spark": "先冻结 95% 外框解锁排期，再用 40ms 合包稳住 32h 续航",
+            ]
         case ("POST", _): o = ["ok": true]
         default: o = nil
         }
         return o.flatMap { try? JSONSerialization.data(withJSONObject: $0) }
     }
 
-    // MARK: 演示那一天的「今日」：家里 /v1/day 会给的场景叙事和一句话（和 demo-day 里的对话对得上；人名、事情都是编的）
+    // MARK: - Molo 2.0 演示接口实现
+
+    private static func moloReviewsList() -> [String: Any] {
+        lock.lock()
+        let inboxCnt = playbookCards.filter { ($0["status"] as? String) == "pending" }.count
+        let td0 = todosByDate[dayKey(0)] ?? []
+        let td1 = todosByDate[dayKey(-1)] ?? []
+        lock.unlock()
+        let reviews: [[String: Any]] = [
+            [
+                "date": dayKey(0),
+                "work_status": "done",
+                "evening_status": "done",
+                "has_gemini": true,
+                "synced_todos": td0.filter { ($0["status"] as? String) == "synced" }.count,
+                "candidate_todos": td0.filter { ($0["status"] as? String) == "candidate" }.count,
+                "pending_inbox": inboxCnt,
+            ],
+            [
+                "date": dayKey(-1),
+                "work_status": "done",
+                "evening_status": "done",
+                "has_gemini": true,
+                "synced_todos": td1.filter { ($0["status"] as? String) == "synced" }.count,
+                "candidate_todos": td1.filter { ($0["status"] as? String) == "candidate" }.count,
+                "pending_inbox": 0,
+            ],
+            [
+                "date": dayKey(-2),
+                "work_status": "done",
+                "evening_status": "done",
+                "has_gemini": true,
+                "synced_todos": 0,
+                "candidate_todos": 0,
+                "pending_inbox": 0,
+            ],
+        ]
+        return [
+            "ok": true,
+            "reviews": reviews,
+            "pending_inbox_total": inboxCnt,
+            "quotas": [
+                "codex": ["logical_used": 2, "physical_attempted": 3],
+                "gemini": ["logical_used": 2, "physical_attempted": 2],
+            ],
+        ]
+    }
+
+    private static func moloReviewDetail(dateStr: String) -> [String: Any] {
+        lock.lock()
+        let marks = marksByDate[dateStr] ?? []
+        let todos = todosByDate[dateStr] ?? []
+        let personas = personasStore
+        lock.unlock()
+
+        let d0 = dayKey(0)
+        let d1 = dayKey(-1)
+        let d2 = dayKey(-2)
+
+        let stages: [String: Any]
+        if dateStr == d0 {
+            stages = [
+                "work_base": [
+                    "status": "done",
+                    "tail_confidence": "high",
+                    "primary": [
+                        "_model": "gpt-6.3-astra",
+                        "headline": "锁定 32h 续航方案 A，并通过「先冻结外框先排期」化解了下午模具进度的正面冲突。",
+                        "highlights": [
+                            "上午 302 会议室评审定调：40ms 蓝牙合包实测降耗 28% 且零丢包，方案 A 获周明拍板。",
+                            "午间西岸咖啡与林航 1对1 排雷：果断把次要灯效联动后移，保住固件通宵压测窗口。",
+                            "下午面对试产排期施压，提出「先发冻结外框 STEP + 周四补卡扣公差」的折中解法，一次过关。",
+                        ],
+                        "tech_and_project": [
+                            "硬件续航：40ms 发包合并 + 低静态电流充电芯片组合，预计稳过 32 小时目标线。",
+                            "结构试产：外框 95% 尺寸已冻结，唯按键回弹手感需试打 1 件闭环验证。",
+                            "关键承诺：明早 09:30 前提交方案 A 功耗曲线与风险清单。",
+                        ],
+                        "communication_and_org": [
+                            "下午 14:49 心率升至 99 bpm 时出现短暂抢话，但 2 秒内主动致歉并切回折中方案，极大缓冲了对抗感。",
+                            "会后非正式 1对1 有效挖出了工程师在正式会上没说出口的良率担忧。",
+                        ],
+                        "growth_insights": [
+                            "当高层追进度而技术侧担心质量时，最高效的破局点往往不是「二选一硬顶」，而是「把已锁定的 80% 先行解耦释放」。",
+                        ],
+                    ],
+                    "second_opinion": [
+                        "status": "done",
+                        "_model": "gemini-4-neon-high",
+                        "blind_spots": [
+                            "向周明承诺「明早 09:30 前交风险清单」时，未把试产厂反馈外框排期的依赖时间显式写进去，若厂里回复慢可能挤压你明早节奏。",
+                            "把灯效联动延后的决定目前只在你和林航 1对1 里口头对齐，建议在项目群里留一行书面同步，避免产品侧误解。",
+                        ],
+                        "better_phrasings": [
+                            [
+                                "original": "抱歉我刚才急了打断您——您说得对，今天下班前我先发一版冻结外框的 STEP。",
+                                "suggested": "周总您提醒得对，保节前试产是第一优先。我们把已锁 95% 的外框今晚先发厂排期，内部卡扣周四补最终公差，这样既不耽误开模也保手感。",
+                                "why": "先对齐共同目标「保节前试产」，再给分步动作，既不卑微又能把主导权稳稳抓在手里。",
+                            ],
+                        ],
+                        "long_term_takeaway": "你已经具备很强的技术判断与现场补救能力；下一步把「口头 1对1 共识 → 一句话书面闭环」变成习惯，能减少 70% 的跨组信息漏损。",
+                    ],
+                ],
+                "evening_base": [
+                    "status": "done",
+                    "tail_confidence": "high",
+                    "primary": [
+                        "_model": "gpt-6.3-astra",
+                        "life_headline": "傍晚 38 分钟滨江快走成功清空白天高压，和苏晚松弛定下川西「留白式」旅行节奏。",
+                        "work_supplement": [
+                            "晚间已标过滤 21:15–21:45 刷视频时段，无新增工作待办。",
+                        ],
+                        "relationship_coach": [
+                            [
+                                "scene": "滨江步道晚饭后散步 · 聊白天消息简短与下月旅行",
+                                "quote": "你今天下午是不是又开会开得脑壳疼？看你回消息都特别简短。",
+                                "needs": "苏晚并非责怪回复短，而是在关心你的压力状态并确认彼此联结；你希望下班后有松弛感且不被催促。",
+                                "better_phrasing": "谢谢你一眼看出来，今天下午评审确实有点耗电，刚走这二十分钟已经缓过来啦，咱们慢慢聊川西。",
+                            ],
+                        ],
+                        "social_playbook": [
+                            "主动坦白「下午差点抢话但稳住了」，展现了真实脆弱面，反而让亲密沟通更顺畅自然。",
+                        ],
+                        "growth_insights": [
+                            "生理数据印证：傍晚快走后 HRV 从 41ms 回升到 69ms，运动是最稳妥的情绪切换仪式。",
+                        ],
+                    ],
+                    "second_opinion": [
+                        "status": "done",
+                        "_model": "gemini-4-neon-high",
+                        "blind_spots": [
+                            "约定明天对齐年假排期时可以顺手定个回话时间（如明晚饭前），让苏晚对旅行订票更有确定感。",
+                        ],
+                        "better_phrasings": [
+                            [
+                                "original": "听你的，这次不搞特种兵行程，我明天把休假排期先和团队对齐一下。",
+                                "suggested": "我也正想在湖边发呆一天！明天下午我和周总把年假敲定，明晚回来咱俩就把机票和湖边民宿先订了。",
+                                "why": "给出具体兑现节点，把好意变成可感知的行动推进。",
+                            ],
+                        ],
+                        "long_term_takeaway": "高压工作日后，用「运动 30 分钟 + 一句透明状态同步」做工作与生活的物理隔离，能长期保护亲密关系质量。",
+                    ],
+                ],
+            ]
+        } else if dateStr == d1 {
+            stages = [
+                "work_base": [
+                    "status": "done",
+                    "tail_confidence": "high",
+                    "primary": [
+                        "_model": "gpt-6.3-astra",
+                        "headline": "实验楼完成第一轮功耗摸底，拿到 40ms 合包降耗 28% 的关键证据。",
+                        "highlights": [
+                            "对比 20ms 与 40ms 蓝牙发包电流波形，验证丢包率仍为 0。",
+                            "与林航提前梳理出次日评审最可能被追问的 3 个功耗细节。",
+                        ],
+                        "tech_and_project": [
+                            "确认休眠唤醒尖峰占总耗电 19%，成为下一阶段优化切入点。",
+                        ],
+                        "communication_and_org": [
+                            "用实测波形图对齐研发共识，比纯口头争论效率高出数倍。",
+                        ],
+                        "growth_insights": [
+                            "重大评审前一天拿出一份硬实测对比表，是赢得技术话语权的最短路径。",
+                        ],
+                    ],
+                    "second_opinion": [
+                        "status": "done",
+                        "_model": "gemini-4-neon-high",
+                        "blind_spots": ["实验记录建议同步标明环境温度与电池电量区间，方便后续复现。"],
+                        "better_phrasings": [],
+                        "long_term_takeaway": "把实验数据可视化成一页结论图，既服务研发也直接服务高层决策。",
+                    ],
+                ],
+                "evening_base": [
+                    "status": "done",
+                    "tail_confidence": "high",
+                    "primary": [
+                        "_model": "gpt-6.3-astra",
+                        "life_headline": "晚间节奏平稳，23:42 准点入睡保障了次日 7 小时以上高质量睡眠。",
+                        "social_playbook": ["主动夸奖苏晚整理的旅行攻略，正向反馈清晰具体。"],
+                        "growth_insights": ["早睡 30 分钟对次日上午心率基线与专注力提升立竿见影。"],
+                    ],
+                    "second_opinion": [
+                        "status": "done",
+                        "_model": "gemini-4-neon-high",
+                        "blind_spots": [],
+                        "better_phrasings": [],
+                        "long_term_takeaway": "守住 23:45 入睡线是最被低估的高效能习惯。",
+                    ],
+                ],
+            ]
+        } else if dateStr == d2 {
+            stages = [
+                "work_base": [
+                    "status": "done",
+                    "tail_confidence": "high",
+                    "primary": [
+                        "_model": "gpt-6.3-astra",
+                        "headline": "拜访结构件试产厂，锁定哑光表面样板与按键公差验收底线。",
+                        "highlights": [
+                            "带着对比样品与工厂技术负责人直接对齐公差标准，省去两轮来回打样。",
+                        ],
+                        "tech_and_project": [
+                            "明确按键触发行程 0.6±0.1mm 与 B2 粗纹哑光表面验收基准。",
+                        ],
+                        "communication_and_org": [
+                            "开场先展示己方已完成的对比测试，迅速赢得外部工程师尊重。",
+                        ],
+                        "growth_insights": [
+                            "对外协把定性需求翻译成数字和样板，是最省心的风险前置。",
+                        ],
+                    ],
+                    "second_opinion": [
+                        "status": "done",
+                        "_model": "gemini-4-neon-high",
+                        "blind_spots": ["口头约定的公差需在 24 小时内邮件确认，避免换班次漏传。"],
+                        "better_phrasings": [],
+                        "long_term_takeaway": "带作业去请教专家，永远比空手提问收获更深。",
+                    ],
+                ],
+                "evening_base": [
+                    "status": "done",
+                    "tail_confidence": "high",
+                    "primary": [
+                        "_model": "gpt-6.3-astra",
+                        "life_headline": "外勤返程较晚，简单居家休息，情绪平和。",
+                        "growth_insights": ["外勤奔波日主动给晚间留白，避免把疲惫带入争执。"],
+                    ],
+                    "second_opinion": [
+                        "status": "done",
+                        "_model": "gemini-4-neon-high",
+                        "blind_spots": [],
+                        "better_phrasings": [],
+                        "long_term_takeaway": "学会给高消耗日留白，本身就是长期主义。",
+                    ],
+                ],
+            ]
+        } else {
+            stages = [
+                "work_base": ["status": "pending"],
+                "evening_base": ["status": "pending"],
+            ]
+        }
+
+        return [
+            "ok": true,
+            "date": dateStr,
+            "stages": stages,
+            "todos": todos,
+            "context_marks": marks,
+            "speaker_personas": personas,
+        ]
+    }
+
+    private static func moloPlaybooksResp() -> [String: Any] {
+        lock.lock()
+        let cards = playbookCards
+        lock.unlock()
+        let work = cards.filter { ($0["display_category"] as? String) == "work" && ($0["status"] as? String) != "pending" }
+        let social = cards.filter { ($0["display_category"] as? String) == "social" && ($0["status"] as? String) != "pending" }
+        let rel = cards.filter { ($0["display_category"] as? String) == "relationship" && ($0["status"] as? String) != "pending" }
+        let inbox = cards.filter { ($0["status"] as? String) == "pending" }
+        return [
+            "ok": true,
+            "playbooks": [
+                "work": work,
+                "social": social,
+                "relationship": rel,
+                "relationship_inbox": inbox,
+            ],
+        ]
+    }
+
+    private static func applyDemoTodoAction(_ json: [String: Any]) -> [String: Any] {
+        let tid = (json["todo_id"] as? String) ?? ""
+        let act = (json["action"] as? String) ?? ""
+        lock.lock()
+        for (d, var list) in todosByDate {
+            if let idx = list.firstIndex(where: { ($0["todo_id"] as? String) == tid }) {
+                var item = list[idx]
+                item["status"] = (act == "promote") ? "synced" : "revoked"
+                item["version"] = ((item["version"] as? Int) ?? 1) + 1
+                list[idx] = item
+                todosByDate[d] = list
+                break
+            }
+        }
+        lock.unlock()
+        let msg = act == "promote" ? "演示模式：已模拟加入次日 07:30 提醒" : "演示模式：已模拟撤销提醒"
+        return ["ok": true, "message": msg]
+    }
+
+    private static func applyDemoPlaybookAction(_ json: [String: Any]) -> [String: Any] {
+        let cid = (json["card_id"] as? String) ?? ""
+        let act = (json["action"] as? String) ?? ""
+        lock.lock()
+        if let idx = playbookCards.firstIndex(where: { ($0["card_id"] as? String) == cid }) {
+            if act == "delete" {
+                playbookCards.remove(at: idx)
+            } else {
+                var card = playbookCards[idx]
+                if act == "approve" { card["status"] = "approved" }
+                if act == "edit", let edits = json["edits"] as? [String: Any] {
+                    for (k, v) in edits { card[k] = v }
+                }
+                card["version"] = ((card["version"] as? Int) ?? 1) + 1
+                playbookCards[idx] = card
+            }
+        }
+        lock.unlock()
+        return ["ok": true, "message": "演示模式：经验卡片已更新"]
+    }
+
+    private static func upsertDemoMark(_ json: [String: Any]) -> [String: Any] {
+        let dateStr = (json["date"] as? String) ?? dayKey(0)
+        let mid = (json["mark_id"] as? String) ?? ("demo-mk-" + UUID().uuidString.prefix(6).lowercased())
+        var mk: [String: Any] = [
+            "mark_id": mid,
+            "date": dateStr,
+            "start_ms": (json["start_ms"] as? Int) ?? nowMs(),
+            "tag": (json["tag"] as? String) ?? "custom",
+            "location": (json["location"] as? String) ?? "",
+            "title": (json["title"] as? String) ?? "",
+            "note": (json["note"] as? String) ?? "",
+            "exclude_from_review": ((json["exclude_from_review"] as? Bool) == true || (json["exclude_from_review"] as? Int) == 1) ? 1 : 0,
+            "source": "ios",
+        ]
+        if let e = json["end_ms"] as? Int { mk["end_ms"] = e }
+        lock.lock()
+        var list = marksByDate[dateStr] ?? []
+        if let idx = list.firstIndex(where: { ($0["mark_id"] as? String) == mid }) {
+            list[idx] = mk
+        } else {
+            list.append(mk)
+        }
+        list.sort { (($0["start_ms"] as? Int) ?? 0) < (($1["start_ms"] as? Int) ?? 0) }
+        marksByDate[dateStr] = list
+        lock.unlock()
+        return ["ok": true, "mark": mk]
+    }
+
+    private static func deleteDemoMark(_ json: [String: Any]) -> [String: Any] {
+        let mid = (json["mark_id"] as? String) ?? ""
+        lock.lock()
+        for (d, list) in marksByDate {
+            marksByDate[d] = list.filter { ($0["mark_id"] as? String) != mid }
+        }
+        lock.unlock()
+        return ["ok": true]
+    }
+
+    private static func generateDemoPeriodic(_ json: [String: Any]) -> [String: Any] {
+        let pt = (json["period_type"] as? String) ?? "weekly"
+        let cal = Calendar.current
+        if pt == "custom" {
+            let s = (json["start_date"] as? String) ?? dayKey(-1)
+            let e = (json["end_date"] as? String) ?? dayKey(0)
+            let topic = ((json["focus_topic"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let pk = "custom:\(s)_to_\(e)_" + UUID().uuidString.prefix(4).lowercased()
+            let title = topic.isEmpty ? "\(s) ~ \(e) 专项区间复盘" : "\(topic)（专项复盘）"
+            let item: [String: Any] = [
+                "period_key": pk,
+                "period_type": "custom",
+                "start_date": s,
+                "end_date": e,
+                "status": "done",
+                "provider": "codex",
+                "model": "gpt-6.3-astra",
+                "summary": [
+                    "title": title,
+                    "focus_topic": topic,
+                    "headline": "演示模式已按 \(s) 至 \(e) 的每日复盘与场景标记，自动提炼出这段时间的主线脉络与行动抓手。",
+                    "work_summary": [
+                        "聚焦主线推进清晰，关键评审结论均落到可验证的实测指标与明确时间节点。",
+                        "通过会后 1对1 提前排雷，避免了核心测试周期被压缩的风险。",
+                    ],
+                    "life_and_social": [
+                        "高强度集中推进期间，傍晚快走与睡前坦诚沟通有效稳住了身心节奏。",
+                    ],
+                    "recurring_patterns": [
+                        "集中攻坚的第 2 天下午最易出现心率冲高与语气偏急，需提前设缓冲提醒。",
+                    ],
+                    "growth_wins": [
+                        "善用场景标记勾勒关键会议与过滤噪音，跨天专项复盘精准度大幅提升。",
+                    ],
+                    "next_period_focus": [
+                        "按约定时间点闭环遗留待办，并把本次验证有效的协作方式固化进经验库。",
+                    ],
+                ],
+            ]
+            lock.lock()
+            periodicStore.insert(item, at: 0)
+            lock.unlock()
+            return ["ok": true, "message": "演示模式：已生成自定义专项复盘"]
+        }
+
+        let refStr = (json["date"] as? String) ?? dayKey(0)
+        let refDate = MoloMeta.date(from: refStr)
+        let yr = cal.component(.year, from: refDate)
+        let mo = cal.component(.month, from: refDate)
+        let wk = cal.component(.weekOfYear, from: refDate)
+        let pk: String
+        let startD: String
+        let endD: String
+        let titleText: String
+        let hl: String
+        if pt == "yearly" {
+            pk = String(format: "yearly:%04d", yr)
+            startD = String(format: "%04d-01-01", yr)
+            endD = String(format: "%04d-12-31", yr)
+            titleText = "\(yr) 年度个人成长与项目总复盘"
+            hl = "演示模式已基于 \(yr) 全年复盘与经验库沉淀，生成年度战略主线与明年抓手。"
+        } else if pt == "monthly" {
+            pk = String(format: "monthly:%04d-%02d", yr, mo)
+            startD = String(format: "%04d-%02d-01", yr, mo)
+            endD = refStr
+            titleText = ""
+            hl = "演示模式已聚合 \(String(format: "%04d-%02d", yr, mo)) 月内周报与每日复盘，提炼本月节奏与核心沉淀。"
+        } else {
+            pk = String(format: "weekly:%04d-W%02d", yr, wk)
+            startD = dayKey(-4)
+            endD = refStr
+            titleText = ""
+            hl = "演示模式已汇总 \(pk) 周内工作推进、心率节律与生活观察。"
+        }
+        let item: [String: Any] = [
+            "period_key": pk,
+            "period_type": pt,
+            "start_date": startD,
+            "end_date": endD,
+            "status": "done",
+            "provider": "codex",
+            "model": "gpt-6.3-astra",
+            "summary": [
+                "title": titleText,
+                "focus_topic": "",
+                "headline": hl,
+                "work_summary": ["核心目标推进清晰，关键评审用实测数据与分阶段方案解耦排期风险。"],
+                "life_and_social": ["保持运动恢复与坦诚状态同步，工作生活边界稳定。"],
+                "recurring_patterns": ["下午高压评审前提前写 1 句备忘可显著降低情绪波动。"],
+                "growth_wins": ["将隐性对话经验沉淀为结构化卡片，复利效应持续显现。"],
+                "next_period_focus": ["紧盯下一阶段核心验收指标，同时守住 7 小时睡眠底线。"],
+            ],
+        ]
+        lock.lock()
+        if let idx = periodicStore.firstIndex(where: { ($0["period_key"] as? String) == pk }) {
+            periodicStore[idx] = item
+        } else {
+            periodicStore.insert(item, at: 0)
+        }
+        lock.unlock()
+        return ["ok": true, "message": "演示模式：已生成周期复盘"]
+    }
+
+    private static func deleteDemoPeriodic(_ json: [String: Any]) -> [String: Any] {
+        let pk = (json["period_key"] as? String) ?? ""
+        lock.lock()
+        periodicStore.removeAll { ($0["period_key"] as? String) == pk }
+        lock.unlock()
+        return ["ok": true, "deleted": true]
+    }
+
+    // MARK: - 演示模式的「今日」叙事场景与单段详情（含心率、HRV、睡眠、运动）
 
     static var dayAI: DayAI {
-        DayAI(headline: t("上午很稳，下午的排期评审是今天的压力峰值，傍晚散步时你自己复盘了。", "A steady morning. The afternoon schedule review was today's stress peak, and you worked through it on the evening walk."),
-              highlights: [t("上传重试做完了，两小时没丢", "Upload retry is done: two hours, nothing lost"), t("评审定了：砍掉导出，其他不动", "Review outcome: export is cut, the rest stays"), t("周六十点去攀岩", "Climbing on Saturday at ten")],
-              tip: t("明天开口反驳前，先停两秒。", "Tomorrow, pause two seconds before you push back."))
+        DayAI(
+            headline: "昨晚深睡充足，上午锁定 32h 续航方案；下午跨组评审心率冲高但 2 秒稳住控场，傍晚滨江快走把 HRV 拉回高位。",
+            highlights: [
+                "40ms 蓝牙合包降耗 28% 零丢包，方案 A 正式拍板",
+                "午间 1对1 排雷：后移灯效联动，保住固件通宵压测",
+                "下午评审折中破局：今晚先发冻结外框 STEP 解锁排期",
+            ],
+            tip: "高压评审被追问进度时，先复述对方最关心的共同目标，再给分步折中方案。"
+        )
     }
 
     /// base：那一天零点的毫秒数。
     static func scenes(day base: Double) -> [SceneData] {
-        func at(_ h: Int, _ m: Int) -> Int { Int(base) + (h * 60 + m) * 60_000 }
-        func sc(_ a: Int, _ b: Int, _ scene: String, place: String? = nil, mode: String? = nil, doing: String, gist: String,
-                quote: (String, String)? = nil, good: String? = nil, improve: String? = nil, stress: Int, sparks: Int = 0) -> [String: Any] {
+        func m(_ h: Int, _ min: Int) -> Int { Int(base) + (h * 60 + min) * 60_000 }
+        func sc(
+            _ a: Int, _ b: Int, _ scene: String, place: String? = nil, mode: String? = nil,
+            doing: String, gist: String, quote: (String, String)? = nil,
+            good: String? = nil, improve: String? = nil, stress: Int, sparks: Int = 0
+        ) -> [String: Any] {
             var v5: [String: Any] = ["stress": stress, "sparks": sparks]
             if let q = quote { v5["quote"] = ["who": q.0, "text": q.1] }
             if let good { v5["good"] = good }
             if let improve { v5["improve"] = improve }
-            var o: [String: Any] = ["a": a, "b": b, "scene": scene, "source": "guess", "trust": "full", "judge": ["doing": doing], "summ": ["title": doing, "gist": gist],
-                                    "cov": ["audio": 0.94, "hr": 0.98, "phone": 1.0], "v5": v5]
+            var o: [String: Any] = [
+                "a": a, "b": b, "scene": scene, "source": "auto", "trust": "full",
+                "judge": ["doing": doing], "summ": ["title": doing, "gist": gist],
+                "cov": ["audio": 0.96, "hr": 0.99, "phone": 1.0], "v5": v5,
+            ]
             if let place { o["place"] = place }
             if let mode { o["mode"] = mode }
             return o
         }
-        let home = t("青枫苑", "Maple Court"), office = t("星桥大厦", "Starbridge Tower")
         let list: [[String: Any]] = [
-            sc(at(7, 20), at(8, 22), "在家", place: home, doing: t("出门前商量晚饭", "Planning dinner before heading out"),
-               gist: t("降温了，提醒带外套。晚上定了番茄牛腩；咖啡豆周末买。", "It turned colder, so a reminder to take a jacket. Dinner is tomato beef stew; coffee beans go on the weekend list."),
-               quote: ("me", t("那就番茄牛腩，再炒个青菜。", "Tomato beef stew then, and some stir-fried greens.")), stress: 12),
-            sc(at(8, 22), at(8, 46), "路上", mode: "walking", doing: t("走路上班，路上通了个电话", "Walking to work, one call on the way"),
-               gist: t("给老陈打电话，提前说了评审材料第三页的排期有风险。", "Called Dan ahead of the review to flag the schedule on page three as risky."), stress: 30),
-            sc(at(8, 46), at(12, 6), "办公室", place: office, doing: t("周进度同步，然后一个人梳理设计稿", "Weekly progress sync, then design work alone"),
-               gist: t("上传重试做完了，测了两小时没丢。耗电偏快：先调采样间隔，周三看数据。之后一个人安静地过设计稿。", "Upload retry is done, two hours with nothing lost. Battery drains fast: adjust the sampling interval first and check the data on Wednesday. Then quiet solo work on the design."),
-               quote: ("other", t("做完了，断网再连上会自动补传，昨天测了两小时没丢。", "Done. It re-sends by itself once the network is back. I tested for two hours yesterday and lost nothing.")),
-               good: t("先问进度再定下一步，会开得短。", "You asked for status first and then set next steps, so the meeting stayed short."), stress: 18, sparks: 2),
-            sc(at(12, 6), at(13, 0), "吃饭", place: t("禾里小馆", "Hari's Diner"), doing: t("和同事午饭", "Lunch with a colleague"),
-               gist: t("聊了搬家看房和周六去攀岩，很放松。", "Talked about apartment hunting and climbing on Saturday. Relaxed."),
-               quote: ("me", t("来啊，我都两个月没动了。", "I'm in. I haven't moved in two months.")), stress: 15, sparks: 2),
-            sc(at(13, 0), at(14, 2), "办公室", place: office, doing: t("午后回到工位", "Back at the desk after lunch"),
-               gist: t("没有对话，心率平稳。", "No conversation. Heart rate steady."), stress: 10),
-            sc(at(14, 2), at(14, 38), "开会", place: office, doing: t("跨组排期评审，吵起来了", "Cross-team schedule review. It got heated."),
-               gist: t("你反对压缩测试时间，提了上次上线第二天回滚的事。结论：砍掉导出，其他不动。心率到 104。", "You pushed back on cutting test time and brought up the rollback after the last launch. Outcome: export is cut, the rest stays. Heart rate reached 104."),
-               quote: ("me", t("要么砍功能，要么往后挪一周，二选一。", "Either cut features or push it back a week. Pick one.")),
-               good: t("给了两个明确的选项，会开出了结论。", "You offered two clear options, so the meeting reached a decision."),
-               improve: t("语气急了，连着打断两次。下次先停两秒。", "Your tone got sharp and you interrupted twice in a row. Next time, pause two seconds first."), stress: 71),
-            sc(at(14, 38), at(18, 28), "办公室", place: office, doing: t("改排期，约好周六攀岩", "Revising the schedule; Saturday climbing arranged"),
-               gist: t("把改完的排期发了出去。四点多和大刘通电话，定了周六十点岩馆门口见。", "Sent out the revised schedule. A call with Leo after four settled Saturday: ten o'clock at the climbing gym."),
-               quote: ("other", t("十点岩馆门口见，我带粉袋。", "Ten at the gym entrance. I'll bring the chalk bag.")), stress: 20),
-            sc(at(18, 28), at(19, 58), "路上", place: t("湖边步道", "Lakeside Trail"), mode: "walking", doing: t("沿湖散步，复盘下午的会", "A walk by the lake, thinking over the afternoon"),
-               gist: t("边走边聊下午的评审：知道自己语气急了，决定下次先私下沟通。", "Talked through the review while walking: you know you were sharp, and decided to raise things in private first next time."),
-               quote: ("me", t("嗯，你说得对，下次我先私下聊。", "Yeah, you're right. Next time I'll talk to them in private first.")),
-               good: t("当天就复盘，还定了下次怎么做。", "You reviewed it the same day and decided what to do differently."), stress: 22, sparks: 1),
-            sc(at(19, 58), at(22, 10), "在家", place: home, doing: t("晚上在家", "Evening at home"),
-               gist: t("走了一万多步，腿有点酸。找到了周六攀岩的鞋。", "Over ten thousand steps, legs a bit sore. Found the climbing shoes for Saturday."), stress: 8),
+            sc(
+                m(0, 0), m(7, 6), "睡觉", place: "青禾居",
+                doing: "夜间睡眠 · 7 小时 08 分",
+                gist: "入睡 23:42、醒来 07:06，深睡 94 分钟（22%）、核心 228 分钟、REM 106 分钟，比平时多睡 22 分钟。",
+                stress: 5
+            ),
+            sc(
+                m(7, 30), m(8, 15), "在家", place: "青禾居",
+                doing: "出门前和苏晚聊晚饭与下月旅行",
+                gist: "提醒带冲锋衣，约定晚饭炖排骨莲藕汤，晚上散步再一起对川西旅行日期。",
+                quote: ("me", "行，今晚八点咱们沿滨江步道边走边定。"),
+                stress: 12
+            ),
+            sc(
+                m(9, 30), m(10, 45), "开会", place: "云栖研发园 B 座",
+                doing: "Q4 硬件续航方案评审",
+                gist: "40ms 蓝牙合包降耗 28% 且零丢包，周明拍板走方案 A；明确明早 09:30 前提交实测功耗曲线与风险清单。",
+                quote: ("me", "明天上午九点半前我把实测数据和风险清单打包发您。"),
+                good: "带着对比实验数据上会，75 分钟直接锁定主路线。",
+                stress: 34, sparks: 2
+            ),
+            sc(
+                m(12, 10), m(13, 15), "吃饭", place: "西岸咖啡馆",
+                doing: "和林航 1对1 咖啡聊低功耗与压测",
+                gist: "听出工程师对测试周期紧张的真实担忧，果断决定先保核心续航与稳定性，次要灯效联动延后。",
+                quote: ("me", "要不咱们先保核心续航和蓝牙稳定性，把次要灯效联动挪到下一个小版本？"),
+                good: "会后及时 1对1 排雷，保住了通宵压测质量窗口。",
+                stress: 18, sparks: 2
+            ),
+            sc(
+                m(14, 0), m(15, 10), "开会", place: "云栖研发园 B 座",
+                doing: "模具与试产排期跨组对齐（压力峰值）",
+                gist: "面对节前试产施压，一度语气偏急险些抢话（心率冲到 99 bpm），2 秒内稳住并提出「先发冻结外框 STEP + 周四补卡扣公差」，成功过关。",
+                quote: ("me", "今天下班前我先发一版冻结外框的 STEP 给厂里排期，内部卡扣周四补最终公差。"),
+                good: "用分阶段解耦方案把死局盘活，守住质量又给了排期确定性。",
+                improve: "被追进度时心率迅速飙升险些打断对方，下次先停 2 秒复述共同目标。",
+                stress: 72, sparks: 1
+            ),
+            sc(
+                m(19, 15), m(20, 20), "运动", place: "滨江步道", mode: "walking",
+                doing: "傍晚快走 3.1km · 与苏晚散步复盘",
+                gist: "坦诚聊起下午高压评审差点抢话的小插曲，同时定下川西旅行「不赶路、留一天湖边放空」的松弛节奏。",
+                quote: ("me", "听你的，这次不搞特种兵行程，我明天把休假排期先和团队对齐一下。"),
+                good: "当天情绪当天清空，HRV 从 41ms 恢复至 69ms。",
+                stress: 16, sparks: 1
+            ),
         ]
         guard let d = try? JSONSerialization.data(withJSONObject: list) else { return [] }
         return (try? JSONDecoder().decode([SceneData].self, from: d)) ?? []
     }
 
-    private static func at(_ h: Int, _ m: Int) -> Int { Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970 * 1000) + (h * 60 + m) * 60_000 }
+    private static func sceneDetail(dateStr: String, a: Int) -> [String: Any] {
+        let baseDate = MoloMeta.date(from: dateStr)
+        let baseMs = Calendar.current.startOfDay(for: baseDate).timeIntervalSince1970 * 1000
+        let all = scenes(day: baseMs)
+        let picked = all.first { $0.a == a } ?? all.first
+        let sa = picked?.a ?? a
+        let sb = picked?.b ?? (a + 3_600_000)
+        let title = picked?.summ?.title ?? picked?.judge?.doing ?? "场景详情"
+        let isSleep = (picked?.scene == "睡觉")
+        let isWalk = (picked?.scene == "运动")
+        let isPeak = (picked?.v5?.stress ?? 0) >= 60
+
+        let hrPts: [[Double]] = {
+            var arr: [[Double]] = []
+            let steps = 10
+            let span = max(60_000, sb - sa)
+            for i in 0...steps {
+                let frac = Double(i) / Double(steps)
+                let t = Double(sa) + Double(span) * frac
+                let bpm: Double
+                if isSleep { bpm = 54 + sin(frac * 6) * 3 }
+                else if isPeak { bpm = 76 + sin(frac * 3.14) * 23 }
+                else if isWalk { bpm = 82 + sin(frac * 3.14) * 16 }
+                else { bpm = 66 + sin(frac * 4) * 6 }
+                arr.append([t, bpm.rounded()])
+            }
+            return arr
+        }()
+        let bpms = hrPts.map { Int($0[1]) }
+        let hrvList: [[Any]] = isSleep
+            ? [["02:30", 74], ["05:40", 79]]
+            : (isPeak ? [["14:15", 48], ["14:48", 41]] : (isWalk ? [["19:25", 58], ["20:08", 69]] : [["10:10", 64]]))
+
+        var signals: [String: Any] = [
+            "talk": ["n": isSleep ? 0 : 6, "unclear": 0, "min": isSleep ? 0 : 28, "share": isSleep ? [:] : ["我": 52, "对方": 48]],
+            "hr": [
+                "pts": hrPts,
+                "avg": bpms.reduce(0, +) / max(1, bpms.count),
+                "min": bpms.min() ?? 60,
+                "max": bpms.max() ?? 78,
+                "high": isPeak ? [[clock(sa + 2_400_000), 99]] : [],
+            ],
+            "hrv": hrvList,
+            "base_hr": 61,
+            "move": isWalk ? ["walking": 38] : ["stationary": 55],
+            "km": isWalk ? 3.1 : 0.2,
+            "places": [[picked?.place ?? "云栖研发园 B 座", clock(sa)]],
+            "route": [],
+            "noise": ["avg": isSleep ? 32.0 : (isPeak ? 64.0 : 51.0), "max": isPeak ? 76.0 : 62.0],
+            "sun_min": isWalk ? 24 : 0,
+        ]
+        if isSleep {
+            signals["sleep"] = [[
+                "from": "23:42", "to": "07:06", "asleep_min": 428,
+                "stages": ["deep": 94, "core": 228, "rem": 106, "awake": 16], "wake_n": 1,
+            ]]
+        }
+        if isWalk {
+            signals["workout"] = [[
+                "name": "户外快走", "from": "19:15", "to": "19:53", "min": 38, "kcal": 195, "km": 3.1,
+            ]]
+        }
+        if !isSleep && !isWalk {
+            signals["cal"] = [["title": title, "from": clock(sa), "to": clock(sb), "people": 3, "place": picked?.place ?? "会议室"]]
+        }
+
+        return [
+            "a": sa,
+            "b": sb,
+            "title": title,
+            "place": picked?.place ?? "",
+            "signals": signals,
+            "judge": ["doing": title, "why": ["结合音频声纹、场景标记、心率变异性（HRV）与 Apple Watch 体征综合判断"], "sure": "high"],
+            "summ": [
+                "title": title,
+                "gist": picked?.summ?.gist ?? "",
+                "points": [picked?.v5?.good, picked?.v5?.improve].compactMap { $0 },
+            ],
+            "cov": ["audio": 0.96, "hr": 0.99, "phone": 1.0],
+            "trust": "full",
+        ]
+    }
 
     private static func rhythm() -> [String: Any] {
         let d = Demo.day(for: Date())
-        let base = 64.0
+        let base = 61.0
         let x0 = at(8, 0), x1 = at(20, 0)
         var pts: [[String: Any]] = []
         let hr = d?.hr ?? []
@@ -107,75 +1320,82 @@ enum DemoV5 {
             let vs = hr.filter { $0.t >= a && $0.t < b }.map(\.bpm)
             pts.append(["t": a, "v": vs.isEmpty ? NSNull() : (vs.reduce(0, +) / Double(vs.count) - base) as Any])
         }
-        // 三点平滑
-        let raw = pts.map { $0["v"] as? Double }
-        for k in 0..<24 where raw[k] != nil {
-            let near = [k - 1, k, k + 1].filter { $0 >= 0 && $0 < 24 }.compactMap { raw[$0] }
-            pts[k]["v"] = (near.reduce(0, +) / Double(near.count) * 10).rounded() / 10
-        }
         let nodes: [[String: Any]] = [
-            ["kind": "focus", "a": at(9, 30), "b": at(11, 0), "t": at(10, 15), "label": t("一个人梳理设计稿 · 低压平稳", "Design work alone · calm and steady"), "stress": 8, "metric": t("心率 66 · ✦ 2 想法", "HR 66 · ✦ 2 ideas")],
-            ["kind": "social", "a": at(12, 18), "b": at(12, 47), "t": at(12, 32), "label": t("和林峰午饭 · 放松发散", "Lunch with Finn · relaxed, wide-ranging"), "stress": 22, "metric": t("心率 74 · ✦ 2 想法", "HR 74 · ✦ 2 ideas")],
-            ["kind": "peak", "a": at(14, 2), "b": at(14, 38), "t": at(14, 20), "label": t("跨组方案评审 · 压力峰值", "Cross-team review · stress peak"), "stress": 71, "metric": t("心率 98 · 1 处可改进", "HR 98 · 1 thing to improve")],
+            ["kind": "focus", "a": at(9, 30), "b": at(10, 45), "t": at(10, 0), "label": "Q4 续航方案评审 · 清晰控场", "stress": 34, "metric": "心率 74 · HRV 64ms"],
+            ["kind": "social", "a": at(12, 10), "b": at(13, 15), "t": at(12, 40), "label": "西岸咖啡 1对1 排雷 · 放松坦诚", "stress": 18, "metric": "心率 69 · ✦ 2 沉淀"],
+            ["kind": "peak", "a": at(14, 0), "b": at(15, 10), "t": at(14, 49), "label": "试产排期跨组对齐 · 压力峰值", "stress": 72, "metric": "心率 99 · HRV 41ms"],
         ]
         let windows: [[String: Any]] = [
-            ["id": "am", "label": "上午", "from": "09:00", "to": "12:00", "days": 12, "pct": 88, "hr_delta": 2],
-            ["id": "md", "label": "午间", "from": "12:00", "to": "14:00", "days": 13, "pct": 64, "hr_delta": 8],
-            ["id": "pm", "label": "下午", "from": "14:00", "to": "18:00", "days": 13, "pct": 52, "hr_delta": 14],
-            ["id": "ev", "label": "晚间", "from": "18:00", "to": "22:00", "days": 11, "pct": 76, "hr_delta": 5],
+            ["id": "am", "label": "上午", "from": "09:00", "to": "12:00", "days": 14, "pct": 90, "hr_delta": 3],
+            ["id": "md", "label": "午间", "from": "12:00", "to": "14:00", "days": 14, "pct": 72, "hr_delta": 7],
+            ["id": "pm", "label": "下午", "from": "14:00", "to": "18:00", "days": 14, "pct": 54, "hr_delta": 16],
+            ["id": "ev", "label": "晚间", "from": "18:00", "to": "22:00", "days": 13, "pct": 82, "hr_delta": 5],
         ]
-        return ["date": dayKey(), "days": 14, "windows": windows,
-                "today": ["from": x0, "to": x1, "now": min(nowMs(), x1), "mode": "hr", "base_hr": Int(base), "pts": pts, "nodes": nodes, "marks": [at(10, 18)]]]
+        return [
+            "date": dayKey(0), "days": 14, "windows": windows,
+            "today": ["from": x0, "to": x1, "now": min(nowMs(), x1), "mode": "hr", "base_hr": Int(base), "pts": pts, "nodes": nodes, "marks": [at(9, 30), at(12, 10)]],
+        ]
     }
 
     static let insights: [[String: Any]] = [
-        ["id": 1, "tag": "规律", "span": t("近 14 天跨天发现", "Across the last 14 days"), "short": t("下午评审易高压抢话，上午独自口述最清晰", "Afternoon reviews run hot; solo mornings are your clearest"),
-         "title": t("上午独自口述时条理最清晰，下午跨组大讨论最易触发高压与抢话", "You think most clearly talking to yourself in the morning; big cross-team afternoons are where stress and interrupting spike"), "sub": t("近 7 天 3 次心率冲高都在 15:00 后的评审会", "All 3 heart-rate spikes this week came in reviews after 3 pm"),
-         "evidence": [t("12-08 14:05 跨组方案评审 · 心率到 98（平时 64），连续打断 2 次", "Dec 8 14:05 Cross-team review · HR hit 98 (usual 64), interrupted twice in a row"), t("12-06 15:40 排期对齐会 · 心率最高 94", "Dec 6 15:40 Schedule sync · HR peaked at 94"), t("对比 · 12-08 09:30 工位独自梳理 · 心率稳在 66", "Compare · Dec 8 09:30 Working alone at your desk · HR steady at 66")],
-         "tip": t("下次 15:00 后开评审会前，给自己留一句提醒：听到质疑先停 2 秒再回应。", "Before the next review after 3 pm, leave yourself one reminder: when challenged, pause 2 seconds before you answer."), "can_done": false],
-        ["id": 2, "tag": "汇聚", "span": t("近 5 天 3 次提及", "Mentioned 3 times in 5 days"), "short": t("反复打磨同一原则：透视开关解耦极简与透明", "One principle keeps returning: an X-ray toggle keeps it minimal yet transparent"),
-         "title": t("你在反复打磨同一个设计原则：用「透视开关」解耦极简与可观测", "You keep refining one design principle: an “X-ray toggle” that separates a minimal screen from full observability"), "sub": t("串起 12-05 散步独白、今天工位独白和午饭聊天", "Links your Dec 5 walk, today's desk monologue and the lunch chat"),
-         "evidence": [t("12-05 21:40 散步独白：「只给纠错的复盘会让人逃避」", "Dec 5 21:40 Walking monologue: “A review that only lists mistakes makes people avoid it”"), t("12-08 10:18 工位独白：「做一个像透视镜一样的切换」", "Dec 8 10:18 Desk monologue: “Make one toggle that works like an X-ray”"), t("12-08 12:41 和林峰午饭：「要能看到 AI 过滤掉了什么」", "Dec 8 12:41 Lunch with Finn: “I need to see what the AI filtered out”")],
-         "tip": t("这三条已经是一篇完整的方法论短文，可以收藏后一键汇总成草稿。", "These three already make a complete short essay. Save them and turn them into a draft in one tap."), "can_done": false],
-        ["id": 3, "tag": "跟进", "span": t("还剩 2 天", "2 days left"), "short": t("周四前审完周舟的新接口文档", "Review Zoe's new API doc by Thursday"),
-         "title": t("答应周四前审完周舟的新接口文档，还剩 2 天", "You promised to review Zoe's new API doc by Thursday. 2 days left"), "sub": t("来自昨天上午的版本范围讨论 · 勾掉后自动消失", "From yesterday morning's scope discussion · disappears once you tick it off"),
-         "evidence": [t("12-07 10:32 周舟：「周四前把新接口文档发群里，你帮我看一眼字段命名？」", "Dec 7 10:32 Zoe: “I'll post the new API doc to the group by Thursday. Can you check the field names?”"), t("12-07 10:33 你：「行，周四下午我审完直接批注给你。」", "Dec 7 10:33 You: “Sure, I'll review it Thursday afternoon and send you comments.”")],
-         "tip": t("排进周四上午的专注窗口，15 分钟就能审完。", "Put it in Thursday morning's focus window. It takes 15 minutes."), "can_done": true],
+        [
+            "id": 1, "tag": "规律", "span": "近 14 天跨天发现",
+            "short": "下午施压评审最易心率冲高，停 2 秒再回应最有效",
+            "title": "上午技术评审条理最稳，14:00 后跨组追进度最易触发心率冲高（>95 bpm）",
+            "sub": "近两周 3 次 HRV 骤降均发生在下午排期会",
+            "evidence": [
+                "今天 14:49 试产排期对齐 · 心率 99、HRV 41ms，2 秒内稳住并给出折中方案",
+                "对比 · 今天 09:48 Q4 续航评审 · 心率稳在 74、HRV 64ms",
+            ],
+            "tip": "下午重要评审前先在心里过一遍「共同目标 + 折中解耦方案」，能明显稳住心率。",
+            "can_done": false,
+        ],
     ]
 
     static let sparks: [[String: Any]] = [
-        ["id": 11, "created_ms": nowMs() - 6 * 3_600_000, "t_ms": at(10, 18), "dur_ms": 11000, "who": "me", "source": "solo", "place": t("科技园工位", "Desk at the office"), "topic": "Molo 产品",
-         "title": t("用「X-Ray 透视开关」拆开极简和全量可观测", "An “X-Ray toggle” to separate minimal from fully observable"), "quote": t("主界面不用放一堆开关，做一个像透视镜一样的切换，想查证据一键透视。", "The main screen doesn't need a pile of switches. Make one toggle that works like an X-ray: one tap when you want the evidence."), "conf": 0.94, "status": "recent", "saved": true, "origin": "auto", "when": t("今天 10:18", "Today 10:18")],
-        ["id": 12, "created_ms": nowMs() - 8 * 3_600_000, "t_ms": at(12, 32), "dur_ms": 14000, "who": "me", "source": "chat", "place": t("咖啡馆", "Café"), "topic": "Molo 产品",
-         "title": t("未收藏的灵感 48 小时自动清理，收藏才进长期库", "Unsaved sparks clear after 48 hours; only saved ones go to the library"), "quote": t("如果 AI 每天丢进 20 条灵感又全留着，一周就成垃圾山了；留 2 天让人随手淘金刚好。", "If the AI drops in 20 sparks a day and keeps them all, it's a landfill within a week. Two days is just right for picking out the gold."), "conf": 0.92, "status": "recent", "saved": false, "origin": "auto", "left_h": 40.0, "when": t("今天 12:32", "Today 12:32")],
-        ["id": 13, "created_ms": nowMs() - 2 * 3_600_000, "t_ms": at(18, 58), "dur_ms": 9000, "who": "me", "source": "solo", "place": t("沿江散步", "Riverside walk"), "topic": "内容选题",
-         "title": t("视频钩子：左右对比「满屏仪表盘」和「只讲结论的 AI」", "Video hook: side by side, a “wall of dashboards” and an “AI that only gives conclusions”"), "quote": t("下期视频直接左右放两套界面，观众 3 秒就懂为什么 AI 软件越用越累。", "Next video, just put the two interfaces side by side. In 3 seconds people get why AI apps wear you out."), "conf": 0.95, "status": "recent", "saved": false, "origin": "auto", "left_h": 46.0, "when": t("今天 18:58", "Today 18:58")],
-        ["id": 14, "created_ms": nowMs() - 40 * 3_600_000, "t_ms": at(18, 45) - 86_400_000, "dur_ms": 12000, "who": "me", "source": "chat", "place": t("书房", "Study"), "topic": "Molo 产品",
-         "title": t("给 AI 过滤层加一个隐藏的打捞池", "Give the AI filter a hidden rescue pool"), "quote": t("平时不要给我看被滤掉的废话，但我要知道它有个池子随时能翻。", "Don't show me the filtered-out noise day to day, but I want to know there's a pool I can dig through any time."), "conf": 0.88, "status": "recent", "saved": false, "origin": "auto", "left_h": 8.0, "when": t("昨天 18:45", "Yesterday 18:45")],
+        [
+            "id": 11, "created_ms": nowMs() - 4 * 3_600_000, "t_ms": at(14, 49), "dur_ms": 12000,
+            "who": "me", "source": "chat", "place": "云栖研发园 B 座", "topic": "项目管理",
+            "title": "用「先冻结 95% 外框」解耦模具排期与内部细节验证",
+            "quote": "今天下班前我先发一版冻结外框的 STEP 给厂里排期，内部卡扣周四补最终公差。",
+            "conf": 0.95, "status": "recent", "saved": true, "origin": "auto", "when": "今天 14:49",
+        ],
     ]
 
     static let rescue: [[String: Any]] = [
-        ["id": 21, "created_ms": nowMs() - 5 * 3_600_000, "t_ms": at(14, 22), "who": "me", "source": "solo", "topic": "Molo 产品", "title": t("充电底座加个磁吸指示灯", "A magnetic status light on the charging dock"),
-         "quote": t("其实可以在吊坠充电底座上加个磁吸指示灯，一放上去就知道今天同步完了。", "Actually, the charging dock could have a little magnetic light, so the moment you drop the pendant on it you know today's sync is done."), "conf": 0.58, "status": "filtered", "saved": false, "origin": "auto", "left_h": 43.0, "when": t("今天 14:22", "Today 14:22")],
-        ["id": 22, "created_ms": nowMs() - 9 * 3_600_000, "t_ms": at(11, 8), "who": "me", "source": "solo", "topic": "内容选题", "title": t("视频别先讲参数，直接放一天", "Skip the specs in the video; show a whole day"),
-         "quote": t("下次拍视频别先讲技术参数，直接放我带着它走一天、最后生成 3 条洞察的画面。", "Next time don't open with technical specs. Just show me wearing it for a day and the 3 insights it ends with."), "conf": 0.52, "status": "filtered", "saved": false, "origin": "auto", "left_h": 39.0, "when": t("今天 11:08", "Today 11:08")],
-        ["id": 23, "created_ms": nowMs() - 22 * 3_600_000, "t_ms": at(21, 46) - 86_400_000, "who": "other", "source": "chat", "topic": "生活思考", "title": t("慢就是快", "Slow is fast"),
-         "quote": t("慢就是快，把信息入口收窄比做十个功能都重要。", "Slow is fast. Narrowing where information comes in matters more than building ten features."), "conf": 0.47, "status": "filtered", "saved": false, "origin": "auto", "left_h": 26.0, "when": t("昨天 21:46", "Yesterday 21:46")],
+        [
+            "id": 21, "created_ms": nowMs() - 2 * 3_600_000, "t_ms": at(19, 45),
+            "who": "me", "source": "chat", "place": "滨江步道", "topic": "生活节奏",
+            "title": "川西行每天只定 1 个锚点，其余全留白",
+            "quote": "这次不搞特种兵行程，留一整天在湖边发呆喝咖啡。",
+            "conf": 0.62, "status": "filtered", "saved": false, "origin": "auto", "left_h": 42.0, "when": "今天 19:45",
+        ],
     ]
 
     static let focus: [String: Any] = [
-        "topics": [["label": "Molo 产品", "on": true], ["label": "内容选题", "on": true], ["label": "生活思考", "on": true], ["label": "健康与体态", "on": false], ["label": "独立开发", "on": false]],
-        "insight_cap": 3, "spark_ttl_h": 48, "filter_media": true, "today_focus_only": false, "default_xray": false]
+        "topics": [
+            ["label": "硬件研发与项目", "on": true],
+            ["label": "向上沟通与协同", "on": true],
+            ["label": "亲密关系与生活", "on": true],
+            ["label": "体能与睡眠恢复", "on": true],
+        ],
+        "insight_cap": 3, "spark_ttl_h": 48, "filter_media": true, "today_focus_only": false, "default_xray": false,
+    ]
 
     private static func observability() -> [String: Any] {
-        let a = at(7, 20), e = min(nowMs(), at(19, 42))
-        return ["date": dayKey(), "from": a, "to": e,
-                "coverage": ["pend": 94, "watch": 98, "phone": 100, "cal": 3],
-                "lanes": ["pend": [[a, at(17, 42)], [at(18, 0), e]], "watch": [[a, e]], "phone": [[a, e]], "wake": a, "end": e],
-                "cal": [["a": at(10, 30), "b": at(11, 0), "title": t("版本范围讨论", "Scope discussion")], ["a": at(14, 0), "b": at(14, 40), "title": t("跨组方案评审", "Cross-team review")], ["a": at(16, 0), "b": at(16, 30), "title": t("周会", "Weekly sync")]],
-                "gaps": [["a": at(17, 42), "b": at(18, 0), "min": 18, "why": t("吊坠放回底座充电", "Pendant back on its dock to charge"), "open": false]],
-                "funnel": ["recorded_ms": 31_000_000, "speech_ms": 6_840_000, "scenes": 6, "sparks": 5, "insights": 3, "noise_pct": 88],
-                "rescue": rescue,
-                "server": ["version": "0.18", "engine": "accurate", "model": "claude-sonnet", "retain_days": 30, "asr": "Qwen3-ASR"]]
+        let a = at(7, 6), e = min(nowMs(), at(22, 10))
+        return [
+            "date": dayKey(0), "from": a, "to": e,
+            "coverage": ["pend": 96, "watch": 99, "phone": 100, "cal": 3],
+            "lanes": ["pend": [[a, at(18, 0)], [at(18, 30), max(at(18, 40), e)]], "watch": [[a, max(a + 60_000, e)]], "phone": [[a, max(a + 60_000, e)]], "wake": a, "end": max(a + 60_000, e)],
+            "cal": [
+                ["a": at(9, 30), "b": at(10, 45), "title": "Q4 硬件续航方案评审"],
+                ["a": at(14, 0), "b": at(15, 10), "title": "试产排期跨组对齐"],
+            ],
+            "gaps": [["a": at(18, 0), "b": at(18, 30), "min": 30, "why": "吊坠补电（30 分钟）", "open": false]],
+            "funnel": ["recorded_ms": 48_960_000, "speech_ms": 8_280_000, "scenes": 6, "sparks": 4, "insights": 3, "noise_pct": 83],
+            "rescue": rescue,
+            "server": ["version": "1.0.1", "engine": "accurate", "model": "gpt-6.3-astra + gemini-4-neon", "retain_days": 30, "asr": "Qwen3-ASR"],
+        ]
     }
 }

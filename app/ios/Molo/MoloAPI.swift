@@ -199,6 +199,8 @@ struct MoloSpeakersResp: Codable {
 }
 
 struct MoloPeriodicSummary: Codable {
+    let title: String?
+    let focus_topic: String?
     let headline: String?
     let work_summary: [String]?
     let life_and_social: [String]?
@@ -417,6 +419,9 @@ enum MoloAPI {
     }
 
     static func cached<T: Decodable>(_ path: String, as: T.Type) -> T? {
+        if DemoV5.on, let d = DemoV5.response(path, method: "GET") {
+            return try? JSONDecoder().decode(T.self, from: d)
+        }
         // 复盘/提醒配置严格隔离在独立 MoloReviewCache，绝不回退到旧共享 Cache（防换绑后泄露旧账户缓存）
         if isReviewCachePath(path) {
             return MoloReviewCache.load(path, as: T.self)?.0
@@ -431,7 +436,13 @@ enum MoloAPI {
         return Cache.load(cacheKey(path), as: T.self)
     }
 
-    static func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval = 15) async throws -> T {
+    static func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval = 15, allowDemo: Bool = true) async throws -> T {
+        if DemoV5.on {
+            guard allowDemo, let d = DemoV5.response(path, method: "GET") else {
+                throw Server.Failure(errorDescription: "演示模式不连接真实服务")
+            }
+            return try JSONDecoder().decode(T.self, from: d)
+        }
         await Server.ready()
         let startToken = Config.token
         let startEpoch = MoloReviewCache.epoch
@@ -446,7 +457,7 @@ enum MoloAPI {
         }
         // 先严格解码校验成功再落盘，且校验发起时的配对会话与缓存代次未变，避免换绑前在途请求回写旧账户数据
         let decoded = try JSONDecoder().decode(T.self, from: data)
-        if !startToken.isEmpty && Config.token == startToken && MoloReviewCache.epoch == startEpoch {
+        if !DemoV5.on && !startToken.isEmpty && Config.token == startToken && MoloReviewCache.epoch == startEpoch {
             if isReviewCachePath(path) {
                 MoloReviewCache.save(path, data: data)
             } else {
@@ -456,7 +467,13 @@ enum MoloAPI {
         return decoded
     }
 
-    static func post<T: Decodable>(_ path: String, json: [String: Any], as: T.Type, timeout: TimeInterval = 40) async throws -> T {
+    static func post<T: Decodable>(_ path: String, json: [String: Any], as: T.Type, timeout: TimeInterval = 40, allowDemo: Bool = true) async throws -> T {
+        if DemoV5.on {
+            guard allowDemo, let d = DemoV5.response(path, method: "POST", json: json) else {
+                throw Server.Failure(errorDescription: "演示模式不连接真实服务")
+            }
+            return try JSONDecoder().decode(T.self, from: d)
+        }
         await Server.ready()
         var r = try Server.request(path)
         r.httpMethod = "POST"
@@ -764,7 +781,7 @@ final class MoloMarkQueue: ObservableObject {
     func quickPinNow() -> PendingContextMark {
         let now = Date()
         let tMs = Int(now.timeIntervalSince1970 * 1000)
-        let stableId = "mk-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+        let stableId = (DemoV5.on ? "demo-pin-" : "mk-") + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
         let item = PendingContextMark(
             local_id: stableId,
             date: MoloMeta.dateKey(now),
@@ -775,9 +792,23 @@ final class MoloMarkQueue: ObservableObject {
             title: "",
             note: "",
             exclude_from_review: false,
-            rev: nextRev(for: stableId),
+            rev: DemoV5.on ? 1 : nextRev(for: stableId),
             not_before_ms: tMs + 5_000
         )
+        if DemoV5.on {
+            _ = DemoV5.response("/v1/molo/marks", method: "POST", json: [
+                "mark_id": stableId,
+                "date": item.date,
+                "start_ms": tMs,
+                "tag": "custom",
+                "location": "",
+                "title": "",
+                "note": "",
+                "exclude_from_review": false,
+            ])
+            syncNonce += 1
+            return item
+        }
         pendingDeletes.remove(stableId)
         recentlySynced.removeValue(forKey: stableId)
         pending.append(item)
@@ -789,6 +820,11 @@ final class MoloMarkQueue: ObservableObject {
     /// 统一撤销/删除入口：持久化待删墓碑，无论本地待同步、在途上传还是已同步远端（含离线删除）均最终一致
     @discardableResult
     func deleteMark(id: String) async -> Bool {
+        if DemoV5.on {
+            _ = DemoV5.response("/v1/molo/marks/delete", method: "POST", json: ["mark_id": id])
+            syncNonce += 1
+            return true
+        }
         let localItem = pending.first(where: { $0.local_id == id })
         let notYetSent = (localItem != nil) && (inFlightId != id) && (recentlySynced[id] == nil) && ((localItem?.not_before_ms ?? 0) > nowMs())
         pending.removeAll { $0.local_id == id }
@@ -824,6 +860,22 @@ final class MoloMarkQueue: ObservableObject {
         note: String,
         exclude: Bool
     ) async -> Bool {
+        if DemoV5.on {
+            var payload: [String: Any] = [
+                "date": date,
+                "start_ms": startMs,
+                "tag": tag,
+                "location": location,
+                "title": title,
+                "note": note,
+                "exclude_from_review": exclude,
+            ]
+            if let mid = markId { payload["mark_id"] = mid }
+            if let e = endMs { payload["end_ms"] = e }
+            _ = DemoV5.response("/v1/molo/marks", method: "POST", json: payload)
+            syncNonce += 1
+            return true
+        }
         let stableId = markId ?? ("mk-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased())
         let rev = nextRev(for: stableId)
         let item = PendingContextMark(
@@ -880,13 +932,17 @@ final class MoloMarkQueue: ObservableObject {
     }
 
     private func runOnePass() async {
+        // 演示模式下绝不拿真实待同步队列去消费 DemoV5 假响应，避免误清真实离线数据
+        guard !DemoV5.on else { return }
         // 1. 先串行清空持久化待删墓碑（远端确认 2xx 才清除，离线自动保留待下次重试）
         let delIds = Array(pendingDeletes)
         for id in delIds {
+            guard !DemoV5.on else { return }
             guard pendingDeletes.contains(id) else { continue }
             inFlightId = id
-            let resp = try? await MoloAPI.post("/v1/molo/marks/delete", json: ["mark_id": id], as: MoloSimpleResp.self, timeout: 10)
+            let resp = try? await MoloAPI.post("/v1/molo/marks/delete", json: ["mark_id": id], as: MoloSimpleResp.self, timeout: 10, allowDemo: false)
             inFlightId = nil
+            guard !DemoV5.on else { return }
             if resp != nil {
                 pendingDeletes.remove(id)
                 recentlySynced.removeValue(forKey: id)
@@ -898,6 +954,7 @@ final class MoloMarkQueue: ObservableObject {
         // 2. 再串行上行已到期的待同步标记（每次发送前读取最新快照与 rev，确保单 mark_id 严格有序且新编辑不被旧快照覆盖）
         let candidateIds = pending.map(\.local_id)
         for id in candidateIds {
+            guard !DemoV5.on else { return }
             guard !pendingDeletes.contains(id),
                   let item = pending.first(where: { $0.local_id == id }) else {
                 continue
@@ -918,8 +975,9 @@ final class MoloMarkQueue: ObservableObject {
             if let e = item.end_ms { payload["end_ms"] = e }
 
             inFlightId = id
-            let resp = try? await MoloAPI.post("/v1/molo/marks", json: payload, as: MoloMarkUpsertResp.self, timeout: 10)
+            let resp = try? await MoloAPI.post("/v1/molo/marks", json: payload, as: MoloMarkUpsertResp.self, timeout: 10, allowDemo: false)
             inFlightId = nil
+            guard !DemoV5.on else { return }
 
             if pendingDeletes.contains(id) {
                 // 在途期间被用户删除：立刻再来一轮走阶段 1 删远端
@@ -969,6 +1027,8 @@ final class MoloPersonaStore: ObservableObject {
         if let r = try? await MoloAPI.get("/v1/molo/speakers", as: MoloSpeakersResp.self, timeout: 10),
            let list = r.personas {
             personas = list
+        } else if !DemoV5.on {
+            personas = MoloAPI.cached("/v1/molo/speakers", as: MoloSpeakersResp.self)?.personas ?? []
         }
     }
 

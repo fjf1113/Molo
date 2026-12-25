@@ -433,8 +433,10 @@ async def handle_todo_action(req: web.Request) -> web.Response:
 
 # ---------- Phase 1C: Background Rerun / Periodic Jobs ----------
 
-def _spawn_engine_job(kind: str, label: str, args: list[str], meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    dedup = f"{kind}:{label}"
+def _spawn_engine_job(
+    kind: str, label: str, args: list[str], meta: dict[str, Any], dedup_key: Optional[str] = None
+) -> tuple[int, dict[str, Any]]:
+    dedup = dedup_key or f"{kind}:{label}"
     now_t = int(time.time() * 1000)
     with _JOBS_LOCK:
         for j in _JOBS.values():
@@ -737,18 +739,21 @@ async def handle_delete_speaker(req: web.Request, delete_asr_fn=None) -> web.Res
     return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
 
-# ---------- Phase 1C: Periodic Reviews (Weekly / Monthly) ----------
+# ---------- Phase 1C/2: Periodic Reviews (Weekly / Monthly / Yearly / Custom Range) ----------
+
+VALID_PERIOD_TYPES = ("weekly", "monthly", "yearly", "custom")
+
 
 def _sync_list_periodic(period_type: Optional[str]) -> dict[str, Any]:
     molo_state, _ = _load_scripts()
     _, state_dir, _ = _resolve_paths_and_cfg()
     store = molo_state.MoloStateStore(state_dir)
-    return {"ok": True, "periodic": store.list_periodic_reviews(period_type=period_type, limit=36)}
+    return {"ok": True, "periodic": store.list_periodic_reviews(period_type=period_type, limit=48)}
 
 
 async def handle_list_periodic(req: web.Request) -> web.Response:
     pt = str(req.query.get("type") or "").strip() or None
-    if pt not in (None, "weekly", "monthly"):
+    if pt is not None and pt not in VALID_PERIOD_TYPES:
         return web.json_response({"error": "invalid_period_type"}, status=400)
     status, body = await _run_bounded("read", _sync_list_periodic, pt, timeout_sec=15.0)
     return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
@@ -762,15 +767,86 @@ async def handle_generate_periodic(req: web.Request) -> web.Response:
     except Exception:
         return web.json_response({"error": "invalid_json"}, status=400)
     pt = str(o.get("period_type") or "weekly").strip()
+    if pt not in VALID_PERIOD_TYPES:
+        return web.json_response({"error": "invalid_period_type"}, status=400)
+    _, re_mod = _load_scripts()
+    if pt == "custom":
+        start_str = _validate_date(str(o.get("start_date") or "").strip())
+        end_str = _validate_date(str(o.get("end_date") or "").strip())
+        if not start_str or not end_str:
+            return web.json_response({"error": "invalid_custom_date_range"}, status=400)
+        sd = dt.date.fromisoformat(start_str)
+        ed = dt.date.fromisoformat(end_str)
+        if sd > ed:
+            return web.json_response({"error": "start_date_after_end_date"}, status=400)
+        if (ed - sd).days >= 366:
+            return web.json_response({"error": "custom_range_too_long"}, status=400)
+        topic = " ".join(str(o.get("focus_topic") or "").strip().split())[:80]
+        canonical_key, _, _ = re_mod._period_bounds("custom", ed, start_date=start_str, end_date=end_str, focus_topic=topic)
+        cli_args = ["--period", "custom", "--start-date", start_str, "--end-date", end_str]
+        if topic:
+            cli_args.extend(["--topic", topic])
+        label = f"custom:{start_str}~{end_str}" + (f" ({topic[:20]})" if topic else "")
+        status, body = _spawn_engine_job(
+            "periodic_custom",
+            label,
+            cli_args,
+            {"period_type": "custom", "start_date": start_str, "end_date": end_str, "focus_topic": topic, "period_key": canonical_key},
+            dedup_key=f"periodic:{canonical_key}",
+        )
+        return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+
     date_str = _validate_date(str(o.get("date") or dt.date.today().isoformat()).strip())
-    if pt not in ("weekly", "monthly") or not date_str:
+    if not date_str:
         return web.json_response({"error": "invalid_period_or_date"}, status=400)
+    canonical_key, _, _ = re_mod._period_bounds(pt, dt.date.fromisoformat(date_str))
     status, body = _spawn_engine_job(
         f"periodic_{pt}",
-        f"{pt}:{date_str}",
+        canonical_key,
         ["--period", pt, "--date", date_str],
-        {"period_type": pt, "date": date_str},
+        {"period_type": pt, "date": date_str, "period_key": canonical_key},
+        dedup_key=f"periodic:{canonical_key}",
     )
+    return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+
+
+def _safe_unlink_within(base_dir: Path, target_rel: str) -> None:
+    try:
+        root = base_dir.resolve()
+        cand = (root / target_rel).resolve()
+        cand.relative_to(root)
+        if cand.is_file():
+            cand.unlink()
+    except Exception:
+        pass
+
+
+def _sync_delete_periodic(period_key: str) -> dict[str, Any]:
+    molo_state, _ = _load_scripts()
+    cfg, state_dir, output_dir = _resolve_paths_and_cfg()
+    store = molo_state.MoloStateStore(state_dir)
+    deleted_rec = store.delete_periodic_review(period_key)
+    if deleted_rec:
+        rel_path = str(deleted_rec.get("rel_path") or "")
+        if rel_path.startswith("custom/") and rel_path.endswith(".md"):
+            _safe_unlink_within(output_dir / "custom", rel_path.split("/", 1)[1])
+            raw_icloud = str((cfg.get("paths") or {}).get("icloud_mirror_dir") or "").strip()
+            if raw_icloud:
+                _safe_unlink_within(Path(os.path.expanduser(raw_icloud)) / "custom", rel_path.split("/", 1)[1])
+    return {"ok": True, "deleted": bool(deleted_rec), "period_key": period_key}
+
+
+async def handle_delete_periodic(req: web.Request) -> web.Response:
+    try:
+        o = await req.json()
+        if not isinstance(o, dict):
+            raise ValueError
+    except Exception:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    pk = str(o.get("period_key") or "").strip()
+    if not pk or len(pk) > 120 or not pk.startswith("custom:") or "/" in pk or "\\" in pk or ".." in pk:
+        return web.json_response({"error": "only_custom_periodic_deletable"}, status=400)
+    status, body = await _run_bounded("write", _sync_delete_periodic, pk, timeout_sec=15.0)
     return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
 
