@@ -319,6 +319,28 @@ def _sync_get_review(date_str: str) -> tuple[int, dict[str, Any]]:
     data = re_mod.load_review_for_api(date_str, store, output_dir, cfg)
     if data is None:
         return 404, {"error": "review_not_found", "date": date_str}
+    llm_cfg = cfg.get("llm") or {}
+    codex_bin = os.path.expanduser(str((llm_cfg.get("codex_cmd") or ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"])[0]))
+    agy_bin = os.path.expanduser(str(((llm_cfg.get("second_opinion") or {}).get("agy_cmd") or ["~/.local/antigravity-cli/bin/agy"])[0]))
+    agy_model = str(((llm_cfg.get("second_opinion") or {}).get("model") or "gemini-4-neon-high"))
+    md_cand = output_dir / "daily" / f"{date_str}.md"
+    legacy_json = output_dir / f"{date_str}.review.json"
+    legacy_daily_json = output_dir / "daily" / f"{date_str}.review.json"
+    if md_cand.exists():
+        ref_path = md_cand
+    elif legacy_json.exists():
+        ref_path = legacy_json
+    elif legacy_daily_json.exists():
+        ref_path = legacy_daily_json
+    else:
+        ref_path = md_cand
+    data["daily_markdown_path"] = str(ref_path)
+    data["cli_resume"] = {
+        "codex_bin": codex_bin,
+        "agy_bin": agy_bin,
+        "agy_model": agy_model,
+        "engine_script": str(_review_scripts_dir() / "review_engine.py"),
+    }
     return 200, {"ok": True, **data}
 
 
@@ -419,6 +441,82 @@ async def handle_get_review(req: web.Request) -> web.Response:
 async def handle_get_playbooks(req: web.Request) -> web.Response:
     status, body = await _run_bounded("read", _sync_get_playbooks, timeout_sec=15.0)
     return web.json_response(body, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+
+def _sync_create_playbook(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    molo_state, re_mod = _load_scripts()
+    cfg, state_dir, output_dir = _resolve_paths_and_cfg()
+    store = molo_state.MoloStateStore(state_dir)
+    try:
+        res = re_mod.create_manual_playbook_card(
+            store=store,
+            cfg=cfg,
+            output_dir=output_dir,
+            category=payload["display_category"],
+            title=payload.get("title", ""),
+            actionable_rule=payload.get("actionable_rule", ""),
+            insight=payload.get("insight", ""),
+            topic=payload.get("topic", ""),
+            date_str=payload.get("date"),
+            source_quote=payload.get("source_quote", ""),
+            idem_key=payload.get("idempotency_key"),
+            dry_run=False,
+        )
+        status_code = int(res.pop("_http_status", 200))
+        return status_code, res
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
+
+
+async def handle_create_playbook(req: web.Request) -> web.Response:
+    try:
+        o = await req.json()
+        if not isinstance(o, dict):
+            raise ValueError
+    except Exception:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    cat = str(o.get("display_category") or o.get("category") or "work").strip()
+    if cat not in ("work", "social", "relationship"):
+        return web.json_response({"error": "invalid_category"}, status=400)
+    raw_date = str(o.get("date") or "").strip()
+    if raw_date and not _validate_date(raw_date):
+        return web.json_response({"error": "invalid_date"}, status=400)
+    idem_key = str(o.get("idempotency_key") or req.headers.get("X-Idempotency-Key") or "").strip()
+    if idem_key and not IDEM_RE.match(idem_key):
+        return web.json_response({"error": "invalid_idempotency_key"}, status=400)
+    title = str(o.get("title") or "").strip()
+    rule = str(o.get("actionable_rule") or "").strip()
+    insight = str(o.get("insight") or "").strip()
+    topic = str(o.get("topic") or "").strip()
+    source_quote = str(o.get("source_quote") or "").strip()
+    limits = (
+        ("title", title, 120, "标题"),
+        ("actionable_rule", rule, 1000, "核心准则"),
+        ("insight", insight, 2000, "补充说明"),
+        ("topic", topic, 40, "维度标签"),
+        ("source_quote", source_quote, 500, "原话摘录"),
+    )
+    for fname, fval, lim, label in limits:
+        if len(fval) > lim:
+            return web.json_response(
+                {"error": f"{label}超过最大长度（最多 {lim} 字，当前 {len(fval)} 字）", "field": fname, "limit": lim},
+                status=400,
+                dumps=lambda x: json.dumps(x, ensure_ascii=False),
+            )
+    if not rule and not insight:
+        return web.json_response({"error": "empty_playbook_content"}, status=400)
+    payload = {
+        "display_category": cat,
+        "title": title,
+        "actionable_rule": rule,
+        "insight": insight,
+        "topic": topic,
+        "date": raw_date or None,
+        "source_quote": source_quote,
+        "idempotency_key": idem_key or None,
+    }
+    status, body = await _run_bounded("write", _sync_create_playbook, payload, timeout_sec=20.0)
+    return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
 
 async def handle_distill_playbook(req: web.Request) -> web.Response:

@@ -259,6 +259,7 @@ struct MoloSimpleResp: Codable {
     let error: String?
     let already_running: Bool?
     let seconds: Double?
+    let mirror_synced: Bool?
 }
 
 // MARK: - 用户自定义场景标签（支持自定义名称 + 可选图标，持久化于本机）

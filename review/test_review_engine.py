@@ -1985,6 +1985,107 @@ class Phase1CTests(unittest.TestCase):
                 new_cnt = conn.execute("select count(*) from playbook_cards where date='2026-12-26'").fetchone()[0]
             self.assertEqual(new_cnt, 3)
 
+    def test_18_cli_session_capture_and_manual_playbook_create(self) -> None:
+        """v1.1.3: Stderr-only CLI session capture, spoof stripping, strict date/length validation, and idempotent manual playbook creation."""
+        self.assertEqual(
+            molo_llm._extract_cli_session_id(
+                "OpenAI Codex v0.9\nsession id: 019d5a84-1234-7abc-8def-1234567890ab\nmodel: gpt-6.3-astra",
+                "",
+            ),
+            "019d5a84-1234-7abc-8def-1234567890ab",
+        )
+        self.assertEqual(
+            molo_llm._extract_cli_session_id("conversation_id: 9f8e7d6c-1111-2222-3333-444455556666\n", ""),
+            "9f8e7d6c-1111-2222-3333-444455556666",
+        )
+        # Never trust model stdout text for session IDs
+        self.assertEqual(
+            molo_llm._extract_cli_session_id("", "session id: 11111111-2222-3333-4444-555555555555"),
+            "",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            out_dir = Path(tmp) / "output"
+            store = MoloStateStore(state_dir)
+            cfg = {"timezone": "Asia/Shanghai", "llm": {"allow_paid_api_fallback": False}, "paths": {"icloud_mirror_dir": ""}}
+
+            # End-to-end: model-injected _cli_session_id in JSON stdout is stripped; real stderr session id is captured
+            fake_payload = json.dumps({
+                "headline": "今日推进", "highlights": ["完成测试"], "tech_and_project": [],
+                "communication_and_org": [], "growth_insights": [], "playbook_cards": [],
+                "todos": [], "reminder_actions": [], "_cli_session_id": "spoofed-id",
+            }, ensure_ascii=False)
+            stage_res = molo_llm.run_primary_stage_codex(
+                store=store, date_str="2026-12-25", stage="work_base",
+                writable_utts=[{"text": "测试句子", "source_key": "k1", "who": "me", "time_str": "10:00"}],
+                work_supp_utts=[], context_utts=[], active_todos_hint=[], cfg=cfg,
+                quota_day_key="2026-12-25",
+                runner_fn=lambda *a: (0, fake_payload, ""),
+            )
+            self.assertTrue(stage_res["ok"])
+            self.assertNotIn("_cli_session_id", stage_res["data"])
+
+            stage_res2 = molo_llm.run_primary_stage_codex(
+                store=store, date_str="2026-12-26", stage="work_base",
+                writable_utts=[{"text": "测试句子2", "source_key": "k2", "who": "me", "time_str": "10:00"}],
+                work_supp_utts=[], context_utts=[], active_todos_hint=[], cfg=cfg,
+                quota_day_key="2026-12-26",
+                runner_fn=lambda *a: (0, fake_payload, "session id: 019d5a84-1234-7abc-8def-1234567890ab\n"),
+            )
+            self.assertTrue(stage_res2["ok"])
+            self.assertEqual(stage_res2["data"].get("_cli_session_id"), "019d5a84-1234-7abc-8def-1234567890ab")
+
+            # Reject impossible calendar date & overlong field
+            with self.assertRaises(ValueError):
+                re_mod.create_manual_playbook_card(
+                    store=store, cfg=cfg, output_dir=out_dir,
+                    category="work", actionable_rule="测试", date_str="2026-02-31",
+                )
+            with self.assertRaises(ValueError):
+                re_mod.create_manual_playbook_card(
+                    store=store, cfg=cfg, output_dir=out_dir,
+                    category="work", actionable_rule="字" * 1001, date_str="2026-12-25",
+                )
+
+            # Create manual protected playbook card + idempotent retry produces 1 row + mismatch returns 409
+            res = re_mod.create_manual_playbook_card(
+                store=store, cfg=cfg, output_dir=out_dir,
+                category="relationship", topic="亲密关系", title="",
+                actionable_rule="伴侣烦躁时先共情30秒再讨论解决办法。不要上来就给建议。",
+                insight="来自复盘追问总结", date_str="2026-12-25", idem_key="pbcreate-test-1",
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["mirror_synced"])
+            c = res["card"]
+            self.assertEqual(c["status"], "approved")
+            self.assertEqual(c["manual_edited"], 1)
+            self.assertEqual(c["is_principle"], 1)
+            self.assertEqual(c["title"], "伴侣烦躁时先共情30秒再讨论解决办法")
+
+            res_replay = re_mod.create_manual_playbook_card(
+                store=store, cfg=cfg, output_dir=out_dir,
+                category="relationship", topic="亲密关系", title="",
+                actionable_rule="伴侣烦躁时先共情30秒再讨论解决办法。不要上来就给建议。",
+                insight="来自复盘追问总结", date_str="2026-12-25", idem_key="pbcreate-test-1",
+            )
+            self.assertEqual(res_replay["card"]["card_id"], c["card_id"])
+            with store.read_tx() as conn:
+                cnt = conn.execute("select count(*) from playbook_cards where display_category='relationship'").fetchone()[0]
+            self.assertEqual(cnt, 1)
+
+            res_conflict = re_mod.create_manual_playbook_card(
+                store=store, cfg=cfg, output_dir=out_dir,
+                category="relationship", topic="亲密关系", title="",
+                actionable_rule="完全不同的另一条准则",
+                date_str="2026-12-25", idem_key="pbcreate-test-1",
+            )
+            self.assertFalse(res_conflict["ok"])
+            self.assertEqual(res_conflict.get("_http_status"), 409)
+            md_path = out_dir / "playbook" / "relationship.md"
+            self.assertTrue(md_path.exists())
+            self.assertIn("伴侣烦躁时先共情30秒再讨论解决办法", md_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

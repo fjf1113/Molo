@@ -654,6 +654,8 @@ enum DemoV5 {
             o = moloPlaybooksResp()
         case ("POST", "/v1/molo/playbooks/action"):
             o = applyDemoPlaybookAction(json)
+        case ("POST", "/v1/molo/playbooks/create"):
+            o = createDemoPlaybookCard(json)
         case ("POST", "/v1/molo/playbooks/distill"):
             o = ["ok": true, "message": "演示模式：经验已完成精炼合并"]
         case ("POST", "/v1/molo/todos/action"):
@@ -1014,6 +1016,39 @@ enum DemoV5 {
         }
         lock.unlock()
         return ["ok": true, "message": "演示模式：经验卡片已更新"]
+    }
+
+    private static func createDemoPlaybookCard(_ json: [String: Any]) -> [String: Any] {
+        let cat = (json["display_category"] as? String) ?? "work"
+        let topic = ((json["topic"] as? String) ?? "工作推进").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rule = ((json["actionable_rule"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let insight = ((json["insight"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var title = ((json["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.isEmpty {
+            let seed = rule.isEmpty ? insight : rule
+            title = String(seed.prefix(24))
+        }
+        let cid = "demo-mp-" + UUID().uuidString.prefix(6).lowercased()
+        let card: [String: Any] = [
+            "card_id": cid,
+            "display_category": cat,
+            "date": (json["date"] as? String) ?? dayKey(0),
+            "topic": topic,
+            "title": title,
+            "insight": insight.isEmpty ? rule : insight,
+            "actionable_rule": rule,
+            "source_quote": "",
+            "status": cat == "relationship" ? "approved" : "active",
+            "version": 1,
+            "manual_edited": 1,
+            "is_principle": 1,
+            "evidence_count": 1,
+            "evidence": [[String: Any]](),
+        ]
+        lock.lock()
+        playbookCards.insert(card, at: 0)
+        lock.unlock()
+        return ["ok": true, "mirror_synced": true, "card": card, "message": "演示模式：已存入经验库"]
     }
 
     private static func upsertDemoMark(_ json: [String: Any]) -> [String: Any] {
@@ -1425,7 +1460,7 @@ enum DemoV5 {
             "gaps": [["a": at(18, 0), "b": at(18, 30), "min": 30, "why": "吊坠补电（30 分钟）", "open": false]],
             "funnel": ["recorded_ms": 48_960_000, "speech_ms": 8_280_000, "scenes": 6, "sparks": 4, "insights": 3, "noise_pct": 83],
             "rescue": rescue,
-            "server": ["version": "1.1.2", "engine": "accurate", "model": "gpt-6.3-astra + gemini-4-neon", "retain_days": 30, "asr": "Qwen3-ASR"],
+            "server": ["version": "1.1.3", "engine": "accurate", "model": "gpt-6.3-astra + gemini-4-neon", "retain_days": 30, "asr": "Qwen3-ASR"],
         ]
     }
 }

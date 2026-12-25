@@ -425,6 +425,7 @@ class MoloStateStore:
                 ("playbook_cards", "is_principle integer not null default 0"),
                 ("playbook_cards", "evidence_count integer not null default 1"),
                 ("playbook_cards", "evidence_json text not null default '[]'"),
+                ("model_jobs", "cli_session_id text not null default ''"),
                 ("context_marks", "location text not null default ''"),
             )
             for tbl, col_def in migrations:
@@ -439,8 +440,14 @@ class MoloStateStore:
     def read_tx(self) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
         try:
+            conn.execute("begin deferred")
             yield conn
         finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("rollback")
+            except sqlite3.Error:
+                pass
             conn.close()
 
     @contextlib.contextmanager
@@ -1005,6 +1012,7 @@ class MoloStateStore:
         settle_logical_success: bool = False,
         fence_token: int = 0,
         lease_owner: str = "",
+        cli_session_id: Optional[str] = None,
     ) -> bool:
         """P0-08: Verify active scheduler_lease; fenced actors archive audit-only and NEVER pollute model_jobs cache!"""
         ts = now_ms()
@@ -1100,8 +1108,8 @@ class MoloStateStore:
                 return False
             conn.execute(
                 "update model_jobs set status=?, raw_output=coalesce(?, raw_output), parsed_json=coalesce(?, parsed_json), "
-                "error_kind=?, error_msg=?, updated_ms=? where job_key=?",
-                (status, raw_output if raw_output else None, parsed_str, error_kind, error_msg, ts, job_key),
+                "error_kind=?, error_msg=?, cli_session_id=coalesce(nullif(?, ''), cli_session_id), updated_ms=? where job_key=?",
+                (status, raw_output if raw_output else None, parsed_str, error_kind, error_msg, str(cli_session_id or ""), ts, job_key),
             )
             return True
 

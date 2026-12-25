@@ -832,6 +832,23 @@ def build_gemini_second_opinion_prompt(
 
 # ---------- Subprocess Runner with Pre-Reservation, Fencing & Crash Recovery ----------
 
+_CLI_SESSION_PATTERNS = (
+    re.compile(r"(?i)\bsession\s*id\s*[:=]\s*([0-9a-f]{8}-[0-9a-f-]{8,56})"),
+    re.compile(r"(?i)\bconversation(?:[_\s]*id)?\s*[:=]\s*([0-9a-f]{8}-[0-9a-f-]{8,56})"),
+)
+
+
+def _extract_cli_session_id(stderr_txt: str, _stdout_txt: str = "") -> str:
+    """Only parse trusted CLI runtime headers on stderr (never untrusted model stdout JSON)."""
+    if not stderr_txt:
+        return ""
+    for pat in _CLI_SESSION_PATTERNS:
+        m = pat.search(stderr_txt)
+        if m:
+            return m.group(1).strip()[:80]
+    return ""
+
+
 def _execute_cli_with_job(
     *,
     store: MoloStateStore,
@@ -887,7 +904,12 @@ def _execute_cli_with_job(
         count_quota=count_quota,
     )
     if resv["status"] == "cached":
-        return {"ok": True, "cached": True, "data": json.loads(resv["job"]["parsed_json"])}
+        return {
+            "ok": True,
+            "cached": True,
+            "data": json.loads(resv["job"]["parsed_json"]),
+            "cli_session_id": str(resv["job"].get("cli_session_id") or ""),
+        }
     if resv["status"] in ("deferred_quota", "blocked", "in_progress", "lease_fenced"):
         return {"ok": False, "status": resv["status"], "reason": resv.get("reason", resv["status"])}
 
@@ -1007,14 +1029,18 @@ def _execute_cli_with_job(
             return {"ok": False, "status": "lease_fenced", "reason": "attempt_state_lost"}
         return {"ok": False, "status": "failed_retryable", "reason": f"invalid_json:{parse_err}"}
 
+    cli_sid = _extract_cli_session_id(stderr_txt)
+    if isinstance(parsed, dict):
+        parsed.pop("_cli_session_id", None)
     saved = store.save_attempt_raw_result(
         attempt_id, job_key, exit_code=0, raw_output=stdout_txt, parsed_json=parsed,
         status="result_saved", count_quota=count_quota, fence_token=fence_token, lease_owner=lease_owner,
+        cli_session_id=cli_sid,
     )
     if not saved:
         return {"ok": False, "status": "lease_fenced", "reason": "attempt_state_lost"}
     store.update_provider_health(provider, reset_on_success=True, fence_token=fence_token, lease_owner=lease_owner)
-    return {"ok": True, "cached": False, "data": parsed}
+    return {"ok": True, "cached": False, "data": parsed, "cli_session_id": cli_sid}
 
 
 def _run_primary_stage_with_provider(
@@ -1095,8 +1121,11 @@ def _run_primary_stage_with_provider(
             if not settled and fence_token > 0:
                 return {"ok": False, "status": "lease_fenced", "reason": "logical_settle_fenced"}
             data = res["data"]
+            data.pop("_cli_session_id", None)
             data["_provider"] = actual_provider_tag
             data["_model"] = model_name
+            if res.get("cli_session_id"):
+                data["_cli_session_id"] = str(res["cli_session_id"])
             data["_generated_at"] = dt.datetime.now().isoformat(timespec="seconds")
             digest = raw_main_text + ("\n" + raw_supp_text if raw_supp_text else "")
             return {"ok": True, "data": data, "digest": digest, "_actual_provider": actual_provider_tag}
@@ -1216,8 +1245,11 @@ def _run_primary_stage_with_provider(
             if ak not in existing_act_keys:
                 existing_act_keys.add(ak)
                 data.setdefault("reminder_actions", []).append(sc_item)
+        data.pop("_cli_session_id", None)
         data["_provider"] = actual_provider_tag
         data["_model"] = model_name
+        if res.get("cli_session_id"):
+            data["_cli_session_id"] = str(res["cli_session_id"])
         data["_map_batches"] = len(batches)
         data["_covered_source_ranges"] = [[k, a, b] for k, a, b in covered_ranges_seen]
         data["_generated_at"] = dt.datetime.now().isoformat(timespec="seconds")
@@ -1646,6 +1678,7 @@ def run_second_opinion_gemini(
             "long_term_takeaway": str(d.get("long_term_takeaway") or "").strip()[:1500],
             "_provider": "agy-cli",
             "_model": model_name,
+            **({"_cli_session_id": str(res["cli_session_id"])} if res.get("cli_session_id") else {}),
             "_based_on_primary_hash": primary_hash,
             "_generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         }
