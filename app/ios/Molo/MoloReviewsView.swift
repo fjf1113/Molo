@@ -648,7 +648,7 @@ struct MoloReviewsView: View {
             Text(err).font(.system(size: 12)).foregroundStyle(V5.amber)
         }
         if !vm.runningJobs.isEmpty {
-            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            SwiftUI.TimelineView(.periodic(from: .now, by: 1)) { ctx in
                 let earliestMs = vm.runningJobs.compactMap(\.started_ms).min() ?? nowMs()
                 let elapsedSec = max(0, Int(ctx.date.timeIntervalSince1970) - earliestMs / 1000)
                 let elapsedText = elapsedSec >= 60 ? "\(elapsedSec / 60) 分 \(elapsedSec % 60) 秒" : "\(elapsedSec) 秒"
@@ -1064,7 +1064,7 @@ struct MoloReviewsView: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(V5.card, in: Capsule())
-                    .overlay(Capsule().stroke(V5.line, lineWidth: 1))
+                    .overlay(Capsule().stroke(V5.border, lineWidth: 1))
                     .foregroundStyle(V5.ink)
                 }
                 .buttonStyle(.plain)
