@@ -1665,7 +1665,11 @@
     };
 
     const q = listData.quotas || {};
-    const qLine = `今日配额：Codex 逻辑 ${q.codex?.logical_used || 0}/5（物理 ${q.codex?.physical_attempted || 0}/30） · Gemini 逻辑 ${q.gemini?.logical_used || 0}/5（物理 ${q.gemini?.physical_attempted || 0}/30）`;
+    const cLim = q.codex?.logical_limit || 5;
+    const cPhysLim = q.codex?.physical_limit || 24;
+    const gLim = q.gemini?.logical_limit || 5;
+    const gPhysLim = q.gemini?.physical_limit || 16;
+    const qLine = `今日配额：Codex 逻辑 ${q.codex?.logical_used || 0}/${cLim}（物理 ${q.codex?.physical_attempted || 0}/${cPhysLim}） · Gemini 逻辑 ${q.gemini?.logical_used || 0}/${gLim}（物理 ${q.gemini?.physical_attempted || 0}/${gPhysLim}）`;
     const recentFailed = jobs.filter(j => j.status === 'failed' && j.finished_ms && (Date.now() - j.finished_ms) < 600000);
     const jobBanner = runningJobs.length
       ? h('div', { class: 'molo-toast' }, `⏳ 后台任务运行中：${runningJobs.map(j => j.label).join('、')}（完成后将自动刷新）`)

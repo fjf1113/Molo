@@ -703,7 +703,7 @@ def evaluate_and_run(
 
         # ---------- Priority 4: Historical pending_stage_queue (reserve today core quota!) ----------
         quotas_cfg = ((cfg.get("llm") or {}).get("quotas") or {})
-        codex_lim = max(1, min(5, int(quotas_cfg.get("codex_daily_logical_limit", 3))))
+        codex_lim = max(1, min(10, int(quotas_cfg.get("codex_daily_logical_limit", 5))))
         reserved_today_core = (0 if work_done else 1) + (0 if ev_done else 1)
         q_codex = store.get_quota_snapshot("codex", today_str)
         rem_codex_logical = codex_lim - (q_codex["logical_used"] + q_codex["logical_reserved"])
@@ -751,7 +751,7 @@ def evaluate_and_run(
         so_cfg = ((cfg.get("llm") or {}).get("second_opinion") or {})
         so_enabled = bool(so_cfg.get("enabled", True))
         if so_enabled:
-            g_lim = max(1, min(5, int(quotas_cfg.get("gemini_daily_logical_limit", 3))))
+            g_lim = max(1, min(10, int(quotas_cfg.get("gemini_daily_logical_limit", 5))))
             q_gem = store.get_quota_snapshot("gemini", today_str)
             gh = store.get_provider_health("gemini")
             # P1-03 FIX: Low-frequency (1h) re-probe so Gemini auth_broken self-heals after user re-login!

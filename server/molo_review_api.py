@@ -263,9 +263,26 @@ def _sync_list_reviews(limit: int = 30) -> dict[str, Any]:
         # Quota snapshot for today
         tz = re_mod.tz_from_cfg(cfg)
         today_str = dt.datetime.now(tz).date().isoformat()
+        q_cfg = ((cfg.get("llm") or {}).get("quotas") or {})
+        def _qint(key: str, default: int) -> int:
+            try:
+                v = q_cfg.get(key)
+                return default if v is None else int(v)
+            except (TypeError, ValueError):
+                return default
+        c_log_lim = max(1, min(10, _qint("codex_daily_logical_limit", 5)))
+        c_phys_lim = max(c_log_lim, _qint("codex_daily_physical_limit", 24))
+        g_log_lim = max(1, min(10, _qint("gemini_daily_logical_limit", 5)))
+        g_phys_lim = max(g_log_lim, _qint("gemini_daily_physical_limit", 16))
+        c_snap = dict(store.get_quota_snapshot("codex", today_str))
+        c_snap["logical_limit"] = c_log_lim
+        c_snap["physical_limit"] = c_phys_lim
+        g_snap = dict(store.get_quota_snapshot("gemini", today_str))
+        g_snap["logical_limit"] = g_log_lim
+        g_snap["physical_limit"] = g_phys_lim
         quotas = {
-            "codex": store.get_quota_snapshot("codex", today_str),
-            "gemini": store.get_quota_snapshot("gemini", today_str),
+            "codex": c_snap,
+            "gemini": g_snap,
             "codex_health": store.get_provider_health("codex"),
             "gemini_health": store.get_provider_health("gemini"),
         }
