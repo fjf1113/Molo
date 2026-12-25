@@ -14,3 +14,6 @@
 4. **Codex 协作核验规范**：
    - 凡是涉及代码改动，交付前用本机 Codex CLI `gpt-6.3-astra`（`--effort high`）做一轮实打实的校验核实（只修编译错误、真实 bug 与数据/并发隐患，不陷入反复套娃）。
    - 凡是涉及需求梳理、产品方案或架构权衡，可调用本机 Codex CLI `gpt-6.3-astra`（`--effort medium`）补充第二视角意见，帮助对齐需求边界。
+5. **版本与 GitHub Tag 发布规范**：
+   - 每次交付功能或修复改动推送到 GitHub 时，必须同步递增三段式版本号（`X.Y.Z`，满 9 进位：`1.1.0` → `1.1.1` … `1.1.9` → `1.2.0`，`CFBundleVersion` 同步递增如 `110` → `111` … `120`），同时更新 `app/ios/project.yml`、`server/molo_server.py` 与 `app/ios/Molo/DemoV5.swift` 三处。
+   - 提交信息以版本号开头（如 `v1.1.1: ...`），并打对应的附注 Git Tag（`git tag -a vX.Y.Z -m "..."`）一并推送到 `origin`，便于在 GitHub Tags/Releases 中清晰追踪每版改动与一键回滚。
