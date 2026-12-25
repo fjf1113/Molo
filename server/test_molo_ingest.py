@@ -1959,11 +1959,18 @@ async def main():
         }})
         assert r_iso_hr.status == 200, await r_iso_hr.text()
         r_sleep_zh = await cli.post("/v1/health", headers=hs_hdr, json={{
-            "samples": [{{"kind": "sleep", "t": "2026-12-25T01:00:00+08:00", "end": "2026-12-25T02:15:00+08:00", "v": "深度睡眠"}}],
+            "samples": [
+                {{"kind": "sleep", "t": "2026-12-25T00:00:00+08:00", "end": "2026-12-25T00:30:00+08:00", "v": "深度睡眠"}},
+                {{"kind": "sleep", "t": "2026-12-25T01:00:00+08:00", "end": "2026-12-25T02:15:00+08:00", "v": "深度"}},
+                {{"kind": "sleep", "t": "2026-12-25T02:15:00+08:00", "end": "2026-12-25T03:00:00+08:00", "v": "快速动眼"}},
+                {{"kind": "sleep", "t": "2026-12-25T03:00:00+08:00", "end": "2026-12-25T04:00:00+08:00", "v": "卧床时间"}},
+                {{"kind": "sleep", "t": "2026-12-25T04:00:00+08:00", "end": "2026-12-25T04:30:00+08:00", "v": "未指定睡眠"}},
+                {{"kind": "sleep", "t": "2026-12-25T04:30:00+08:00", "end": "2026-12-25T05:00:00+08:00", "v": "清醒时间"}},
+            ],
         }})
         assert r_sleep_zh.status == 200, await r_sleep_zh.text()
-        sl_row = ys.db.execute("select v from health where kind='sleep'").fetchone()
-        assert sl_row == (4.0,), sl_row
+        sl_rows = ys.db.execute("select v from health where kind='sleep' order by t_ms asc").fetchall()
+        assert sl_rows == [(4.0,), (4.0,), (5.0,), (0.0,), (1.0,), (2.0,)], sl_rows
         r_spo2_frac = await cli.post("/v1/health", headers=hs_hdr, json={{
             "samples": [{{"kind": "spo2", "t": "2026-12-25T03:00:00+08:00", "v": 0.985}}],
         }})
@@ -1971,7 +1978,25 @@ async def main():
         sp_row = ys.db.execute("select v from health where kind='spo2' order by t_ms desc limit 1").fetchone()
         assert sp_row == (98.5,), sp_row
 
-        # 4. Out-of-range HR, invalid sleep/workout schemas, & oversized body rejected
+        # 4. Out-of-range HR, invalid sleep/workout schemas, redacted & failure-safe logging, & oversized body rejected
+        logged = []
+        orig_log = ys.log
+        ys.log = lambda *a: logged.append(" ".join(str(x) for x in a))
+        try:
+            r_bad_redact = await cli.post("/v1/health", headers=hs_hdr, json={{"samples": [{{"kind": "sleep", "t": "PRIVATE_TS\\nX", "v": "PRIVATE_VAL\\nY"}}]}})
+            assert r_bad_redact.status == 400, r_bad_redact.status
+            r_bad_stage = await cli.post("/v1/health", headers=hs_hdr, json={{"samples": [{{"kind": "sleep", "t": 1766620800000, "v": "PRIVATE_STAGE\\nZ"}}]}})
+            assert r_bad_stage.status == 400, r_bad_stage.status
+            assert all("PRIVATE_" not in line and "\\n" not in line for line in logged), logged
+            def _broken_log(*_a):
+                raise OSError("stdout closed")
+            ys.log = _broken_log
+            r_bad_log_h = await cli.post("/v1/health", headers=hs_hdr, json={{"samples": [{{"kind": "sleep", "t": "bad"}}]}})
+            assert r_bad_log_h.status == 400, r_bad_log_h.status
+            r_bad_log_hr = await cli.post("/v1/hr", headers=hs_hdr, json={{"samples": [{{"kind": "hr", "t": 1766620800000, "v": 999.0}}]}})
+            assert r_bad_log_hr.status == 400, r_bad_log_hr.status
+        finally:
+            ys.log = orig_log
         r_bad = await cli.post("/v1/hr", headers=hs_hdr, json={{"samples": [{{"kind": "hr", "t": 1766620800000, "v": 999.0}}]}})
         assert r_bad.status == 400, r_bad.status
         r_bad_sleep = await cli.post("/v1/health", headers=hs_hdr, json={{"samples": [{{"kind": "sleep", "t": 1766620800000}}]}})
