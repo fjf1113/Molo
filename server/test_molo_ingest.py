@@ -1945,7 +1945,7 @@ async def main():
         rows = ys.db.execute("select src, v from hr where t_ms=1766620800000 order by src").fetchall()
         assert rows == [("", 72.0), (f"ios_shortcut_{{dev_id}}", 68.5)], rows
 
-        # 3. Allowed on POST /v1/health with isolated device & src
+        # 3. Allowed on POST /v1/health with isolated device & src, plus ISO-8601 + Chinese sleep stage + single-dict sample
         r_h = await cli.post("/v1/health", headers=hs_hdr, json={{
             "device": "spoofed",
             "samples": [{{"kind": "spo2", "t": 1766620800000, "v": 98.0, "src": "evil"}}],
@@ -1953,6 +1953,23 @@ async def main():
         assert r_h.status == 200, await r_h.text()
         h_row = ys.db.execute("select device, src, v from health where kind='spo2'").fetchone()
         assert h_row == (f"shortcut_{{dev_id}}", f"ios_shortcut_{{dev_id}}", 98.0), h_row
+
+        r_iso_hr = await cli.post("/v1/hr", headers=hs_hdr, json={{
+            "samples": {{"kind": "hrv", "t": "2026-12-25T08:30:00+08:00", "v": "48.5"}},
+        }})
+        assert r_iso_hr.status == 200, await r_iso_hr.text()
+        r_sleep_zh = await cli.post("/v1/health", headers=hs_hdr, json={{
+            "samples": [{{"kind": "sleep", "t": "2026-12-25T01:00:00+08:00", "end": "2026-12-25T02:15:00+08:00", "v": "深度睡眠"}}],
+        }})
+        assert r_sleep_zh.status == 200, await r_sleep_zh.text()
+        sl_row = ys.db.execute("select v from health where kind='sleep'").fetchone()
+        assert sl_row == (4.0,), sl_row
+        r_spo2_frac = await cli.post("/v1/health", headers=hs_hdr, json={{
+            "samples": [{{"kind": "spo2", "t": "2026-12-25T03:00:00+08:00", "v": 0.985}}],
+        }})
+        assert r_spo2_frac.status == 200, await r_spo2_frac.text()
+        sp_row = ys.db.execute("select v from health where kind='spo2' order by t_ms desc limit 1").fetchone()
+        assert sp_row == (98.5,), sp_row
 
         # 4. Out-of-range HR, invalid sleep/workout schemas, & oversized body rejected
         r_bad = await cli.post("/v1/hr", headers=hs_hdr, json={{"samples": [{{"kind": "hr", "t": 1766620800000, "v": 999.0}}]}})
