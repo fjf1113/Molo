@@ -24,6 +24,8 @@
 
 <br>
 
+<a href="https://fjf1113.github.io/Molo/"><img src="docs/media/manual-button.png" alt="在线使用手册 · 三分钟了解 Molo" width="314"></a>
+
 [界面一览](#screenshots) · [本地与同步](#sync) · [核心能力](#features) · [架构与硬件](#architecture) · [快速上手](#quickstart) · [致谢与许可](#credits)
 
 <table>
