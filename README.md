@@ -28,19 +28,19 @@
 
 <table>
   <tr>
-    <td align="center" width="33.3%">
+    <td align="center" valign="top" width="33.3%">
       <a href="hardware/3ways_petg/renders/mode1_lanyard.jpg">
         <img src="hardware/3ways_petg/renders/mode1_lanyard.jpg" width="100%" alt="Molo 颈挂形态">
       </a><br>
       <sub><b>01 · 颈挂</b> — 通勤全天无感佩戴</sub>
     </td>
-    <td align="center" width="33.3%">
+    <td align="center" valign="top" width="33.3%">
       <a href="hardware/3ways_petg/renders/mode2_magnetic.jpg">
         <img src="hardware/3ways_petg/renders/mode2_magnetic.jpg" width="100%" alt="Molo 磁吸形态">
       </a><br>
       <sub><b>02 · 磁吸</b> — 秒吸衣领、桌面与工牌</sub>
     </td>
-    <td align="center" width="33.3%">
+    <td align="center" valign="top" width="33.3%">
       <a href="hardware/3ways_petg/renders/mode3_clip.jpg">
         <img src="hardware/3ways_petg/renders/mode3_clip.jpg" width="100%" alt="Molo 领夹形态">
       </a><br>
@@ -64,38 +64,38 @@
 
 <table>
   <tr>
-    <td align="center" width="25%">
-      <a href="docs/media/screenshots/app-marks-light.jpg">
+    <td align="center" valign="top" width="25%">
+      <a href="docs/media/screenshots/app-marks-light.png">
         <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-marks-dark.jpg">
-          <img src="docs/media/screenshots/app-marks-light.jpg" width="100%" alt="Molo 自定义场景标记与上下文">
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-marks-dark.png">
+          <img src="docs/media/screenshots/app-marks-light.png" width="100%" alt="Molo 自定义场景标记与上下文">
         </picture>
       </a><br>
       <sub><b>01 · 场景标记与上下文</b><br>补充背景 · 让复盘更懂此刻</sub>
     </td>
-    <td align="center" width="25%">
-      <a href="docs/media/screenshots/app-review-light.jpg">
+    <td align="center" valign="top" width="25%">
+      <a href="docs/media/screenshots/app-review-light.png">
         <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-review-dark.jpg">
-          <img src="docs/media/screenshots/app-review-light.jpg" width="100%" alt="Molo 双视角深度复盘">
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-review-dark.png">
+          <img src="docs/media/screenshots/app-review-light.png" width="100%" alt="Molo 双视角深度复盘">
         </picture>
       </a><br>
       <sub><b>02 · 双视角深度复盘</b><br>盲点洞察 · 高情商替代表达</sub>
     </td>
-    <td align="center" width="25%">
-      <a href="docs/media/screenshots/app-todos-light.jpg">
+    <td align="center" valign="top" width="25%">
+      <a href="docs/media/screenshots/app-todos-light.png">
         <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-todos-dark.jpg">
-          <img src="docs/media/screenshots/app-todos-light.jpg" width="100%" alt="Molo 待办与提醒衔接">
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-todos-dark.png">
+          <img src="docs/media/screenshots/app-todos-light.png" width="100%" alt="Molo 待办与提醒衔接">
         </picture>
       </a><br>
       <sub><b>03 · 待办与原话溯源</b><br>明确指令直入系统提醒</sub>
     </td>
-    <td align="center" width="25%">
-      <a href="docs/media/screenshots/app-playbook-light.jpg">
+    <td align="center" valign="top" width="25%">
+      <a href="docs/media/screenshots/app-playbook-light.png">
         <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-playbook-dark.jpg">
-          <img src="docs/media/screenshots/app-playbook-light.jpg" width="100%" alt="Molo 个人经验库精炼">
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-playbook-dark.png">
+          <img src="docs/media/screenshots/app-playbook-light.png" width="100%" alt="Molo 个人经验库精炼">
         </picture>
       </a><br>
       <sub><b>04 · 个人经验库精炼</b><br>AI 合并去重 · 印证次数沉淀</sub>
@@ -108,38 +108,38 @@
 <br>
 <table>
   <tr>
-    <td align="center" width="25%">
-      <a href="docs/media/screenshots/app-device-light.jpg">
+    <td align="center" valign="top" width="25%">
+      <a href="docs/media/screenshots/app-device-light.png">
         <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-device-dark.jpg">
-          <img src="docs/media/screenshots/app-device-light.jpg" width="100%" alt="Molo 3D 吊坠与一键打点">
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-device-dark.png">
+          <img src="docs/media/screenshots/app-device-light.png" width="100%" alt="Molo 3D 吊坠与一键打点">
         </picture>
       </a><br>
       <sub><b>3D 吊坠与一键打点</b><br>支持自定义设备名与三形态切换</sub>
     </td>
-    <td align="center" width="25%">
-      <a href="docs/media/screenshots/app-timeline-light.jpg">
+    <td align="center" valign="top" width="25%">
+      <a href="docs/media/screenshots/app-timeline-light.png">
         <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-timeline-dark.jpg">
-          <img src="docs/media/screenshots/app-timeline-light.jpg" width="100%" alt="Molo 叙事时间流">
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-timeline-dark.png">
+          <img src="docs/media/screenshots/app-timeline-light.png" width="100%" alt="Molo 叙事时间流">
         </picture>
       </a><br>
       <sub><b>叙事时间流</b><br>睡眠节律与全天对话一目了然</sub>
     </td>
-    <td align="center" width="25%">
-      <a href="docs/media/screenshots/app-inbox-light.jpg">
+    <td align="center" valign="top" width="25%">
+      <a href="docs/media/screenshots/app-inbox-light.png">
         <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-inbox-dark.jpg">
-          <img src="docs/media/screenshots/app-inbox-light.jpg" width="100%" alt="Molo 待审批经验收件箱">
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-inbox-dark.png">
+          <img src="docs/media/screenshots/app-inbox-light.png" width="100%" alt="Molo 待审批经验收件箱">
         </picture>
       </a><br>
       <sub><b>经验审批收件箱</b><br>敏感关系卡片先审后入库</sub>
     </td>
-    <td align="center" width="25%">
-      <a href="docs/media/screenshots/app-explode-light.jpg">
+    <td align="center" valign="top" width="25%">
+      <a href="docs/media/screenshots/app-explode-light.png">
         <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-explode-dark.jpg">
-          <img src="docs/media/screenshots/app-explode-light.jpg" width="100%" alt="Molo App 内 3D 透视拆解">
+          <source media="(prefers-color-scheme: dark)" srcset="docs/media/screenshots/app-explode-dark.png">
+          <img src="docs/media/screenshots/app-explode-light.png" width="100%" alt="Molo App 内 3D 透视拆解">
         </picture>
       </a><br>
       <sub><b>App 内 3D 透视拆解</b><br>实时查看电池与模块化结构</sub>
