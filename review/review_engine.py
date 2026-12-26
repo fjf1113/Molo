@@ -1403,6 +1403,184 @@ def _upsert_playbook_cards_in_tx(
     return sorted(touched_cats)
 
 
+_BACKGROUND_MARK_TAGS = frozenset({
+    "business_trip", "vacation", "overtime", "travel", "entertainment",
+})
+
+
+def _is_promoted_scene_mark(mk: dict[str, Any]) -> bool:
+    if not isinstance(mk, dict) or mk.get("exclude_from_review"):
+        return False
+    if str(mk.get("tag") or "").strip() in _BACKGROUND_MARK_TAGS:
+        return False
+    s_ms, e_ms = mk.get("start_ms"), mk.get("end_ms")
+    if s_ms is None or e_ms is None:
+        return False
+    try:
+        dur = int(e_ms) - int(s_ms)
+    except (TypeError, ValueError):
+        return False
+    return 60_000 <= dur < 20 * 3600_000
+
+
+def select_stage_scene_candidates(
+    day_data: dict[str, Any],
+    day_marks: list[dict[str, Any]],
+    writable_all: list[dict[str, Any]],
+    *,
+    max_cards: int = 6,
+) -> list[dict[str, Any]]:
+    """挑选本阶段需要产出「今日」场景卡片的候选分段：
+    1) 用户手动标记的活动区间（非出差/休假/加班/过滤、非全天）100% 优先；
+    2) 其余高对话量/高压力重点段按权重补齐至 max_cards（静默/无话段不强行编造摘要）。
+    """
+    if not writable_all:
+        return []
+    raw_scenes = list(day_data.get("scenes") or [])
+    raw_items: list[dict[str, Any]] = []
+    by_mark_id: dict[str, dict[str, Any]] = {}
+    for sc in raw_scenes:
+        if not isinstance(sc, dict):
+            continue
+        try:
+            sa, sb = int(sc["a"]), int(sc["b"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if sb <= sa:
+            continue
+        mid = str(sc.get("mark_id") or "").strip()
+        s_name = str(sc.get("scene") or sc.get("place") or sc.get("title") or "对话").strip()
+        v5 = sc.get("v5") if isinstance(sc.get("v5"), dict) else {}
+        stress = v5.get("stress") if isinstance(v5.get("stress"), (int, float)) else None
+        if mid and mid in by_mark_id:
+            prev = by_mark_id[mid]
+            prev["a_ms"] = min(prev["a_ms"], sa)
+            prev["b_ms"] = max(prev["b_ms"], sb)
+            if stress is not None:
+                prev["stress"] = max(prev["stress"] or 0, int(stress))
+            continue
+        item = {
+            "a_ms": sa, "b_ms": sb, "mark_id": mid,
+            "mark_tag": str(sc.get("mark_tag") or "").strip(),
+            "mark_title": str(sc.get("mark_title") or "").strip(),
+            "mark_note": str(sc.get("mark_note") or "").strip(),
+            "scene_name": s_name, "stress": int(stress) if stress is not None else None,
+        }
+        if mid:
+            by_mark_id[mid] = item
+        raw_items.append(item)
+    # 兜底：单测或离线场景数据尚未含 mark_id 时，直接从 day_marks 补齐活动区间
+    for mk in day_marks:
+        if not _is_promoted_scene_mark(mk):
+            continue
+        mid = str(mk.get("mark_id") or "").strip()
+        if mid and mid in by_mark_id:
+            continue
+        item = {
+            "a_ms": int(mk["start_ms"]), "b_ms": int(mk["end_ms"]), "mark_id": mid,
+            "mark_tag": str(mk.get("tag") or "").strip(),
+            "mark_title": str(mk.get("title") or "").strip(),
+            "mark_note": str(mk.get("note") or "").strip(),
+            "scene_name": str(mk.get("tag") or "标记"), "stress": None,
+        }
+        if mid:
+            by_mark_id[mid] = item
+        raw_items.append(item)
+
+    marked_cands: list[dict[str, Any]] = []
+    other_cands: list[dict[str, Any]] = []
+    for item in raw_items:
+        sa, sb = item["a_ms"], item["b_ms"]
+        in_u = [u for u in writable_all if sa <= int(u["start_ms"]) < sb]
+        n_utt = len(in_u)
+        n_chars = sum(len(str(u.get("text") or "").strip()) for u in in_u)
+        item["utt_count"] = n_utt
+        item["total_chars"] = n_chars
+        if item["mark_id"]:
+            if n_utt >= 2 and n_chars >= 20:
+                marked_cands.append(item)
+        else:
+            sname = item["scene_name"]
+            if any(k in sname for k in ("睡", "路上")):
+                continue
+            if n_utt >= 6 and n_chars >= 120:
+                other_cands.append(item)
+
+    hard_mark_cap = max(max_cards, 16)
+    if len(marked_cands) > hard_mark_cap:
+        marked_cands.sort(key=lambda x: (x["utt_count"], x["total_chars"]), reverse=True)
+        marked_cands = marked_cands[:hard_mark_cap]
+    other_cands.sort(
+        key=lambda x: (x["utt_count"] + (40 if (x.get("stress") or 0) >= 45 else 0), x["total_chars"]),
+        reverse=True,
+    )
+    remain = max(0, max_cards - len(marked_cands))
+    picked = [*marked_cands, *other_cands[:remain]]
+    picked.sort(key=lambda x: x["a_ms"])
+    for idx, p in enumerate(picked, start=1):
+        p["scene_id"] = f"s{idx}"
+    return picked
+
+
+def _build_scene_card_records(
+    raw_cards: Any,
+    candidates: list[dict[str, Any]],
+    writable_all: list[dict[str, Any]],
+    *,
+    stage: str,
+    source_origin: str,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_cards, list) or not candidates:
+        return []
+    cand_by_id = {str(c.get("scene_id") or ""): c for c in candidates if c.get("scene_id")}
+    records: list[dict[str, Any]] = []
+    for rc in raw_cards:
+        if not isinstance(rc, dict):
+            continue
+        sid = str(rc.get("scene_id") or "").strip()
+        cand = cand_by_id.get(sid)
+        if not cand:
+            continue
+        title = str(rc.get("title") or "").strip()[:40]
+        gist = str(rc.get("gist") or "").strip()[:300]
+        quote_text = str(rc.get("quote") or "").strip()[:120]
+        quote_who = str(rc.get("quote_who") or "").strip()[:24]
+        good = str(rc.get("good") or "").strip()[:120]
+        improve = str(rc.get("improve") or "").strip()[:120]
+        if not (title or gist or quote_text or good or improve):
+            continue
+        sa, sb = int(cand["a_ms"]), int(cand["b_ms"])
+        q_t_ms: Optional[int] = None
+        if quote_text:
+            probe = quote_text[:18]
+            for u in writable_all:
+                st = int(u["start_ms"])
+                if st < sa - 60_000 or st > sb + 60_000:
+                    continue
+                ut = str(u.get("text") or "")
+                if probe and probe in ut:
+                    q_t_ms = st
+                    if not quote_who:
+                        quote_who = "我" if u.get("who") == "me" else "别人"
+                    break
+        records.append({
+            "a_ms": sa,
+            "b_ms": sb,
+            "mark_id": str(cand.get("mark_id") or ""),
+            "stage": stage,
+            "scene_name": str(cand.get("scene_name") or ""),
+            "title": title or str(cand.get("mark_title") or cand.get("scene_name") or "")[:40],
+            "gist": gist,
+            "quote_text": quote_text,
+            "quote_who": quote_who or "我",
+            "quote_t_ms": q_t_ms,
+            "good": good,
+            "improve": improve,
+            "source_origin": source_origin,
+        })
+    return records
+
+
 def _commit_primary_stage_result(
     store: MoloStateStore,
     *,
@@ -1418,6 +1596,7 @@ def _commit_primary_stage_result(
     tail_confidence: str,
     cfg: dict[str, Any],
     source_origin: str,
+    scene_candidates: Optional[list[dict[str, Any]]] = None,
     fence_token: int = 0,
     lease_owner: str = "",
 ) -> dict[str, Any]:
@@ -1648,6 +1827,17 @@ def _commit_primary_stage_result(
             conn, date_str, primary_data.get("playbook_cards") or [],
             writable_by_key, str(primary_data.get("_model") or "codex"), ts,
         )
+
+        # 4B. Scene cards for Today timeline & detail view (piggybacked, 0 extra quota)
+        sc_records = _build_scene_card_records(
+            primary_data.get("scene_cards"),
+            scene_candidates or [],
+            writable_all,
+            stage=stage,
+            source_origin=source_origin,
+        )
+        if sc_records:
+            store.upsert_scene_cards_in_tx(conn, date_str, sc_records, ts=ts)
 
         # 5. P1-08: If evening ran with unverified pre-cutoff life utterances, persist them for correction_delta!
         if deferred_unverified_utts:
@@ -2865,6 +3055,11 @@ def run_stage_pipeline(
 
     tz_off = int(cfg.get("timezone_offset_hours", 8))
     user_context_prefix = molo_llm.format_user_context_prefix(day_marks, speaker_personas, tz_offset_hours=tz_off)
+    scene_candidates = (
+        select_stage_scene_candidates(day_data, day_marks, [*writable_utts, *work_supp_utts], max_cards=6)
+        if stage in ("work_base", "evening_base")
+        else []
+    )
 
     # 4. Primary LLM (Codex with automatic Gemini failover when enabled) outside DB locks
     llm_res = molo_llm.run_primary_stage_codex(
@@ -2873,6 +3068,7 @@ def run_stage_pipeline(
         context_utts=context_utts, active_todos_hint=active_todos_hint,
         cfg=cfg, quota_day_key=quota_day_key,
         user_context_prefix=user_context_prefix,
+        scene_candidates=scene_candidates,
         fence_token=fence_token, lease_owner=lease_owner,
         force_mock=force_mock_llm, runner_fn=llm_runner_fn,
     )
@@ -2904,6 +3100,7 @@ def run_stage_pipeline(
         input_fingerprint=stage_fp, writable_utts=writable_utts, work_supp_utts=work_supp_utts,
         all_day_utts=utts, deferred_unverified_utts=deferred_unverified,
         tail_confidence=tail_confidence, cfg=cfg, source_origin=source_origin,
+        scene_candidates=scene_candidates,
         fence_token=fence_token, lease_owner=lease_owner,
     )
     if not commit_res.get("ok"):
@@ -3940,6 +4137,61 @@ def create_manual_playbook_card(
     }
 
 
+def backfill_scene_cards_for_day(
+    *,
+    store: MoloStateStore,
+    date_str: str,
+    cfg: dict[str, Any],
+    day_data: dict[str, Any],
+    track_points: list[dict[str, Any]],
+    force_mock_llm: bool = False,
+    max_cards: int = 8,
+    llm_runner_fn: Optional[Callable[[list[str], str, bool, int, dict[str, str]], tuple[int, str, str]]] = None,
+) -> dict[str, Any]:
+    """为已完成历史复盘的一天补生成重点场景卡片，不改动待办与日报正文。"""
+    tz = tz_from_cfg(cfg)
+    tz_off = int(cfg.get("timezone_offset_hours", 8))
+    quota_day_key = dt.datetime.now(tz).date().isoformat()
+    day_marks = store.list_context_marks(date_str)
+    speaker_personas = store.list_speaker_personas()
+    ex_ranges = [
+        (int(m["start_ms"]), int(m["end_ms"] if m.get("end_ms") else int(m["start_ms"]) + 900_000))
+        for m in day_marks
+        if m.get("exclude_from_review")
+    ]
+    all_utts = normalize_day_utterances(date_str, day_data, track_points, [], cfg, work_cutoff_ms=None)
+    clean_utts = [
+        u for u in all_utts
+        if not any(int(u["start_ms"]) < eb and int(u["end_ms"]) > ea for ea, eb in ex_ranges)
+    ]
+    cands = select_stage_scene_candidates(day_data, day_marks, clean_utts, max_cards=max_cards)
+    if not cands:
+        return {"ok": True, "date": date_str, "written": 0, "candidates": 0}
+    scene_transcripts: dict[str, str] = {}
+    for c in cands:
+        sa, sb = int(c["a_ms"]), int(c["b_ms"])
+        lines = [
+            f"[{u.get('time_str','')}|{'我' if u.get('who')=='me' else '别人'}] {u.get('text','')}"
+            for u in clean_utts
+            if sa <= int(u["start_ms"]) < sb
+        ]
+        scene_transcripts[c["scene_id"]] = "\n".join(lines)
+    user_context_prefix = molo_llm.format_user_context_prefix(day_marks, speaker_personas, tz_offset_hours=tz_off)
+    res = molo_llm.run_scene_cards_backfill_codex(
+        store=store, date_str=date_str, candidates=cands, scene_transcripts=scene_transcripts,
+        cfg=cfg, quota_day_key=quota_day_key, user_context_prefix=user_context_prefix,
+        force_mock=force_mock_llm, runner_fn=llm_runner_fn,
+    )
+    if not res.get("ok"):
+        return {"ok": False, "date": date_str, "status": res.get("status"), "reason": res.get("reason")}
+    recs = _build_scene_card_records(
+        res.get("cards") or [], cands, clean_utts,
+        stage="scene_backfill", source_origin=str(res.get("_provider") or "codex-cli"),
+    )
+    written = store.upsert_scene_cards(date_str, recs)
+    return {"ok": True, "date": date_str, "candidates": len(cands), "written": written, "cards": recs}
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Molo Phase 1B/1C 两段式双模型复盘与 07:30 Apple 提醒引擎")
     parser.add_argument("--config", help="配置文件路径（默认 scripts/config.json）")
@@ -3947,6 +4199,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--stage", default="both", choices=("both", "work_base", "evening_base", "late_delta", "correction_delta"))
     parser.add_argument("--period", choices=("weekly", "monthly", "yearly", "custom"), help="生成周报、月报、年报或自定义区间专项复盘")
     parser.add_argument("--distill-playbook", choices=("work", "social", "relationship"), help="AI 精炼合并指定分类经验库")
+    parser.add_argument("--backfill-scene-cards", action="store_true", help="为指定日期补生成今日时间轴重点场景卡片")
     parser.add_argument("--add-playbook", action="store_true", help="直接新增一条受保护核心经验准则到经验库")
     parser.add_argument("--category", default="work", choices=("work", "social", "relationship"), help="经验分类（仅 --add-playbook）")
     parser.add_argument("--title", default="", help="经验标题（选填，仅 --add-playbook）")
@@ -4005,6 +4258,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = distill_playbook_category(
             store=store, cfg=cfg, output_dir=output_dir,
             category=args.distill_playbook, dry_run=effective_dry, force_mock_llm=bool(args.mock_llm or args.mock_file),
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.backfill_scene_cards:
+        d_str = args.date or dt.datetime.now(tz).date().isoformat()
+        store_dir = (state_dir / "dry_run") if effective_dry else state_dir
+        store = MoloStateStore(store_dir)
+        day_data = fetch_yuyin_json(cfg, f"/v1/day?date={urllib.parse.quote(d_str)}")
+        try:
+            track_points = (fetch_yuyin_json(cfg, f"/v1/track?date={urllib.parse.quote(d_str)}") or {}).get("points") or []
+        except Exception:
+            track_points = []
+        res = backfill_scene_cards_for_day(
+            store=store, date_str=d_str, cfg=cfg, day_data=day_data, track_points=track_points,
+            force_mock_llm=bool(args.mock_llm or args.mock_file),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1

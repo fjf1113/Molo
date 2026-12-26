@@ -29,8 +29,8 @@ targets:
       path: Molo/Info.plist
       properties:
         CFBundleDisplayName: Molo
-        CFBundleShortVersionString: "1.2.2"
-        CFBundleVersion: "122"
+        CFBundleShortVersionString: "1.2.3"
+        CFBundleVersion: "123"
         UILaunchScreen: {}
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)

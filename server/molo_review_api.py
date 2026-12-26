@@ -12,13 +12,16 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import datetime as dt
+import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -34,6 +37,108 @@ ALLOWED_TAGS = frozenset({
     "relationship", "social", "workout", "vacation",
     "idea", "entertainment", "travel", "custom",
 })
+BACKGROUND_MARK_TAGS = frozenset({
+    "business_trip", "vacation", "overtime", "travel", "entertainment",
+})
+MARK_TAG_SCENE_LABELS = {
+    "meeting": "开会 / 评审",
+    "one_on_one": "1对1 沟通 / 汇报",
+    "relationship": "亲密关系 / 深聊",
+    "social": "社交 / 饭局",
+    "workout": "健身 / 运动",
+    "idea": "灵感 / 备忘",
+    "custom": "自定义标记",
+}
+
+
+def mark_tag_scene_label(raw_tag: Any) -> str:
+    tag = str(raw_tag or "").strip()
+    if tag.startswith("custom:"):
+        name = tag[7:].strip()
+        return name or "自定义标记"
+    return MARK_TAG_SCENE_LABELS.get(tag, tag or "标记")
+
+
+def is_promoted_scene_mark(mk: dict[str, Any]) -> bool:
+    """只有具体时间段内的活动类标记（非出差/休假/加班/过滤、非全天、非未填结束时间的快捷打点）才会切分时间轴并成为独立场景。"""
+    if not isinstance(mk, dict):
+        return False
+    if mk.get("exclude_from_review"):
+        return False
+    tag = str(mk.get("tag") or "").strip()
+    if tag in BACKGROUND_MARK_TAGS:
+        return False
+    start_ms = mk.get("start_ms")
+    end_ms = mk.get("end_ms")
+    if start_ms is None or end_ms is None:
+        return False
+    try:
+        dur_ms = int(end_ms) - int(start_ms)
+    except (TypeError, ValueError):
+        return False
+    return 60_000 <= dur_ms < 20 * 3600_000
+
+
+def read_day_scene_extras(date_str: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """只读短连接查询 molo_state.db 中当天的活动区间标记与 AI 场景精炼卡；若状态库不存在则安静返回空。"""
+    if not _validate_date(date_str):
+        return [], [], ""
+    try:
+        _, state_dir, _ = _resolve_paths_and_cfg()
+    except Exception:
+        return [], [], ""
+    db_path = state_dir / "molo_state.db"
+    if not db_path.exists():
+        return [], [], ""
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        db_uri = f"file:{urllib.parse.quote(str(db_path), safe='/:')}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
+        conn.execute("pragma query_only=ON")
+        conn.execute("pragma busy_timeout=300")
+        conn.row_factory = sqlite3.Row
+        promoted: list[dict[str, Any]] = []
+        rev_parts: list[str] = []
+        try:
+            mrows = conn.execute(
+                "select mark_id, date, start_ms, end_ms, tag, location, title, note, exclude_from_review, updated_ms "
+                "from context_marks where date=? order by start_ms asc, created_ms asc",
+                (date_str,),
+            ).fetchall()
+            for r in mrows:
+                mk = dict(r)
+                rev_parts.append(
+                    f"m:{mk['mark_id']}:{mk['start_ms']}:{mk.get('end_ms')}:{mk['tag']}:{mk.get('location','')}:{mk.get('title','')}:{mk.get('note','')}:{mk.get('exclude_from_review',0)}:{mk.get('updated_ms',0)}"
+                )
+                if is_promoted_scene_mark(mk):
+                    mk["scene_label"] = mark_tag_scene_label(mk["tag"])
+                    promoted.append(mk)
+        except sqlite3.OperationalError:
+            pass
+        cards: list[dict[str, Any]] = []
+        try:
+            crows = conn.execute(
+                "select card_key, date, a_ms, b_ms, mark_id, stage, scene_name, title, gist, "
+                "quote_text, quote_who, quote_t_ms, good, improve, source_origin, updated_ms "
+                "from scene_cards where date=? order by a_ms asc, updated_ms desc",
+                (date_str,),
+            ).fetchall()
+            for r in crows:
+                c = dict(r)
+                cards.append(c)
+                rev_parts.append(f"c:{c['card_key']}:{c.get('updated_ms',0)}")
+        except sqlite3.OperationalError:
+            pass
+        rev_tok = hashlib.sha1("|".join(rev_parts).encode("utf-8")).hexdigest()[:12] if rev_parts else ""
+        return promoted, cards, rev_tok
+    except Exception:
+        return [], [], ""
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _normalize_mark_tag(raw: Any) -> Optional[str]:

@@ -2086,6 +2086,145 @@ class Phase1CTests(unittest.TestCase):
             self.assertTrue(md_path.exists())
             self.assertIn("伴侣烦躁时先共情30秒再讨论解决办法", md_path.read_text(encoding="utf-8"))
 
+    def test_19_mark_driven_scenes_and_piggybacked_scene_cards(self):
+        """v1.1.8: Promoted activity marks vs background tags, scene candidate selection, piggybacked scene_cards & server enrichment."""
+        import molo_review_api as api_mod
+
+        # 1. Background / all-day / excluded / quick-pin marks MUST NOT slice timeline; activity range marks MUST
+        t0 = 1798182000000  # 2026-12-25 15:00 +08:00
+        self.assertTrue(api_mod.is_promoted_scene_mark({
+            "mark_id": "m1", "start_ms": t0, "end_ms": t0 + 3600_000,
+            "tag": "meeting", "exclude_from_review": 0,
+        }))
+        self.assertTrue(api_mod.is_promoted_scene_mark({
+            "mark_id": "m2", "start_ms": t0, "end_ms": t0 + 2700_000,
+            "tag": "custom:客户评审", "exclude_from_review": 0,
+        }))
+        self.assertFalse(api_mod.is_promoted_scene_mark({
+            "mark_id": "m3", "start_ms": t0, "end_ms": t0 + 3600_000,
+            "tag": "business_trip", "exclude_from_review": 0,
+        }))
+        self.assertFalse(api_mod.is_promoted_scene_mark({
+            "mark_id": "m4", "start_ms": t0, "end_ms": t0 + 3600_000,
+            "tag": "vacation", "exclude_from_review": 0,
+        }))
+        self.assertFalse(api_mod.is_promoted_scene_mark({
+            "mark_id": "m5", "start_ms": t0, "end_ms": t0 + 3600_000,
+            "tag": "overtime", "exclude_from_review": 0,
+        }))
+        self.assertFalse(api_mod.is_promoted_scene_mark({
+            "mark_id": "m6", "start_ms": t0, "end_ms": None,
+            "tag": "meeting", "exclude_from_review": 0,
+        }))
+        self.assertFalse(api_mod.is_promoted_scene_mark({
+            "mark_id": "m7", "start_ms": t0, "end_ms": t0 + 23 * 3600_000,
+            "tag": "meeting", "exclude_from_review": 0,
+        }))
+        self.assertFalse(api_mod.is_promoted_scene_mark({
+            "mark_id": "m8", "start_ms": t0, "end_ms": t0 + 3600_000,
+            "tag": "meeting", "exclude_from_review": 1,
+        }))
+        self.assertEqual(api_mod.mark_tag_scene_label("custom:项目复盘"), "项目复盘")
+
+        # 2. Candidate selection prioritizes marked scenes (with speech) + high-dialogue scenes, skips silent workout/sleep
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            out_dir = root / "output"
+            cfg = {
+                "timezone": "Asia/Shanghai",
+                "timezone_offset_hours": 8,
+                "llm": {"allow_paid_api_fallback": False},
+                "paths": {"icloud_mirror_dir": ""},
+                "reminders": {"apple_due_time": "07:30"},
+                "classification": {"voice_overrides": {"enabled": False}},
+            }
+            store = MoloStateStore(state_dir)
+            mk = store.upsert_context_mark(
+                mark_id="mk-meet-1", date_str="2026-12-25",
+                start_ms=t0, end_ms=t0 + 5400_000, tag="meeting", location="会议室",
+                title="电热合金质量异议会议", note="半导体客户汇报", exclude_from_review=False, source="ios",
+            )
+            mk_gym = store.upsert_context_mark(
+                mark_id="mk-gym-1", date_str="2026-12-25",
+                start_ms=t0 + 7200_000, end_ms=t0 + 9900_000, tag="workout", location="健身房",
+                title="力量训练", note="", exclude_from_review=False, source="ios",
+            )
+            utts = [
+                {"source_key": "u1", "start_ms": t0 + 60_000, "end_ms": t0 + 70_000, "who": "me", "text": "这个批次丝材表面异常我们做了电镜能谱分析，先看成分对比。", "time_str": "15:01", "content_hash": "h1", "category": "work", "bucket": "work"},
+                {"source_key": "u2", "start_ms": t0 + 180_000, "end_ms": t0 + 190_000, "who": "other", "text": "客户最关心的是什么时候能给出复测结论和预防措施。", "time_str": "15:03", "content_hash": "h2", "category": "work", "bucket": "work"},
+            ]
+            # Add a non-marked office scene with 6 utterances
+            t_office = t0 - 3600_000
+            for idx in range(6):
+                utts.append({
+                    "source_key": f"uo{idx}", "start_ms": t_office + idx * 60_000, "end_ms": t_office + idx * 60_000 + 10_000,
+                    "who": "me" if idx % 2 == 0 else "other",
+                    "text": f"办公室里对齐实验进度和排期细节，确认第 {idx + 1} 项验证材料准备完毕。",
+                    "time_str": f"14:0{idx}", "content_hash": f"ho{idx}", "category": "work", "bucket": "work",
+                })
+            day_data = {
+                "date": "2026-12-25",
+                "scenes": [
+                    {"a": t_office, "b": t_office + 1800_000, "scene": "办公室", "place": "办公室", "v5": {"stress": 55}},
+                    {"a": t0, "b": t0 + 5400_000, "scene": "开会 / 评审", "place": "会议室", "mark_id": mk["mark_id"], "mark_tag": "meeting", "mark_title": mk["title"], "mark_note": mk["note"], "v5": {"stress": 72}},
+                    {"a": mk_gym["start_ms"], "b": mk_gym["end_ms"], "scene": "健身 / 运动", "place": "健身房", "mark_id": mk_gym["mark_id"], "mark_tag": "workout", "mark_title": "力量训练"},
+                ],
+            }
+            cands = re_mod.select_stage_scene_candidates(day_data, [mk, mk_gym], utts, max_cards=6)
+            self.assertEqual(len(cands), 2)  # meeting + office; silent workout excluded from AI speech summary
+            self.assertEqual({c["mark_id"] for c in cands}, {"", mk["mark_id"]})
+
+            # 3. Mock primary stage produces & atomically stores scene_cards in molo_state.db
+            llm_res = molo_llm.run_primary_stage_codex(
+                store=store, date_str="2026-12-25", stage="work_base",
+                writable_utts=utts, work_supp_utts=[], context_utts=[], active_todos_hint=[],
+                cfg=cfg, quota_day_key="2026-12-25", scene_candidates=cands, force_mock=True,
+            )
+            self.assertTrue(llm_res["ok"])
+            self.assertEqual(len(llm_res["data"].get("scene_cards") or []), 2)
+
+            commit = re_mod._commit_primary_stage_result(
+                store, date_str="2026-12-25", stage="work_base",
+                primary_data=llm_res["data"], primary_hash="ph1", input_fingerprint="fp1",
+                writable_utts=utts, work_supp_utts=[], all_day_utts=utts, deferred_unverified_utts=[],
+                tail_confidence="final", cfg=cfg, source_origin="mock", scene_candidates=cands,
+            )
+            self.assertTrue(commit["ok"])
+            saved = store.list_scene_cards("2026-12-25")
+            self.assertEqual(len(saved), 2)
+            meet_card = next(c for c in saved if c["mark_id"] == mk["mark_id"])
+            self.assertEqual(meet_card["title"], "电热合金质量异议会议")
+            self.assertTrue(bool(meet_card["good"]))
+            self.assertTrue(bool(meet_card["improve"]))
+
+            # Deleting mark also cleans up its scene_card
+            self.assertTrue(store.delete_context_mark(mk["mark_id"]))
+            remaining = store.list_scene_cards("2026-12-25")
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual(remaining[0]["mark_id"], "")
+
+            # 4. High mark count (30 marks) MUST stay within single_pass_max_bytes in backfill (Codex regression)
+            many_marks = [
+                {"mark_id": f"m-{i}", "start_ms": t0 + i * 180_000, "end_ms": t0 + (i + 1) * 180_000,
+                 "tag": "meeting", "title": f"会议{i}", "note": "", "exclude_from_review": 0}
+                for i in range(30)
+            ]
+            many_utts = [
+                {"source_key": f"mu-{i}-{j}", "start_ms": t0 + i * 180_000 + j * 30_000,
+                 "end_ms": t0 + i * 180_000 + j * 30_000 + 5_000, "who": "me", "text": "讨论详情" * 300}
+                for i in range(30) for j in range(2)
+            ]
+            cands_many = re_mod.select_stage_scene_candidates({}, many_marks, many_utts, max_cards=8)
+            self.assertLessEqual(len(cands_many), 16)
+            bf = molo_llm.run_scene_cards_backfill_codex(
+                store=store, date_str="2026-12-25", candidates=cands_many,
+                scene_transcripts={c["scene_id"]: "长对话" * 2000 for c in cands_many},
+                cfg=cfg, quota_day_key="2026-12-25",
+                runner_fn=lambda *a: (0, '{"scene_cards":[]}', ""),
+            )
+            self.assertTrue(bf["ok"], bf)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
