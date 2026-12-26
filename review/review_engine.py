@@ -820,6 +820,9 @@ def sync_utterance_ledger(
 
         # Side-effect invalidation (invalidates active op_token too per P0-05!)
         for skey in [*modified, *deleted]:
+            # 补卡不属于 work/evening 阶段，来源变化时也必须同步失效。
+            start = prev_rows[skey]["start_ms"]
+            conn.execute("delete from scene_cards where date=? and a_ms<=? and b_ms>?", (date_str, start, start))
             c1 = conn.execute(
                 "update todos set status='stale', pending_op=null, op_token=null, op_claimed_ms=0, "
                 "version=version+1, updated_ms=? "
@@ -970,6 +973,10 @@ def compute_work_cutoff_candidate(
     return None
 
 
+def _reviewable(u: dict[str, Any]) -> bool:
+    return not u.get("hide") and not u.get("draft")
+
+
 def get_stage_utterances(
     stage: str,
     utts: list[dict[str, Any]],
@@ -985,7 +992,7 @@ def get_stage_utterances(
     未就绪区间的白天生活句返回于 deferred_unverified_utts 由调用方登记待补算。
     P1-05 FIX: correction_delta 按 (content_hash, category, bucket) 对比，同时捕获新增与原地修改！
     """
-    clean = [u for u in utts if not u["hide"] and not u["draft"]]
+    clean = [u for u in utts if _reviewable(u)]
 
     def _in_verified(u: dict[str, Any]) -> bool:
         if verified_from_ms is not None and u["start_ms"] < verified_from_ms:
@@ -1423,6 +1430,46 @@ def _is_promoted_scene_mark(mk: dict[str, Any]) -> bool:
     return 60_000 <= dur < 20 * 3600_000
 
 
+def _scene_ranges(day_data):
+    for sc in day_data.get("scenes") or []:
+        if not isinstance(sc, dict):
+            continue
+        try:
+            a, b = int(sc["a"]), int(sc["b"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if a < b:
+            yield sc, a, b
+
+
+def _excluded_spans(day_data, day_marks):
+    spans = [(a, b) for sc, a, b in _scene_ranges(day_data) if sc.get("private")]
+    for mark in day_marks:
+        if mark.get("exclude_from_review"):
+            a = int(mark["start_ms"])
+            spans.append((a, int(mark.get("end_ms") or a + 900_000)))
+    return spans
+
+
+def _overlaps_exclusion(u, spans):
+    a = int(u["start_ms"])
+    b = max(a + 1, int(u.get("end_ms") or a))
+    return any(a < y and b > x for x, y in spans)
+
+
+def _subtract_spans(a, b, cuts):
+    for x, y in sorted(cuts):
+        if x >= b:
+            break
+        if y <= a:
+            continue
+        if a < x:
+            yield a, x
+        a = y
+    if a < b:
+        yield a, b
+
+
 def select_stage_scene_candidates(
     day_data: dict[str, Any],
     day_marks: list[dict[str, Any]],
@@ -1436,62 +1483,76 @@ def select_stage_scene_candidates(
     """
     if not writable_all:
         return []
-    raw_scenes = list(day_data.get("scenes") or [])
-    raw_items: list[dict[str, Any]] = []
-    by_mark_id: dict[str, dict[str, Any]] = {}
-    for sc in raw_scenes:
-        if not isinstance(sc, dict):
-            continue
-        try:
-            sa, sb = int(sc["a"]), int(sc["b"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if sb <= sa:
-            continue
+    excluded = _excluded_spans(day_data, day_marks)
+    scenes = list(_scene_ranges(day_data))
+    raw_items = []
+    by_mark_id = {}
+    occupied = []
+    known_ids = set()
+    # 优先采用服务端已切好的标记片段。同一标记只发一项，所有取词都按 spans。
+    for sc, sa, sb in scenes:
         mid = str(sc.get("mark_id") or "").strip()
-        s_name = str(sc.get("scene") or sc.get("place") or sc.get("title") or "对话").strip()
-        v5 = sc.get("v5") if isinstance(sc.get("v5"), dict) else {}
-        stress = v5.get("stress") if isinstance(v5.get("stress"), (int, float)) else None
-        if mid and mid in by_mark_id:
-            prev = by_mark_id[mid]
-            prev["a_ms"] = min(prev["a_ms"], sa)
-            prev["b_ms"] = max(prev["b_ms"], sb)
-            if stress is not None:
-                prev["stress"] = max(prev["stress"] or 0, int(stress))
+        if sc.get("source") == "label" or sc.get("private") or mid:
+            occupied.append((sa, sb))
+        if not mid:
             continue
-        item = {
-            "a_ms": sa, "b_ms": sb, "mark_id": mid,
-            "mark_tag": str(sc.get("mark_tag") or "").strip(),
-            "mark_title": str(sc.get("mark_title") or "").strip(),
-            "mark_note": str(sc.get("mark_note") or "").strip(),
-            "scene_name": s_name, "stress": int(stress) if stress is not None else None,
-        }
-        if mid:
-            by_mark_id[mid] = item
-        raw_items.append(item)
-    # 兜底：单测或离线场景数据尚未含 mark_id 时，直接从 day_marks 补齐活动区间
-    for mk in day_marks:
-        if not _is_promoted_scene_mark(mk):
+        known_ids.add(mid)
+        if sc.get("private"):
             continue
+        spans = list(_subtract_spans(sa, sb, excluded))
+        if not spans:
+            continue
+        item = by_mark_id.setdefault(mid, {
+            "spans": [], "mark_id": mid, "mark_tag": sc.get("mark_tag") or "",
+            "mark_title": sc.get("mark_title") or "", "mark_note": sc.get("mark_note") or "",
+            "scene_name": sc.get("scene") or sc.get("place") or sc.get("title") or "对话",
+            "stress": None,
+        })
+        item["spans"].extend(spans)
+        stress = (sc.get("v5") or {}).get("stress") if isinstance(sc.get("v5"), dict) else None
+        if isinstance(stress, (int, float)):
+            item["stress"] = max(item["stress"] or 0, int(stress))
+
+    # readonly_agent 不带标记。与 scenes_of 一致，后台标签优先，短活动先占位。
+    marks = sorted((m for m in day_marks if _is_promoted_scene_mark(m)),
+                   key=lambda m: (int(m["end_ms"]) - int(m["start_ms"]), int(m["start_ms"])))
+    for mk in marks:
         mid = str(mk.get("mark_id") or "").strip()
-        if mid and mid in by_mark_id:
+        if not mid or mid in known_ids:
             continue
-        item = {
-            "a_ms": int(mk["start_ms"]), "b_ms": int(mk["end_ms"]), "mark_id": mid,
-            "mark_tag": str(mk.get("tag") or "").strip(),
-            "mark_title": str(mk.get("title") or "").strip(),
-            "mark_note": str(mk.get("note") or "").strip(),
-            "scene_name": str(mk.get("tag") or "标记"), "stress": None,
-        }
-        if mid:
-            by_mark_id[mid] = item
-        raw_items.append(item)
+        # 服务端先按标签/其他活动切分并丢弃不足一分钟的片段，再扣除仅复盘侧可见的排除区间。
+        visible = [(a, b) for a, b in _subtract_spans(int(mk["start_ms"]), int(mk["end_ms"]), occupied)
+                   if b - a >= 60_000]
+        occupied.extend(visible)
+        spans = [span for a, b in visible for span in _subtract_spans(a, b, excluded)]
+        if spans:
+            by_mark_id[mid] = {
+                "spans": spans, "mark_id": mid, "mark_tag": mk.get("tag") or "",
+                "mark_title": mk.get("title") or "", "mark_note": mk.get("note") or "",
+                "scene_name": molo_llm.format_tag_label(mk.get("tag")), "stress": None,
+            }
+
+    activity = [span for item in by_mark_id.values() for span in item["spans"]]
+    raw_items.extend(by_mark_id.values())
+    for sc, sa, sb in scenes:
+        if sc.get("private") or sc.get("mark_id"):
+            continue
+        v5 = sc.get("v5") if isinstance(sc.get("v5"), dict) else {}
+        stress = v5.get("stress")
+        for span in _subtract_spans(sa, sb, excluded + activity):
+            raw_items.append({
+                "spans": [span], "mark_id": "", "mark_tag": "", "mark_title": "", "mark_note": "",
+                "scene_name": str(sc.get("scene") or sc.get("place") or sc.get("title") or "对话"),
+                "stress": int(stress) if isinstance(stress, (int, float)) else None,
+            })
 
     marked_cands: list[dict[str, Any]] = []
     other_cands: list[dict[str, Any]] = []
     for item in raw_items:
-        sa, sb = item["a_ms"], item["b_ms"]
-        in_u = [u for u in writable_all if sa <= int(u["start_ms"]) < sb]
+        item["spans"].sort()
+        item["a_ms"] = item["spans"][0][0]
+        item["b_ms"] = max(b for _, b in item["spans"])
+        in_u = [u for u in writable_all if molo_llm.scene_contains_utterance(item, u)]
         n_utt = len(in_u)
         n_chars = sum(len(str(u.get("text") or "").strip()) for u in in_u)
         item["utt_count"] = n_utt
@@ -1543,42 +1604,49 @@ def _build_scene_card_records(
             continue
         title = str(rc.get("title") or "").strip()[:40]
         gist = str(rc.get("gist") or "").strip()[:300]
-        quote_text = str(rc.get("quote") or "").strip()[:120]
-        quote_who = str(rc.get("quote_who") or "").strip()[:24]
+        quote = str(rc.get("quote") or "").strip()
+        quote_text = quote_who = ""
         good = str(rc.get("good") or "").strip()[:120]
         improve = str(rc.get("improve") or "").strip()[:120]
-        if not (title or gist or quote_text or good or improve):
-            continue
         sa, sb = int(cand["a_ms"]), int(cand["b_ms"])
         q_t_ms: Optional[int] = None
-        if quote_text:
-            probe = quote_text[:18]
+        if quote:
             for u in writable_all:
-                st = int(u["start_ms"])
-                if st < sa - 60_000 or st > sb + 60_000:
-                    continue
-                ut = str(u.get("text") or "")
-                if probe and probe in ut:
-                    q_t_ms = st
-                    if not quote_who:
-                        quote_who = "我" if u.get("who") == "me" else "别人"
+                if molo_llm.scene_contains_utterance(cand, u) and quote in str(u.get("text") or ""):
+                    q_t_ms = int(u["start_ms"])
+                    quote_text = quote[:120]
+                    quote_who = molo_llm.utterance_speaker(u)[:24]
                     break
+        if not (title or gist or quote_text or good or improve):
+            continue
         records.append({
             "a_ms": sa,
             "b_ms": sb,
             "mark_id": str(cand.get("mark_id") or ""),
+            "spans": cand.get("spans") or [(sa, sb)],
             "stage": stage,
             "scene_name": str(cand.get("scene_name") or ""),
             "title": title or str(cand.get("mark_title") or cand.get("scene_name") or "")[:40],
             "gist": gist,
             "quote_text": quote_text,
-            "quote_who": quote_who or "我",
+            "quote_who": quote_who,
             "quote_t_ms": q_t_ms,
             "good": good,
             "improve": improve,
             "source_origin": source_origin,
         })
     return records
+
+
+def _supersede_changed_marks(conn, date_str, stage, ts):
+    key = f"{date_str}:{stage}"
+    conn.execute("update stage_runs set status='superseded', updated_ms=? where run_key=?", (ts, key))
+    conn.execute(
+        "insert into pending_stage_queue(queue_key,date,stage,reason,status,created_ms,updated_ms) "
+        "values(?,?,?,'marks_changed','pending',?,?) on conflict(queue_key) do update set "
+        "status='pending',reason=excluded.reason,updated_ms=excluded.updated_ms", (key, date_str, stage, ts, ts)
+    )
+    return {"ok": False, "date": date_str, "stage": stage, "status": "superseded", "reason": "marks_changed"}
 
 
 def _commit_primary_stage_result(
@@ -1596,6 +1664,7 @@ def _commit_primary_stage_result(
     tail_confidence: str,
     cfg: dict[str, Any],
     source_origin: str,
+    expected_marks: Optional[list[dict[str, Any]]] = None,
     scene_candidates: Optional[list[dict[str, Any]]] = None,
     fence_token: int = 0,
     lease_owner: str = "",
@@ -1607,6 +1676,9 @@ def _commit_primary_stage_result(
     sched = molo_reminders.resolve_reminder_schedule(cfg, target_date=tomorrow_date)
     due_time = sched["apple_due_time"]
 
+    # 原始模型场景字段只用于验证。日报、二次复盘和 API 不另存未经验证的副本。
+    primary_data = dict(primary_data)
+    raw_cards = primary_data.pop("scene_cards", None)
     writable_all = [*writable_utts, *work_supp_utts]
     writable_by_key = {u["source_key"]: u for u in writable_all}
     all_sorted = sorted(all_day_utts, key=lambda u: (u["start_ms"], u["end_ms"]))
@@ -1625,6 +1697,9 @@ def _commit_primary_stage_result(
     with store.write_tx() as conn:
         if fence_token > 0 and not store.assert_lease_in_tx(conn, "auto_review", lease_owner, fence_token, now=ts):
             return {"ok": False, "reason": "lease_fenced"}
+
+        if expected_marks is not None and store.day_marks_in_tx(conn, date_str) != expected_marks:
+            return _supersede_changed_marks(conn, date_str, stage, ts)
 
         # P1-05 & P1-06 FIX: Clear stale second_opinion whenever primary_hash changes, AND accumulate revision history!
         if stage == "correction_delta":
@@ -1696,15 +1771,20 @@ def _commit_primary_stage_result(
             )
         # P1-06 FIX: If ALL sources of an earlier stage have been deleted/hidden, mark that prior stage 'superseded_deleted'!
         if primary_data.get("deleted_source_keys"):
-            del_set = set(str(x) for x in (primary_data.get("deleted_source_keys") or []))
+            del_set = set(map(str, primary_data["deleted_source_keys"]))
+            del_set.update(r[0] for r in conn.execute(
+                "select source_key from stage_consumed_utterances where date=? and deleted=1", (date_str,)
+            ))
             for prev_sr in conn.execute(
-                "select run_key, covered_source_keys_json from stage_runs where date=? and stage!='correction_delta' and status='done'",
+                "select run_key, stage, covered_source_keys_json from stage_runs where date=? and stage!='correction_delta' and status='done'",
                 (date_str,),
             ).fetchall():
                 try:
                     prev_keys = set(json.loads(prev_sr["covered_source_keys_json"] or "[]"))
                 except ValueError:
                     prev_keys = set()
+                if prev_keys & del_set:
+                    store.delete_scene_cards_for_stage_in_tx(conn, date_str, prev_sr["stage"])
                 if prev_keys and prev_keys.issubset(del_set):
                     conn.execute(
                         "update stage_runs set status='superseded_deleted', updated_ms=? where run_key=?",
@@ -1829,8 +1909,9 @@ def _commit_primary_stage_result(
         )
 
         # 4B. Scene cards for Today timeline & detail view (piggybacked, 0 extra quota)
+        store.delete_scene_cards_for_stage_in_tx(conn, date_str, stage)
         sc_records = _build_scene_card_records(
-            primary_data.get("scene_cards"),
+            raw_cards,
             scene_candidates or [],
             writable_all,
             stage=stage,
@@ -2816,6 +2897,8 @@ def run_stage_pipeline(
     # P1-05 FIX: Read CUMULATIVE consumed utterances from stage_consumed_utterances (+ fallback stage_runs for compat)
     covered_hashes: dict[str, list[str]] = {}
     deleted_consumed_keys: list[str] = []
+    day_marks = store.list_context_marks(date_str)
+    excluded_spans = _excluded_spans(day_data, day_marks)
     if stage == "correction_delta":
         with store.read_tx() as conn:
             for r in conn.execute(
@@ -2834,7 +2917,7 @@ def run_stage_pipeline(
                     covered_hashes.pop(r["source_key"], None)
                 else:
                     covered_hashes[r["source_key"]] = [r["content_hash"], r["category"], r["bucket"]]
-        active_clean_keys = {u["source_key"] for u in utts if not u["hide"] and not u["draft"]}
+        active_clean_keys = {u["source_key"] for u in utts if _reviewable(u) and not _overlaps_exclusion(u, excluded_spans)}
         deleted_consumed_keys = sorted(k for k in covered_hashes.keys() if k not in active_clean_keys)
 
     writable_utts_raw, work_supp_utts_raw, context_utts_raw, deferred_unverified = get_stage_utterances(
@@ -2847,14 +2930,8 @@ def run_stage_pipeline(
 
     # Phase 1C FIX #6: Load context marks & personas BEFORE fingerprint & empty check so excluded (entertainment) spans
     # are consistently filtered from stage_fp, empty-stage check, LLM input, coverage ledger, and Gemini!
-    day_marks = store.list_context_marks(date_str)
     speaker_personas = store.list_speaker_personas()
     speaker_name_map = {str(p["speaker_id"]): str(p["display_name"]) for p in speaker_personas if p.get("display_name")}
-    excluded_spans = [
-        (int(m["start_ms"]), int(m["end_ms"] if m.get("end_ms") else int(m["start_ms"]) + 900_000))
-        for m in day_marks
-        if m.get("exclude_from_review")
-    ]
     marks_fp = molo_llm.sha256_short(
         json.dumps(
             [[m["mark_id"], m["start_ms"], m.get("end_ms"), m["tag"], m.get("location", ""), m["title"], m["note"], m["exclude_from_review"]] for m in day_marks],
@@ -2866,9 +2943,7 @@ def run_stage_pipeline(
     def _enrich_and_filter(items: list[dict[str, Any]], ex_spans: list[tuple[int, int]]) -> list[dict[str, Any]]:
         out_u: list[dict[str, Any]] = []
         for u in items:
-            s_ms = int(u.get("start_ms") or 0)
-            e_ms = int(u.get("end_ms") or s_ms)
-            if ex_spans and any(s_ms < ex_e and e_ms > ex_s for ex_s, ex_e in ex_spans):
+            if _overlaps_exclusion(u, ex_spans):
                 continue
             who_id = str(u.get("who") or "")
             if who_id and who_id in speaker_name_map:
@@ -2879,6 +2954,7 @@ def run_stage_pipeline(
     writable_utts = _enrich_and_filter(writable_utts_raw, excluded_spans)
     work_supp_utts = _enrich_and_filter(work_supp_utts_raw, excluded_spans)
     context_utts = _enrich_and_filter(context_utts_raw, excluded_spans)
+    deferred_unverified = _enrich_and_filter(deferred_unverified, excluded_spans)
 
     def _calc_fp_for_utts(
         all_u: list[dict[str, Any]],
@@ -2941,11 +3017,7 @@ def run_stage_pipeline(
                 covered_hashes=covered_hashes,
             )
             fresh_marks = store.list_context_marks(date_str)
-            fresh_ex = [
-                (int(m["start_ms"]), int(m["end_ms"] if m.get("end_ms") else int(m["start_ms"]) + 900_000))
-                for m in fresh_marks
-                if m.get("exclude_from_review")
-            ]
+            fresh_ex = _excluded_spans(fresh_day, fresh_marks)
             fresh_m_fp = molo_llm.sha256_short(
                 json.dumps(
                     [[m["mark_id"], m["start_ms"], m.get("end_ms"), m["tag"], m.get("location", ""), m["title"], m["note"], m["exclude_from_review"]] for m in fresh_marks],
@@ -2956,6 +3028,7 @@ def run_stage_pipeline(
             fw = _enrich_and_filter(fw_raw, fresh_ex)
             fs = _enrich_and_filter(fs_raw, fresh_ex)
             fc = _enrich_and_filter(fc_raw, fresh_ex)
+            fd_u = _enrich_and_filter(fd_u, fresh_ex)
             fresh_fp = _calc_fp_for_utts(fresh_utts, fw, fs, fc, fd_u, fresh_m_fp)
             if fresh_fp != stage_fp:
                 ts_g = now_ms()
@@ -3008,11 +3081,11 @@ def run_stage_pipeline(
             primary_data=del_primary, primary_hash=del_hash,
             input_fingerprint=stage_fp, writable_utts=[], work_supp_utts=[],
             all_day_utts=utts, deferred_unverified_utts=deferred_unverified,
-            tail_confidence=tail_confidence, cfg=cfg, source_origin="deterministic_deletion",
+            tail_confidence=tail_confidence, cfg=cfg, source_origin="deterministic_deletion", expected_marks=day_marks,
             fence_token=fence_token, lease_owner=lease_owner,
         )
         if not commit_res.get("ok"):
-            return {"ok": False, "date": date_str, "stage": stage, "status": "lease_fenced"}
+            return {"date": date_str, "stage": stage, "status": "lease_fenced", **commit_res}
         mat = materialize_day_outputs(store, date_str, output_dir, cfg, dry_run=dry_run)
         mirror_ops = flush_delivery_outbox(store, cfg, output_dir, dry_run=dry_run)
         return {
@@ -3029,6 +3102,9 @@ def run_stage_pipeline(
         with store.write_tx() as conn:
             if fence_token > 0 and not store.assert_lease_in_tx(conn, "auto_review", lease_owner, fence_token, now=ts):
                 return {"ok": False, "date": date_str, "stage": stage, "status": "lease_fenced"}
+            if store.day_marks_in_tx(conn, date_str) != day_marks:
+                return _supersede_changed_marks(conn, date_str, stage, ts)
+            store.delete_scene_cards_for_stage_in_tx(conn, date_str, stage)
             conn.execute("update stage_runs set status='empty', updated_ms=? where run_key=?", (ts, f"{date_str}:{stage}"))
             conn.execute("update pending_stage_queue set status='done', updated_ms=? where date=? and stage=?", (ts, date_str, stage))
             # P1-08 FIX: Even if evening_base has 0 verified evening utterances, ALWAYS enqueue deferred pre-cutoff life utterances!
@@ -3085,7 +3161,7 @@ def run_stage_pipeline(
     if gate_err is not None:
         return gate_err
 
-    primary_data = llm_res["data"]
+    primary_data = {k: v for k, v in llm_res["data"].items() if k != "deleted_source_keys"}
     if stage == "correction_delta" and deleted_consumed_keys:
         primary_data = {**primary_data, "deleted_source_keys": deleted_consumed_keys}
     primary_hash = molo_llm.sha256_short(json.dumps(primary_data, sort_keys=True, ensure_ascii=False), 20)
@@ -3100,11 +3176,12 @@ def run_stage_pipeline(
         input_fingerprint=stage_fp, writable_utts=writable_utts, work_supp_utts=work_supp_utts,
         all_day_utts=utts, deferred_unverified_utts=deferred_unverified,
         tail_confidence=tail_confidence, cfg=cfg, source_origin=source_origin,
-        scene_candidates=scene_candidates,
+        scene_candidates=scene_candidates, expected_marks=day_marks,
         fence_token=fence_token, lease_owner=lease_owner,
     )
     if not commit_res.get("ok"):
-        return {"ok": False, "date": date_str, "stage": stage, "status": "lease_fenced"}
+        return {"date": date_str, "stage": stage, "status": "lease_fenced", **commit_res}
+    primary_data = {k: v for k, v in primary_data.items() if k != "scene_cards"}
 
     # 7. Execute Apple Reminders ops + materialize + flush iCloud mirror IMMEDIATELY (before Gemini!)
     rem_ops = molo_reminders.sync_pending_apple_ops(store, cfg, dry_run=dry_run, now_dt=now, exec_fn=apple_exec_fn)
@@ -4146,6 +4223,7 @@ def backfill_scene_cards_for_day(
     track_points: list[dict[str, Any]],
     force_mock_llm: bool = False,
     max_cards: int = 8,
+    recheck_day_fn: Optional[Callable[[], dict[str, Any]]] = None,
     llm_runner_fn: Optional[Callable[[list[str], str, bool, int, dict[str, str]], tuple[int, str, str]]] = None,
 ) -> dict[str, Any]:
     """为已完成历史复盘的一天补生成重点场景卡片，不改动待办与日报正文。"""
@@ -4154,26 +4232,27 @@ def backfill_scene_cards_for_day(
     quota_day_key = dt.datetime.now(tz).date().isoformat()
     day_marks = store.list_context_marks(date_str)
     speaker_personas = store.list_speaker_personas()
-    ex_ranges = [
-        (int(m["start_ms"]), int(m["end_ms"] if m.get("end_ms") else int(m["start_ms"]) + 900_000))
-        for m in day_marks
-        if m.get("exclude_from_review")
-    ]
+    ex_ranges = _excluded_spans(day_data, day_marks)
     all_utts = normalize_day_utterances(date_str, day_data, track_points, [], cfg, work_cutoff_ms=None)
+    names = {p["speaker_id"]: p["display_name"] for p in speaker_personas}
     clean_utts = [
-        u for u in all_utts
-        if not any(int(u["start_ms"]) < eb and int(u["end_ms"]) > ea for ea, eb in ex_ranges)
+        {**u, "who_name": names.get(u.get("who"))}
+        for u in all_utts if _reviewable(u) and not _overlaps_exclusion(u, ex_ranges)
     ]
     cands = select_stage_scene_candidates(day_data, day_marks, clean_utts, max_cards=max_cards)
-    if not cands:
-        return {"ok": True, "date": date_str, "written": 0, "candidates": 0}
+    def snapshot(data):
+        # 不能只依赖 /day rev。等长改写、hide/draft 以及私密范围变化都须使旧输入作废。
+        lines = [ln for seg in data.get("segments") or [] for ln in seg.get("lines") or []]
+        scenes = [(a, b, sc.get("mark_id"), sc.get("source"), sc.get("private"), sc.get("scene"))
+                  for sc, a, b in _scene_ranges(data)]
+        return molo_llm.sha256_short(json.dumps([lines, scenes], sort_keys=True, ensure_ascii=False))
+
+    before = snapshot(day_data)
     scene_transcripts: dict[str, str] = {}
     for c in cands:
-        sa, sb = int(c["a_ms"]), int(c["b_ms"])
         lines = [
-            f"[{u.get('time_str','')}|{'我' if u.get('who')=='me' else '别人'}] {u.get('text','')}"
-            for u in clean_utts
-            if sa <= int(u["start_ms"]) < sb
+            f"[{u['time_str']}|{molo_llm.utterance_speaker(u)}] {u['text']}"
+            for u in clean_utts if molo_llm.scene_contains_utterance(c, u)
         ]
         scene_transcripts[c["scene_id"]] = "\n".join(lines)
     user_context_prefix = molo_llm.format_user_context_prefix(day_marks, speaker_personas, tz_offset_hours=tz_off)
@@ -4188,7 +4267,13 @@ def backfill_scene_cards_for_day(
         res.get("cards") or [], cands, clean_utts,
         stage="scene_backfill", source_origin=str(res.get("_provider") or "codex-cli"),
     )
-    written = store.upsert_scene_cards(date_str, recs)
+    if snapshot(recheck_day_fn() if recheck_day_fn else day_data) != before:
+        return {"ok": False, "date": date_str, "status": "superseded", "reason": "day_changed"}
+    with store.write_tx() as conn:
+        if store.day_marks_in_tx(conn, date_str) != day_marks:
+            return {"ok": False, "date": date_str, "status": "superseded", "reason": "marks_changed"}
+        store.delete_scene_cards_for_stage_in_tx(conn, date_str, "scene_backfill")
+        written = store.upsert_scene_cards_in_tx(conn, date_str, recs)
     return {"ok": True, "date": date_str, "candidates": len(cands), "written": written, "cards": recs}
 
 
@@ -4263,16 +4348,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.backfill_scene_cards:
-        d_str = args.date or dt.datetime.now(tz).date().isoformat()
-        store_dir = (state_dir / "dry_run") if effective_dry else state_dir
-        store = MoloStateStore(store_dir)
-        day_data = fetch_yuyin_json(cfg, f"/v1/day?date={urllib.parse.quote(d_str)}")
-        try:
-            track_points = (fetch_yuyin_json(cfg, f"/v1/track?date={urllib.parse.quote(d_str)}") or {}).get("points") or []
-        except Exception:
-            track_points = []
+        bundle = json.loads(Path(args.mock_file).read_text(encoding="utf-8")) if args.mock_file else {}
+        d_str = args.date or bundle.get("date") or dt.datetime.now(tz).date().isoformat()
+        store = MoloStateStore(state_dir / "dry_run" if effective_dry else state_dir)
+        if effective_dry:
+            store.copy_day_marks_readonly(state_dir, d_str)
+        day_url = f"/v1/day?date={urllib.parse.quote(d_str)}"
+        if args.mock_file:
+            day_data = bundle.get("day", bundle)
+            track_points = (bundle.get("track") or {}).get("points") or []
+        else:
+            day_data = fetch_yuyin_json(cfg, day_url)
+            try:
+                track_points = (fetch_yuyin_json(cfg, f"/v1/track?date={urllib.parse.quote(d_str)}") or {}).get("points") or []
+            except Exception:
+                track_points = []
         res = backfill_scene_cards_for_day(
             store=store, date_str=d_str, cfg=cfg, day_data=day_data, track_points=track_points,
+            recheck_day_fn=None if args.mock_file else lambda: fetch_yuyin_json(cfg, day_url),
             force_mock_llm=bool(args.mock_llm or args.mock_file),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))

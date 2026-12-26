@@ -79,66 +79,85 @@ def is_promoted_scene_mark(mk: dict[str, Any]) -> bool:
     return 60_000 <= dur_ms < 20 * 3600_000
 
 
-def read_day_scene_extras(date_str: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
-    """只读短连接查询 molo_state.db 中当天的活动区间标记与 AI 场景精炼卡；若状态库不存在则安静返回空。"""
+def read_day_scene_extras(date_str: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, bool]:
+    """只读单快照（BEGIN DEFERRED）查询 molo_state.db 当天活动区间标记与 AI 场景精炼卡。
+    返回 (promoted_marks, scene_cards, rev_tok, degraded)。
+    缺库/缺表返回 degraded=False；锁超时或 I/O 异常返回 degraded=True 以避免客户端缓存降级空数据。
+    """
     if not _validate_date(date_str):
-        return [], [], ""
+        return [], [], "", False
     try:
         _, state_dir, _ = _resolve_paths_and_cfg()
     except Exception:
-        return [], [], ""
+        return [], [], "", True
     db_path = state_dir / "molo_state.db"
     if not db_path.exists():
-        return [], [], ""
+        return [], [], "", False
     conn: Optional[sqlite3.Connection] = None
+    in_tx = False
     try:
         db_uri = f"file:{urllib.parse.quote(str(db_path), safe='/:')}?mode=ro"
-        conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
+        conn = sqlite3.connect(db_uri, uri=True, timeout=0.5, isolation_level=None)
         conn.execute("pragma query_only=ON")
         conn.execute("pragma busy_timeout=300")
         conn.row_factory = sqlite3.Row
+        conn.execute("begin deferred")
+        in_tx = True
         promoted: list[dict[str, Any]] = []
         rev_parts: list[str] = []
         try:
             mrows = conn.execute(
                 "select mark_id, date, start_ms, end_ms, tag, location, title, note, exclude_from_review, updated_ms "
-                "from context_marks where date=? order by start_ms asc, created_ms asc",
+                "from context_marks where date=? order by start_ms asc, created_ms asc, mark_id",
                 (date_str,),
             ).fetchall()
             for r in mrows:
                 mk = dict(r)
-                rev_parts.append(
-                    f"m:{mk['mark_id']}:{mk['start_ms']}:{mk.get('end_ms')}:{mk['tag']}:{mk.get('location','')}:{mk.get('title','')}:{mk.get('note','')}:{mk.get('exclude_from_review',0)}:{mk.get('updated_ms',0)}"
-                )
+                rev_parts.append(json.dumps(mk, ensure_ascii=False, sort_keys=True))
                 if is_promoted_scene_mark(mk):
                     mk["scene_label"] = mark_tag_scene_label(mk["tag"])
                     promoted.append(mk)
-        except sqlite3.OperationalError:
-            pass
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                return [], [], "", True
         cards: list[dict[str, Any]] = []
         try:
             crows = conn.execute(
-                "select card_key, date, a_ms, b_ms, mark_id, stage, scene_name, title, gist, "
-                "quote_text, quote_who, quote_t_ms, good, improve, source_origin, updated_ms "
-                "from scene_cards where date=? order by a_ms asc, updated_ms desc",
+                "select * from scene_cards where date=? order by a_ms asc, updated_ms desc, card_key",
                 (date_str,),
             ).fetchall()
             for r in crows:
                 c = dict(r)
+                # 兼容旧库：读取端不执行迁移。
+                c["spans"] = json.loads(c.pop("spans_json", "[]")) or [[c["a_ms"], c["b_ms"]]]
                 cards.append(c)
-                rev_parts.append(f"c:{c['card_key']}:{c.get('updated_ms',0)}")
-        except sqlite3.OperationalError:
-            pass
+                rev_parts.append(json.dumps(c, ensure_ascii=False, sort_keys=True))
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                return [], [], "", True
         rev_tok = hashlib.sha1("|".join(rev_parts).encode("utf-8")).hexdigest()[:12] if rev_parts else ""
-        return promoted, cards, rev_tok
+        return promoted, cards, rev_tok, False
     except Exception:
-        return [], [], ""
+        return [], [], "", True
     finally:
         if conn is not None:
+            if in_tx:
+                try:
+                    conn.execute("rollback")
+                except Exception:
+                    pass
             try:
                 conn.close()
             except Exception:
                 pass
+
+
+async def read_day_scene_extras_async(date_str: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, bool]:
+    """在有界读线程池中异步执行单快照只读查询，绝不阻塞 aiohttp 主事件循环。"""
+    status, res = await _run_bounded("read", read_day_scene_extras, date_str, timeout_sec=3.0)
+    if status == 200 and isinstance(res, tuple) and len(res) == 4:
+        return res
+    return [], [], "", True
 
 
 def _normalize_mark_tag(raw: Any) -> Optional[str]:

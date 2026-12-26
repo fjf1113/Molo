@@ -41,6 +41,7 @@ struct RecordView: View {
                         TodayStream(
                             day: d, scenes: scenes, isToday: isToday, lens: $lens, xray: xray,
                             marks: combinedMarks,
+                            pendingDeletes: markQ.pendingDeletes,
                             open: { a in path.append(a) },
                             fillGap: { a, b in gap = GapItem(a: a, b: b) },
                             onTapMark: { mk in editingMark = mk },
@@ -61,7 +62,7 @@ struct RecordView: View {
             .background(V5Background())
             .navigationDestination(for: Int.self) { a in
                 EpisodeView(date: app.dateKey, a: a, dayMarks: combinedMarks) {
-                    Task { await loadDayMarks(); await app.refresh() }
+                    Task { await loadDayMarks() }
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
@@ -81,7 +82,7 @@ struct RecordView: View {
             openPending()
         }
         .onChange(of: xray) { _, on in UIImpactFeedbackGenerator(style: .light).impactOccurred(); _ = on }
-        .onChange(of: markQ.syncNonce) { _, _ in Task { await loadDayMarks() } }
+        .onChange(of: markQ.syncNonce) { _, _ in Task { await loadDayMarks(); await app.refresh() } }
         .onChange(of: app.demoDay) { _, _ in Task { await loadDayMarks() } }
     }
 
@@ -615,27 +616,19 @@ struct EpisodeView: View {
     @State private var noteOpen: Set<Int> = []
     @State private var editingMarkSheet: MoloContextMark? = nil
     @State private var activeA: Int? = nil
+    @State private var loadGeneration = 0
+    @State private var relocating = false
+    @ObservedObject private var markQ = MoloMarkQueue.shared
     static let options = ["睡觉", "在家休息", "上班", "开会", "吃饭", "开车", "坐车", "走路", "运动", "购物", "见朋友", "看视频"]
 
     private var effA: Int { activeA ?? a }
     var scene: DayScene? { app.scenes.first { $0.a == effA } }
     private var linkedMarkId: String? { d?.mark_id ?? scene?.markId }
     private var linkedMark: MoloContextMark? {
-        guard let mid = linkedMarkId, !mid.isEmpty else { return nil }
-        let base = dayMarks.first(where: { $0.mark_id == mid })
-        let start: Int = d?.a ?? scene?.a ?? base?.start_ms ?? effA
-        let end: Int? = d?.b ?? scene?.b ?? base?.end_ms
-        let tagVal: String = d?.mark_tag ?? scene?.markTag ?? base?.tag ?? "meeting"
-        let locVal: String? = d?.place ?? scene?.place ?? base?.location
-        let titleVal: String = d?.mark_title ?? scene?.markTitle ?? base?.title ?? ""
-        let noteVal: String = d?.mark_note ?? scene?.markNote ?? base?.note ?? ""
-        let exclVal: Int = base?.exclude_from_review ?? 0
-        let srcVal: String = base?.source ?? "ios"
-        return MoloContextMark(
-            mark_id: mid, date: date, start_ms: start, end_ms: end,
-            tag: tagVal, location: locVal, title: titleVal, note: noteVal,
-            exclude_from_review: exclVal, source: srcVal
-        )
+        // 场景可能是被后台标签切下的片段，地点也可能是推断值。只用原始标记编辑。
+        guard let mid = linkedMarkId, !mid.isEmpty, !markQ.pendingDeletes.contains(mid),
+              let base = dayMarks.first(where: { $0.mark_id == mid }) else { return nil }
+        return base
     }
 
     var body: some View {
@@ -667,7 +660,11 @@ struct EpisodeView: View {
                         if !(isBody && d.signals.talk.n == 0) { talkSection(d) }
                         if d.signals.hasMore { moreSection(d.signals) }
                     }
-                    if d.signals.talk.n > 0 { SceneLinesV5(a: d.a, b: d.b).padding(.top, 4) }      // 0.18：原话，每句可摘进灵感库
+                    if d.signals.talk.n > 0 {
+                        SceneLinesV5(a: d.a, b: d.b)
+                            .id("\(date)-\(d.a)-\(d.b)")
+                            .padding(.top, 4)
+                    }
                 } else if err != nil, let s = scene {
                     offline(s)                                   // 连不上家里：先用这一天存着的判断和总结
                 } else if let err {
@@ -692,17 +689,24 @@ struct EpisodeView: View {
         }
         .sheet(item: $editingMarkSheet) { mk in
             MoloMarkEditorSheet(editingMark: mk) {
+                let previousA = effA
+                d = nil
+                err = nil
+                relocating = true
+                loadGeneration += 1
                 onMarksChanged()
                 Task {
                     await app.refresh()
-                    if let moved = app.scenes.first(where: { $0.markId == mk.mark_id }) {
-                        activeA = moved.a
-                        await load()
-                    } else if app.scenes.contains(where: { $0.a == effA }) {
-                        await load()
-                    } else {
+                    let fragments = app.scenes.filter { $0.markId == mk.mark_id }
+                    guard app.dateKey == date, app.dayError == nil,
+                          !markQ.pendingDeletes.contains(mk.mark_id),
+                          let moved = fragments.min(by: { abs($0.a - previousA) < abs($1.a - previousA) }) else {
                         dismiss()
+                        return
                     }
+                    activeA = moved.a
+                    relocating = false
+                    await load(expectedMarkId: mk.mark_id)
                 }
             }.presentationDetents([.large])
         }
@@ -715,16 +719,31 @@ struct EpisodeView: View {
         }
     }
 
-    private func load() async {
+    private func load(expectedMarkId: String? = nil) async {
+        guard !relocating else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        let requestedA = effA
+        let expected = expectedMarkId ?? linkedMarkId
         do {
-            let o = try await Server.call("/v1/scene?date=\(date)&a=\(effA)", timeout: 20)
-            d = try JSONDecoder().decode(SceneDetail.self, from: JSONSerialization.data(withJSONObject: o))
+            let o = try await Server.call("/v1/scene?date=\(date)&a=\(requestedA)", timeout: 20)
+            guard generation == loadGeneration, requestedA == effA else { return }
+            let detail = try JSONDecoder().decode(SceneDetail.self, from: JSONSerialization.data(withJSONObject: o))
+            guard detail.a == requestedA, expected == nil || detail.mark_id == expected else {
+                dismiss()
+                return
+            }
+            d = detail
             err = nil
-        } catch { err = (error as? Server.Failure)?.errorDescription ?? String(localized: "读不到这一段") }
+        } catch {
+            guard generation == loadGeneration else { return }
+            if d?.a != effA { d = nil }
+            err = (error as? Server.Failure)?.errorDescription ?? String(localized: "读不到这一段")
+        }
     }
     private func send(_ body: [String: Any]) async {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        _ = try? await Server.call("/v1/feedback", method: "POST", json: body.merging(["date": date, "a": effA]) { $1 })
+        _ = try? await Server.call("/v1/feedback", method: "POST", json: body.merging(["date": date, "a": effA, "mark_id": linkedMarkId ?? ""]) { $1 })
         fixing = false
         await load(); await app.refresh()
     }

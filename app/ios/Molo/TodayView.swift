@@ -58,13 +58,16 @@ struct TodayStream: View {
     @Binding var lens: Lens
     var xray: Bool
     var marks: [MoloContextMark] = []
+    var pendingDeletes: Set<String> = []
     var open: (Int) -> Void
     var fillGap: (Int, Int) -> Void
     var onTapMark: (MoloContextMark) -> Void = { _ in }
     var onDeleteMark: (MoloContextMark) -> Void = { _ in }
 
     private var items: [StreamItem] {
-        let rows = DayRows.build(scenes, wake: day.lanes?.wake, now: nowMs(), isToday: isToday)
+        let deleted = pendingDeletes
+        let visible = scenes.filter { !deleted.contains($0.markId ?? "") }
+        let rows = DayRows.build(visible, wake: day.lanes?.wake, now: nowMs(), isToday: isToday)
         var out: [StreamItem] = []
         for r in rows {
             switch r {
@@ -76,8 +79,8 @@ struct TodayStream: View {
                 out.append(.gap(a, b, why))
             }
         }
-        let promotedMarkIds = Set(scenes.compactMap(\.markId))
-        let unpromotedMarks = marks.filter { !promotedMarkIds.contains($0.mark_id) }
+        let promotedMarkIds = Set(visible.compactMap(\.markId))
+        let unpromotedMarks = marks.filter { !deleted.contains($0.mark_id) && !promotedMarkIds.contains($0.mark_id) }
         if !unpromotedMarks.isEmpty {
             out += unpromotedMarks.map { .mark($0) }
             out.sort { $0.sortMs < $1.sortMs }
@@ -243,12 +246,18 @@ struct TodayStream: View {
         }.buttonStyle(.plain)
     }
 
+    private func markForScene(_ s: DayScene) -> MoloContextMark? {
+        guard let mid = s.markId, !mid.isEmpty, !pendingDeletes.contains(mid) else { return nil }
+        return marks.first { $0.mark_id == mid }
+    }
+
     private func card(_ s: DayScene) -> some View {
         let m = s.mood
         let narr: String? = s.missing ? (s.why.map { String(localized: "没录音：\($0)。说了什么不知道，只按地点和时间推测。") } ?? String(localized: "没录音。说了什么不知道，只按地点和时间推测。"))
             : (s.summ?.gist ?? s.judge?.body ?? s.markNote)
         let sceneHead = displayName(s.name == "对话" ? (s.place ?? "对话") : s.name)
         let placeSuffix = (s.markId != nil && s.place != nil && !(s.place ?? "").isEmpty && s.place != s.name) ? " · \(s.place!)" : ""
+        let linkedMk = markForScene(s)
         return Button { open(s.a) } label: {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 5) {
@@ -279,14 +288,20 @@ struct TodayStream: View {
                 HStack(spacing: 6) {
                     Text(s.whoLine).font(.system(size: 11.5)).foregroundStyle(V5.faint)
                     Spacer()
-                    if s.sparkN > 0 { V5Chip(text: String(localized: "✦ \(s.sparkN) 灵感"), color: V5.accent, bg: V5.accentSoft) }
                     Text(s.missing && !s.yours ? "补一句 ›" : "详情 ›").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(V5.accent)
                 }.padding(.top, 1)
                 if xray { xrayBox(s) }
             }
             .padding(14).frame(maxWidth: .infinity, alignment: .leading)
             .porcelain(20, stroke: s.missing ? V5.amber.opacity(0.35) : V5.border)
-        }.buttonStyle(PressStyle())
+        }
+        .buttonStyle(PressStyle())
+        .contextMenu {
+            if let mk = linkedMk {
+                Button { if !pendingDeletes.contains(mk.mark_id) { onTapMark(mk) } } label: { Label("编辑标记", systemImage: "slider.horizontal.3") }
+                Button(role: .destructive) { onDeleteMark(mk) } label: { Label("删除标记", systemImage: "trash") }
+            }
+        }
     }
 
     private func fb(_ tag: LocalizedStringKey, _ text: String, _ c: Color, _ bg: Color) -> some View {
@@ -495,40 +510,25 @@ struct MoloMarksOnlyTimeline: View {
     }
 }
 
-/// 一段的原话（详情页里）：每句后面可以「+ 灵感」，存进总结页的灵感库（48 小时，收藏永久）
+/// 一段的原话（详情页里）
 struct SceneLinesV5: View {
     let a: Int, b: Int
     @State private var lines: [Line] = []
     @State private var next: String?
     @State private var loading = false
-    @State private var saved: Set<Int> = []
-    @State private var toast: String?
-    @State private var claimLine: Line?
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("原话").font(.system(size: 13, weight: .semibold)).foregroundStyle(V5.sub)
-                Spacer()
-                Text("点说话人录声纹 · 点 ＋ 摘灵感").font(.system(size: 11)).foregroundStyle(V5.faint)
-            }.padding(.bottom, 8)
+            Text("原话").font(.system(size: 13, weight: .semibold)).foregroundStyle(V5.sub)
+                .padding(.bottom, 8)
             if lines.isEmpty && !loading { Text("这段没有听得清的话").font(.system(size: 13.5)).foregroundStyle(V5.faint).padding(.vertical, 8) }
             ForEach(lines.filter { $0.hide != true }) { l in
                 HStack(alignment: .top, spacing: 8) {
                     Text(clock(l.t)).font(.system(size: 11).monospacedDigit()).foregroundStyle(V5.faint).frame(width: 38, alignment: .leading).padding(.top, 2)
                     VStack(alignment: .leading, spacing: 2) {
-                        Button {
-                            if l.who != "me" { claimLine = l }
-                        } label: {
-                            WhoTag(who: l.who ?? "other")
-                        }.buttonStyle(.plain)
+                        WhoTag(who: l.who ?? "other")
                         Text(l.text).font(.system(size: 14)).foregroundStyle(l.low == true ? V5.sub : V5.ink).fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer(minLength: 4)
-                    Button { Task { await spark(l) } } label: {
-                        Image(systemName: saved.contains(l.id) ? "checkmark" : "plus").font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(saved.contains(l.id) ? .white : V5.accent).frame(width: 24, height: 24)
-                            .background(saved.contains(l.id) ? AnyShapeStyle(V5.accent) : AnyShapeStyle(V5.accentSoft), in: Circle())
-                    }.buttonStyle(.plain).disabled(saved.contains(l.id))
+                    Spacer(minLength: 0)
                 }.padding(.vertical, 6)
             }
             if next != nil || loading {
@@ -537,32 +537,11 @@ struct SceneLinesV5: View {
             }
         }
         .padding(14).porcelain(20)
-        .overlay(alignment: .top) {
-            if let t = toast { Text(t).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white).padding(.horizontal, 12).padding(.vertical, 7).background(V5.ink.opacity(0.85), in: Capsule()).offset(y: -14) }
-        }
         .task { if lines.isEmpty { await more() }; await MoloPersonaStore.shared.refresh() }
-        .sheet(item: $claimLine) { line in
-            MoloSpeakerClaimSheet(lineId: line.id, lineText: line.text) { sid in
-                if let idx = lines.firstIndex(where: { $0.id == line.id }) {
-                    lines[idx].who = sid
-                }
-            }.presentationDetents([.medium, .large])
-        }
     }
     private func more() async {
         loading = true
         if let (ls, n) = try? await Server.lines(from: a, to: b, after: next, limit: 80) { lines += ls; next = n } else { next = nil }
         loading = false
-    }
-    private func spark(_ l: Line) async {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        do {
-            struct R: Decodable { let ok: Bool }
-            _ = try await V5API.send("/v1/sparks", json: ["quote": l.text, "utt": l.id, "origin": "manual"], as: R.self)
-            saved.insert(l.id)
-            toast = String(localized: "已摘进灵感库 · 48 小时内收藏就一直留着")
-        } catch { toast = String(localized: "没存上：\(error.localizedDescription)") }
-        try? await Task.sleep(nanoseconds: 2_000_000_000)
-        toast = nil
     }
 }

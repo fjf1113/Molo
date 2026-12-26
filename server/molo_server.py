@@ -89,7 +89,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -117,7 +117,8 @@ TOKEN_FILE = os.path.join(DATA, "token")
 if not os.path.exists(TOKEN_FILE):
     with open(os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
         f.write(secrets.token_hex(24))
-TOKEN = open(TOKEN_FILE).read().strip()
+with open(TOKEN_FILE) as token_file:
+    TOKEN = token_file.read().strip()
 
 
 def log(*a):
@@ -1426,37 +1427,60 @@ def llm_key():
     return None
 
 
-def _molo_day_extras(date):
+def _molo_extras_allowed(req: web.Request) -> bool:
+    """复用 MOLO_ADMIN_OR_MASTER_ONLY 隐私权限边界：仅 Master、Admin Cookie 或已绑定主设备 capture 可加载 Molo 标记与场景精炼卡。"""
+    role = req.get("principal_role")
+    if role in ("master", "admin"):
+        return True
+    return role == "capture" and bool(req.get("principal_bound_device"))
+
+
+async def _molo_day_extras_async(date, req: web.Request):
+    if not _molo_extras_allowed(req):
+        return [], [], "", False
     try:
         import molo_review_api  # type: ignore[import-not-found]
-        return molo_review_api.read_day_scene_extras(date)
+        return await molo_review_api.read_day_scene_extras_async(date)
     except Exception:
-        return [], [], ""
+        return [], [], "", True
+
+
+def _public_scene_cards(scenes, cards):
+    private = [(s["a"], s["b"]) for s in scenes if s["private"]]
+    if not private:
+        return cards
+    return [c for c in cards if not any(
+        x < b and y > a for x, y in (c.get("spans") or [(c["a_ms"], c["b_ms"])]) for a, b in private
+    )]
 
 
 def _match_scene_card(s, cards):
-    if not cards:
+    if not cards or s.get("private"):
         return None
-    mid = s.get("mark_id") or ""
-    if mid:
-        for c in cards:
-            if c.get("mark_id") == mid:
-                return c
     sa, sb = int(s["a"]), int(s["b"])
     sdur = max(1, sb - sa)
+    mid = s.get("mark_id") or ""
+    if mid:
+        # 标记场景严格只匹配同 mark_id 且时间有真实交叠的卡片（绝不回挂无 mark_id 的旧普通卡）
+        for c in cards:
+            if c.get("mark_id") == mid:
+                spans = c.get("spans") or [(int(c["a_ms"]), int(c["b_ms"]))]
+                if any(min(sb, cb) > max(sa, ca) for ca, cb in spans):
+                    return c
+        return None
     best, best_score = None, 0.0
     for c in cards:
-        cmid = c.get("mark_id") or ""
-        if cmid and cmid != mid:
+        if c.get("mark_id"):
             continue
         ca, cb = int(c["a_ms"]), int(c["b_ms"])
         ov = max(0, min(sb, cb) - max(sa, ca))
         if ov <= 0:
             continue
         cdur = max(1, cb - ca)
-        ratio = ov / max(1, min(sdur, cdur))
-        if ratio >= 0.45 or abs(sa - ca) <= 600_000:
-            score = ratio + (0.2 if abs(sa - ca) <= 120_000 else 0.0)
+        # 双向覆盖率均 ≥ 50%，防止一张宽旧卡同时误挂到被切分出的多个子场景
+        r_s, r_c = ov / sdur, ov / cdur
+        if r_s >= 0.5 and r_c >= 0.5 and (r_c > 0.5 or sa <= ca):
+            score = min(r_s, r_c) + (0.15 if abs(sa - ca) <= 120_000 else 0.0)
             if score > best_score:
                 best_score, best = score, c
     return best
@@ -1465,13 +1489,16 @@ def _match_scene_card(s, cards):
 def _enrich_scene_payload(s, card, summ_body, judge_body, v5_body):
     """将 Molo 本机复盘产出的 scene_cards 与活动标记标题/备注无侵入融合进原版 summ/judge/v5 字段。"""
     if s.get("private"):
-        return summ_body, judge_body, v5_body
-    v5_out = dict(v5_body) if isinstance(v5_body, dict) else (None if v5_body is None else dict(v5_body))
+        return None, None, None
+    v5_out = dict(v5_body) if isinstance(v5_body, dict) else None
     if card:
         ctitle = (card.get("title") or "").strip()
         cgist = (card.get("gist") or "").strip()
         cquote = (card.get("quote_text") or "").strip()
-        cwho = (card.get("quote_who") or "").strip() or "我"
+        cwho = (card.get("quote_who") or "").strip() or "未知"
+        qt = card.get("quote_t_ms")
+        if qt is None or not s["a"] <= qt < s["b"]:
+            cquote = ""
         cgood = (card.get("good") or "").strip()
         cimprove = (card.get("improve") or "").strip()
         if summ_body is None and (ctitle or cgist):
@@ -1496,18 +1523,20 @@ def _enrich_scene_payload(s, card, summ_body, judge_body, v5_body):
     return summ_body, judge_body, v5_out
 
 
+def _scene_cuts(a, b, promoted_marks):
+    cuts = {t for mk in promoted_marks for t in (int(mk["start_ms"]), int(mk["end_ms"]))}
+    for x, y in db.execute("select a_ms,b_ms from labels where b_ms>? and a_ms<? and (private or scene!='' or activity!='')", (a, b)):
+        cuts.update((x, y))
+    return sorted(t for t in cuts if a < t < b)
+
+
 def scenes_of(date, segs=None, promoted_marks=None):
     """一天的场景：先用你在后台标的与 Molo 活动区间标记；没标的地方用机器猜的（停留的地方 / 路上）；两样都没盖到的对话，自己成一个场景。
     回按时间排好、互不重叠的 [{a, b, scene, place, source: label|mark|guess|talk, private}]。"""
     a, b = day_bounds(date)
     now = int(time.time() * 1000)
     out = []
-    for r in db.execute(f"select {LABEL_COLS} from labels where b_ms>? and a_ms<? order by a_ms", (a, b)).fetchall():
-        lab = label_out(r)
-        if lab["scene"] or lab["activity"]:
-            out.append({"a": max(a, lab["a"]), "b": min(b, lab["b"]), "scene": lab["scene"] or lab["activity"], "place": (place_names(lab["a"], lab["b"]) or [None])[0],
-                        "source": "label", "private": lab["private"], "people": lab["people"], "filled": lab["note"] == "app 补"})
-    def free(x, y):                                     # [x, y) 里还没被已有场景盖住的几段
+    def free(x, y, minimum=60_000):                                     # [x, y) 里还没被已有场景盖住的几段
         cut = [(x, y)]
         for s in out:
             nxt = []
@@ -1518,9 +1547,18 @@ def scenes_of(date, segs=None, promoted_marks=None):
                     if s["a"] > p: nxt.append((p, s["a"]))
                     if s["b"] < q: nxt.append((s["b"], q))
             cut = nxt
-        return [(p, q) for p, q in cut if q - p >= 60_000]
+        return [(p, q) for p, q in cut if q - p >= minimum]
+
+    # 私密标签优先，不能被更早开始的公开标签覆盖，也不能丢失不足一分钟的私密片段。
+    for r in db.execute(f"select {LABEL_COLS} from labels where b_ms>? and a_ms<? "
+                        "order by coalesce(private,0) desc, a_ms, id", (a, b)):
+        lab = label_out(r)
+        if lab["scene"] or lab["activity"] or lab["private"]:
+            for p, q in free(max(a, lab["a"]), min(b, lab["b"]), minimum=1):
+                out.append({"a": p, "b": q, "scene": lab["scene"] or lab["activity"], "place": (place_names(p, q) or [None])[0],
+                            "source": "label", "private": lab["private"], "people": lab["people"], "filled": lab["note"] == "app 补"})
     if promoted_marks is None:
-        promoted_marks, _, _ = _molo_day_extras(date)
+        promoted_marks = []
     for mk in sorted(promoted_marks, key=lambda m: (int(m["end_ms"]) - int(m["start_ms"]), int(m["start_ms"]))):
         ma, mb = max(a, int(mk["start_ms"])), min(b, int(mk["end_ms"]))
         if mb - ma < 60_000:
@@ -1566,7 +1604,7 @@ def scenes_of(date, segs=None, promoted_marks=None):
                 cut.append(g); continue
             if g["a"] < x: cut.append({**g, "b": x})
             if g["b"] > y: cut.append({**g, "a": y})
-        out[:] = [g for g in cut if g["b"] - g["a"] >= 60_000]
+        out[:] = [g for g in cut if g["source"] == "label" or g["b"] - g["a"] >= 60_000]
     for x, y in trips:
         if y - x < 300_000:
             continue
@@ -1583,39 +1621,42 @@ def scenes_of(date, segs=None, promoted_marks=None):
                 cut.append(g); continue
             if g["a"] < x: cut.append({**g, "b": x})
             if g["b"] > y: cut.append({**g, "a": y})
-        out[:] = [g for g in cut if g["b"] - g["a"] >= 60_000]
+        out[:] = [g for g in cut if g["source"] == "label" or g["b"] - g["a"] >= 60_000]
         for p, q in free(x, y):
             out.append({"a": p, "b": q, "scene": h["scene"], "place": None, "source": "health", "private": False, "people": [], "health": h["kind"],
                         "guess": bool(h.get("guess")), "guess_why": h.get("why")})
     out.sort(key=lambda s: s["a"])
     if segs is None:
         segs = []
-        mark_cuts = sorted({t for mk in promoted_marks for t in (max(a, int(mk["start_ms"])), min(b, int(mk["end_ms"]))) if a < t < b})
+        mark_cuts = _scene_cuts(a, b, promoted_marks)
         for s, e in db.execute("select start_ms,end_ms from utt where start_ms>=? and start_ms<? order by start_ms", (a, b)).fetchall():
             crossed = bool(segs and mark_cuts and bisect.bisect_right(mark_cuts, segs[-1][0]) != bisect.bisect_right(mark_cuts, s))
             if not segs or s - segs[-1][1] > SEG_GAP_MS or crossed:
                 segs.append([s, e])
             segs[-1][1] = max(segs[-1][1], e)
     out.sort(key=lambda s: s["a"])
-    for s, e in segs:                                   # 每段对话都要落在某个场景里
-        if any(x["a"] <= s < x["b"] or x["a"] < e <= x["b"] for x in out):
-            for x in out:                               # 跨出场景边界的一点点：把非手动标记的场景拉长盖住
-                if x["source"] != "mark" and x["a"] <= s < x["b"] and e > x["b"]:
+    for s, e in segs:                                   # 每段对话按开始时间唯一归属某个场景，且绝不挤占手动标记边界
+        if any(x["a"] <= s < x["b"] for x in out):
+            for x in out:                               # 跨出非手动标记场景边界的一点点：拉长盖住但止步于下一场景起点
+                if x["source"] not in ("label", "mark") and x["a"] <= s < x["b"] and e > x["b"]:
                     nxt = next((y for y in out if y["a"] >= x["b"] and y is not x), None)
                     x["b"] = min(e, nxt["a"]) if nxt else e
             continue
-        near = min((x for x in out if x["source"] != "mark"), key=lambda x: min(abs(s - x["b"]), abs(x["a"] - e)), default=None)
-        if near and min(abs(s - near["b"]), abs(near["a"] - e)) <= SCENE_JOIN_MS:
-            # 防止拉长跨进手动标记区间
-            na, nb = min(near["a"], s), max(near["b"], e)
-            if not any(m["source"] == "mark" and m["a"] < nb and m["b"] > na for m in out):
+        nxt_after_s = next((y for y in out if y["a"] > s), None)
+        e_clip = min(e, nxt_after_s["a"]) if nxt_after_s else e
+        if e_clip <= s:
+            continue
+        near = min((x for x in out if x["source"] not in ("label", "mark")), key=lambda x: min(abs(s - x["b"]), abs(x["a"] - e_clip)), default=None)
+        if near and min(abs(s - near["b"]), abs(near["a"] - e_clip)) <= SCENE_JOIN_MS:
+            na, nb = min(near["a"], s), max(near["b"], e_clip)
+            if not any(m["source"] in ("label", "mark") and m["a"] < nb and m["b"] > na for m in out if m is not near):
                 near["a"], near["b"] = na, nb
                 continue
         talk = next((x for x in out if x["source"] == "talk" and s - x["b"] <= SCENE_TALK_GAP and s >= x["b"]), None)
-        if talk and not any(m["source"] == "mark" and m["a"] < e and m["b"] > talk["b"] for m in out):
-            talk["b"] = e
+        if talk and not any(m["source"] in ("label", "mark") and m["a"] < e_clip and m["b"] > talk["b"] for m in out):
+            talk["b"] = e_clip
         else:
-            out.append({"a": s, "b": e, "scene": "", "place": (place_names(s - 600_000, e) or [None])[0], "source": "talk", "private": False, "people": []})
+            out.append({"a": s, "b": e_clip, "scene": "", "place": (place_names(s - 600_000, e_clip) or [None])[0], "source": "talk", "private": False, "people": []})
         out.sort(key=lambda x: x["a"])
     i = 0
     while i < len(out) - 1:                             # 前后两个是同一个地方、同一个场景，中间又没隔多久：并成一个
@@ -1624,7 +1665,10 @@ def scenes_of(date, segs=None, promoted_marks=None):
             p["b"] = max(p["b"], q["b"]); del out[i + 1]
         else:
             if q["a"] < p["b"]:
-                q["a"] = p["b"]
+                if q["source"] == "mark" and p["source"] != "mark":
+                    p["b"] = q["a"]
+                else:
+                    q["a"] = p["b"]
             i += 1
     out = [x for x in out if x["b"] > x["a"]]
     for x in out:                                       # 路上：主要是走路还是坐车
@@ -1761,6 +1805,7 @@ create table if not exists cards(id integer primary key, day text, a_ms integer,
 create index if not exists cards_day on cards(day);
 create table if not exists card_runs(day text, a_ms integer, sig text, n integer, created_ms integer, primary key(day, a_ms));
 create table if not exists card_prefs(type text primary key, ignores integer default 0);
+create table if not exists mark_fb(day text, mark_id text, a_ms integer, b_ms integer, ok integer, fix text, created_ms integer, primary key(day, mark_id, a_ms));
 create table if not exists scene_fb(day text, a_ms integer, b_ms integer, ok integer, fix text, created_ms integer, primary key(day, a_ms));
 create table if not exists marks(device text, t_ms integer, note text, primary key(device, t_ms));
 """)
@@ -1898,8 +1943,13 @@ def ai_rows(date):
             for r in db.execute("select a_ms,b_ms,sig,body,created_ms from scene_ai where day=?", (date,)).fetchall()}
 
 
-def fb_rows(date):
-    return {r[0]: {"ok": bool(r[1]), "fix": r[2]} for r in db.execute("select a_ms, ok, fix from scene_fb where day=?", (date,)).fetchall()}
+def fb_rows(date, include_marks=False):
+    rows = {(r[0], ""): {"ok": bool(r[1]), "fix": r[2]}
+            for r in db.execute("select a_ms, ok, fix from scene_fb where day=?", (date,))}
+    if include_marks:
+        rows.update({(r[0], r[1]): {"ok": bool(r[2]), "fix": r[3]}
+                     for r in db.execute("select a_ms,mark_id,ok,fix from mark_fb where day=?", (date,))})
+    return rows
 
 
 def card_threshold(t):
@@ -2154,12 +2204,23 @@ async def post_feedback(req: web.Request):
         day_bounds(date)
     except (KeyError, ValueError, TypeError):
         return web.json_response({"error": "要 date 和 a"}, status=400)
-    s = next((x for x in scenes_of(date) if x["a"] == a), None)
+    promoted_marks, _, _, degraded = await _molo_day_extras_async(date, req)
+    if degraded:
+        return web.json_response({"error": "scene_metadata_unavailable"}, status=503)
+    s = next((x for x in scenes_of(date, promoted_marks=promoted_marks) if x["a"] == a), None)
     if not s:
         return web.json_response({"error": "这一段找不到了（可能刚重新切过）"}, status=404)
     ok, fix = bool(o.get("ok")), (str(o.get("fix") or "").strip() or None)
     now = int(time.time() * 1000)
-    if o.get("clear"):
+    if "mark_id" in o and o["mark_id"] != (s.get("mark_id") or ""):
+        return web.json_response({"error": "scene_changed"}, status=409)
+    if s.get("mark_id"):
+        if o.get("clear"):
+            db.execute("delete from mark_fb where day=? and mark_id=? and a_ms=?", (date, s["mark_id"], a))
+        else:
+            db.execute("insert or replace into mark_fb values(?,?,?,?,?,?,?)",
+                       (date, s["mark_id"], a, s["b"], int(ok and not fix), fix, now))
+    elif o.get("clear"):
         db.execute("delete from scene_fb where day=? and a_ms=?", (date, a))
     else:
         db.execute("insert or replace into scene_fb values(?,?,?,?,?,?)", (date, a, s["b"], 1 if ok and not fix else 0, fix, now))
@@ -2190,8 +2251,12 @@ async def get_scene(req: web.Request):
         day_a, day_b = day_bounds(date)
     except (KeyError, ValueError):
         return web.json_response({"error": "要 date 和 a"}, status=400)
-    promoted_marks, scene_cards, _ = _molo_day_extras(date)
-    s = next((x for x in scenes_of(date, promoted_marks=promoted_marks) if x["a"] == a), None)
+    promoted_marks, scene_cards, _, extras_degraded = await _molo_day_extras_async(date, req)
+    if extras_degraded:
+        return web.json_response({"error": "标记状态正忙，请稍后重试"}, status=503)
+    day_scenes = scenes_of(date, promoted_marks=promoted_marks)
+    scene_cards = _public_scene_cards(day_scenes, scene_cards)
+    s = next((x for x in day_scenes if x["a"] == a), None)
     if not s:
         return web.json_response({"error": "这一段找不到了"}, status=404)
     rows = scene_lines(s)
@@ -2211,18 +2276,19 @@ async def get_scene(req: web.Request):
             sig.pop("sleep", None)
     hr = db.execute("select t_ms,v from hr where kind='hr' and t_ms>=? and t_ms<? order by t_ms", (day_a, day_b)).fetchall()
     hr_t = [x[0] for x in hr]
-    v5r = db.execute("select body from scene_v5 where day=? and a_ms=?", (date, a)).fetchone()
+    v5r = db.execute("select body from scene_v5 where day=? and a_ms=? and b_ms=?", (date, a, s["b"])).fetchone()
     nsp = db.execute("select count(*) from sparks where day=? and a_ms=? and status in ('recent','rescued')", (date, a)).fetchone()[0]
     raw_v5 = v5_of(json.loads(v5r[0]) if v5r else None, s, hr, hr_t, nsp) if not s["private"] else None
-    raw_judge = honest((ai_rows(date).get(a) or {}).get("body"), tr, s) if not s["private"] else None
-    raw_summ = summ["body"] if summ and not s["private"] else None
+    judged = ai_rows(date).get(a)
+    raw_judge = honest(judged["body"], tr, s) if judged and judged["b"] == s["b"] and not s["private"] else None
+    raw_summ = summ["body"] if summ and summ["b"] == s["b"] and not s["private"] else None
     scard = _match_scene_card(s, scene_cards)
     eff_summ, eff_judge, eff_v5 = _enrich_scene_payload(s, scard, raw_summ, raw_judge, raw_v5)
     return web.json_response({"cov": cv, "trust": tr, "why": guess_note(s) or why_missing(s, cv, tr, cd), "cards": cards, "filled": bool(s.get("filled")), "guess": bool(s.get("guess")),
                               "a": s["a"], "b": s["b"], "title": scene_title(s), "scene": s["scene"], "place": s["place"], "source": s["source"], "mode": s.get("mode"),
                               "mark_id": s.get("mark_id"), "mark_tag": s.get("mark_tag"), "mark_title": s.get("mark_title") or None, "mark_note": s.get("mark_note") or None,
                               "signals": sig, "judge": eff_judge, "summ": eff_summ, "v5": eff_v5,
-                              "fb": fb_rows(date).get(a)}, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+                              "fb": fb_rows(date, bool(promoted_marks)).get((a, s.get("mark_id", "")))}, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
 
 # ---------- 0.14：下一批数据（用户 12-01 定的「全接」）----------
@@ -3573,7 +3639,10 @@ async def get_day(req: web.Request):
         a, b = day_bounds(date)
     except ValueError:
         return web.json_response({"error": "date 要写成 YYYY-MM-DD"}, status=400)
-    promoted_marks, scene_cards, extras_rev = _molo_day_extras(date)
+    promoted_marks, scene_cards, extras_rev, extras_degraded = await _molo_day_extras_async(date, req)
+    eff_extras_rev = f"degraded:{time.time_ns()}" if extras_degraded else extras_rev
+    if promoted_marks:
+        eff_extras_rev += str(db.execute("select count(*),max(created_ms) from mark_fb where day=?", (date,)).fetchone())
     # 这一天的数据有没有变过：App 每几秒问一次，带着上次的 rev，没变就只回一句「一样」，省流量
     # rev 只给一个短指纹（0.15）：拼起来的原串已经两百多字节，0.12 及以前的 App 按「不到 200 字节」认「一样」，会误报连不上
     rev = hashlib.sha1("-".join(str(x) for x in db.execute("""select
@@ -3595,13 +3664,13 @@ async def get_day(req: web.Request):
         (select count(*)||'.'||coalesce(max(updated_ms),0) from cards where day=?3),
         (select count(*)||'.'||coalesce(max(updated_ms),0) from labels where b_ms>?1 and a_ms<?2),
         (select count(*)||'.'||coalesce(max(created_ms),0) from scene_v5 where day=?3),
-        (select count(*)||'.'||coalesce(max(updated_ms),0) from sparks where day=?3)""", (a, b, date)).fetchone() + (get_ingest().day_queue_rev(a, b), extras_rev)).encode()).hexdigest()[:20]
-    if req.query.get("rev") == rev:
+        (select count(*)||'.'||coalesce(max(updated_ms),0) from sparks where day=?3)""", (a, b, date)).fetchone() + (get_ingest().day_queue_rev(a, b), eff_extras_rev)).encode()).hexdigest()[:20]
+    if not extras_degraded and req.query.get("rev") == rev:
         return web.json_response({"same": True, "rev": rev})
     rows = db.execute("select id,start_ms,end_ms,text,lang,who,spk,engine,pass,flags,conf,device,ver from utt where start_ms>=? and start_ms<? order by start_ms, id", (a, b)).fetchall()
     # 0.16：lite=1 时每段只给句数，不带原文（一天的原文占了九成流量：12-02 是 374 KB 里的 302 KB）；原文由 /v1/lines 分页取
     lite = req.query.get("lite") == "1"
-    mark_cuts = sorted({t for mk in promoted_marks for t in (max(a, int(mk["start_ms"])), min(b, int(mk["end_ms"]))) if a < t < b})
+    mark_cuts = _scene_cuts(a, b, promoted_marks)
     segs = []
     for r in rows:
         uid, s, e, who, spk, conf = r[0], r[1], r[2], r[5], r[6], r[10]
@@ -3609,7 +3678,7 @@ async def get_day(req: web.Request):
         if not segs or s - segs[-1]["end_ms"] > SEG_GAP_MS or crossed:
             segs.append({"start_ms": s, "end_ms": e, "lines": [], "n": 0, "n_clear": 0, "n_mine": 0, "talk_ms": 0, "_spk": set()})
         g = segs[-1]
-        g["end_ms"] = e
+        g["end_ms"] = max(g["end_ms"], e)
         hide = conf is not None and conf < CONF_HIDE
         g["n"] += 1
         if not hide:
@@ -3649,27 +3718,31 @@ async def get_day(req: web.Request):
     sent = {"audio": ch[4], "track": 0, "hr": 0}
     sent.update({k: v for k, v in db.execute("select kind, bytes from ingest where day=?", (date,)).fetchall()})
     acts, sound_ms = acts_of(a, b)
-    cache, judged, fbs = sum_rows(date), ai_rows(date), fb_rows(date)
+    cache, judged, fbs = sum_rows(date), ai_rows(date), fb_rows(date, bool(promoted_marks))
     cd = cov_data(a, b)
     ncards = dict(db.execute("select a_ms, count(*) from cards where day=? and state in ('new','saved') group by a_ms", (date,)).fetchall())
-    v5rows = {r[0]: json.loads(r[1]) for r in db.execute("select a_ms, body from scene_v5 where day=?", (date,)).fetchall()}
+    v5rows = {(r[0], r[1]): json.loads(r[2]) for r in db.execute("select a_ms, b_ms, body from scene_v5 where day=?", (date,)).fetchall()}
     nsp = dict(db.execute("select a_ms, count(*) from sparks where day=? and status in ('recent','rescued') group by a_ms", (date,)).fetchall())
     scenes = []
-    for x in scenes_of(date, [[g["start_ms"], g["end_ms"]] for g in segs], promoted_marks=promoted_marks):
+    day_scenes = scenes_of(date, [[g["start_ms"], g["end_ms"]] for g in segs], promoted_marks=promoted_marks)
+    scene_cards = _public_scene_cards(day_scenes, scene_cards)
+    for x in day_scenes:
         c = cache.get(x["a"])
         cv = scene_cov(x, cd)
         tr = trust_of(x, cv)
-        raw_judge = honest((judged.get(x["a"]) or {}).get("body"), tr, x) if not x["private"] else None
-        raw_summ = c["body"] if c and not x["private"] else None
-        raw_v5 = v5_of(v5rows.get(x["a"]), x, hr, hr_t, nsp.get(x["a"], 0)) if not x["private"] else None
+        j = judged.get(x["a"])
+        raw_judge = honest(j["body"], tr, x) if j and j["b"] == x["b"] and not x["private"] else None
+        raw_summ = c["body"] if c and c["b"] == x["b"] and not x["private"] else None
+        raw_v5 = v5_of(v5rows.get((x["a"], x["b"])), x, hr, hr_t, nsp.get(x["a"], 0)) if not x["private"] else None
         scard = _match_scene_card(x, scene_cards)
         eff_summ, eff_judge, eff_v5 = _enrich_scene_payload(x, scard, raw_summ, raw_judge, raw_v5)
         scenes.append({"a": x["a"], "b": x["b"], "scene": x["scene"], "place": x["place"], "title": scene_title(x), "source": x["source"], "mode": x.get("mode"),
+                       "private": bool(x.get("private")),
                        "mark_id": x.get("mark_id"), "mark_tag": x.get("mark_tag"), "mark_title": x.get("mark_title") or None, "mark_note": x.get("mark_note") or None,
                        "ai": (eff_summ.get("title") if isinstance(eff_summ, dict) else None) if not x["private"] else None,
                        # 0.13：AI 判断、总结、你点过的对 / 不对（旧 App 不认这几个字段，不影响）
                        "judge": eff_judge,
-                       "summ": eff_summ, "fb": fbs.get(x["a"]),
+                       "summ": eff_summ, "fb": fbs.get((x["a"], x.get("mark_id", ""))),
                        # 0.15：覆盖、标签、缺了的原因、这段有几张卡片、是不是你补的
                        "cov": cv, "trust": tr, "why": guess_note(x) or why_missing(x, cv, tr, cd), "cards": ncards.get(x["a"], 0), "filled": bool(x.get("filled")),
                        "guess": bool(x.get("guess")),

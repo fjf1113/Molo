@@ -365,6 +365,7 @@ create table if not exists day_events (
 
 create table if not exists scene_cards (
     card_key text primary key,
+    spans_json text not null default '[]',
     date text not null,
     a_ms integer not null,
     b_ms integer not null,
@@ -447,6 +448,7 @@ class MoloStateStore:
                 ("playbook_cards", "evidence_json text not null default '[]'"),
                 ("model_jobs", "cli_session_id text not null default ''"),
                 ("context_marks", "location text not null default ''"),
+                ("scene_cards", "spans_json text not null default '[]'"),
             )
             for tbl, col_def in migrations:
                 try:
@@ -601,6 +603,8 @@ class MoloStateStore:
                     crl = int(consecutive_rate_limits)
                 if auth_broken is not None:
                     ab = int(auth_broken)
+                    if not ab:
+                        le = None
                 if last_error is not None:
                     le = str(last_error)[:300]
             conn.execute(
@@ -1374,13 +1378,35 @@ class MoloStateStore:
 
     # ---------- Phase 1C: Context Marks ----------
 
+    def copy_day_marks_readonly(self, source_dir: Path, date_str: str) -> None:
+        """演练库只导入当天的标记快照。禁止对正式库初始化、迁移或切换 journal_mode。"""
+        path = (source_dir / "molo_state.db").resolve()
+        marks = []
+        if path.exists():
+            with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as src:
+                src.row_factory = sqlite3.Row
+                if src.execute("select 1 from sqlite_master where type='table' and name='context_marks'").fetchone():
+                    marks = [dict(r) for r in src.execute("select * from context_marks where date=?", (date_str,))]
+        with self.write_tx() as conn:
+            conn.execute("delete from context_marks where date=?", (date_str,))
+            conn.execute("delete from scene_cards where date=? and stage='scene_backfill'", (date_str,))
+            conn.executemany(
+                "insert or replace into context_marks(mark_id,date,start_ms,end_ms,tag,location,title,note,"
+                "exclude_from_review,source,created_ms,updated_ms) values(:mark_id,:date,:start_ms,:end_ms,:tag,"
+                ":location,:title,:note,:exclude_from_review,:source,:created_ms,:updated_ms)",
+                [{"location": "", **m} for m in marks],
+            )
+
+    @staticmethod
+    def day_marks_in_tx(conn, date_str):
+        return [dict(r) for r in conn.execute(
+            "select * from context_marks where date=? order by start_ms, created_ms, mark_id", (date_str,)
+        )]
+
     def list_context_marks(self, date_str: Optional[str] = None, limit: int = 100) -> list[dict[str, Any]]:
         with self.read_tx() as conn:
             if date_str:
-                rows = conn.execute(
-                    "select * from context_marks where date=? order by start_ms asc, created_ms asc",
-                    (date_str,),
-                ).fetchall()
+                return self.day_marks_in_tx(conn, date_str)
             else:
                 rows = conn.execute(
                     "select * from context_marks order by date desc, start_ms desc limit ?",
@@ -1405,6 +1431,25 @@ class MoloStateStore:
         ts = now_ms()
         mid = (mark_id or "").strip() or f"mk-{uuid.uuid4().hex[:10]}"
         with self.write_tx() as conn:
+            old = conn.execute(
+                "select date, start_ms, end_ms, tag, location, title, note, exclude_from_review from context_marks where mark_id=?",
+                (mid,),
+            ).fetchone()
+            new_end = int(end_ms) if end_ms is not None else None
+            new_excl = 1 if exclude_from_review else 0
+            if old is not None and (
+                str(old["date"]) != date_str
+                or int(old["start_ms"]) != int(start_ms)
+                or old["end_ms"] != new_end
+                or str(old["tag"]) != tag
+                or (old["location"], old["title"], old["note"]) != (location, title, note)
+                or int(old["exclude_from_review"]) != new_excl
+            ):
+                conn.execute("delete from scene_cards where mark_id=?", (mid,))
+            if new_excl and (not old or not old["exclude_from_review"] or old["date"] != date_str
+                             or old["start_ms"] != start_ms or old["end_ms"] != new_end):
+                conn.execute("delete from scene_cards where date=? and a_ms<? and b_ms>?",
+                             (date_str, new_end or int(start_ms) + 900_000, int(start_ms)))
             conn.execute(
                 """
                 insert into context_marks(
@@ -1424,8 +1469,8 @@ class MoloStateStore:
                     updated_ms=excluded.updated_ms
                 """,
                 (
-                    mid, date_str, int(start_ms), int(end_ms) if end_ms is not None else None,
-                    tag, location, title, note, 1 if exclude_from_review else 0, source, ts, ts,
+                    mid, date_str, int(start_ms), new_end,
+                    tag, location, title, note, new_excl, source, ts, ts,
                 ),
             )
             row = conn.execute("select * from context_marks where mark_id=?", (mid,)).fetchone()
@@ -1468,6 +1513,16 @@ class MoloStateStore:
             if b_ms <= a_ms:
                 continue
             mark_id = str(item.get("mark_id") or "").strip()
+            if mark_id:
+                mk_row = conn.execute(
+                    "select date, start_ms, end_ms, exclude_from_review from context_marks where mark_id=?",
+                    (mark_id,),
+                ).fetchone()
+                if mk_row is None or int(mk_row["exclude_from_review"]) != 0 or str(mk_row["date"]) != date_str:
+                    continue
+                mk_end = mk_row["end_ms"]
+                if mk_end is None or a_ms < int(mk_row["start_ms"]) or b_ms > int(mk_end):
+                    continue
             card_key = str(item.get("card_key") or "").strip() or (
                 f"{date_str}:mk:{mark_id}" if mark_id else f"{date_str}:sc:{a_ms}"
             )
@@ -1489,9 +1544,10 @@ class MoloStateStore:
                 insert into scene_cards(
                     card_key, date, a_ms, b_ms, mark_id, stage, scene_name,
                     title, gist, quote_text, quote_who, quote_t_ms, good, improve,
-                    source_origin, updated_ms
-                ) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_origin, updated_ms, spans_json
+                ) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 on conflict(card_key) do update set
+                    spans_json=excluded.spans_json,
                     a_ms=excluded.a_ms,
                     b_ms=excluded.b_ms,
                     mark_id=excluded.mark_id,
@@ -1510,7 +1566,7 @@ class MoloStateStore:
                 (
                     card_key, date_str, a_ms, b_ms, mark_id, stage, scene_name,
                     title, gist, quote_text, quote_who, quote_t_ms, good, improve,
-                    source_origin, now,
+                    source_origin, now, json.dumps(item.get("spans") or [(a_ms, b_ms)]),
                 ),
             )
             written += 1
@@ -1521,6 +1577,10 @@ class MoloStateStore:
             return 0
         with self.write_tx() as conn:
             return self.upsert_scene_cards_in_tx(conn, date_str, cards)
+
+    def delete_scene_cards_for_stage_in_tx(self, conn: sqlite3.Connection, date_str: str, stage: str) -> int:
+        cur = conn.execute("delete from scene_cards where date=? and stage=?", (date_str, stage))
+        return cur.rowcount
 
     # ---------- Phase 1C: Speaker Personas ----------
 

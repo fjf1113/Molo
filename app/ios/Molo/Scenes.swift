@@ -58,9 +58,10 @@ struct DayScene: Identifiable, Equatable {
     var markNote: String? = nil
     var id: Int { a }
     static func == (l: DayScene, r: DayScene) -> Bool {
-        l.a == r.a && l.b == r.b && l.ai == r.ai && l.judge == r.judge && l.summ == r.summ && l.fb == r.fb
+        l.a == r.a && l.b == r.b && l.name == r.name && l.place == r.place && l.ai == r.ai
+            && l.judge == r.judge && l.summ == r.summ && l.fb == r.fb
             && l.trust == r.trust && l.cards == r.cards && l.filled == r.filled && l.v5 == r.v5
-            && l.markId == r.markId && l.markTitle == r.markTitle && l.markNote == r.markNote
+            && l.markId == r.markId && l.markTag == r.markTag && l.markTitle == r.markTitle && l.markNote == r.markNote
             && l.segments.map(\.count) == r.segments.map(\.count)
     }
     var inferred: Bool { trust == "nopend" && fb?.fix == nil && !filled }    // 没录音，判断只是推测
