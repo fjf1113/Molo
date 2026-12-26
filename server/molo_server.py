@@ -89,7 +89,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.2.6"
+VERSION = "1.2.7"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -921,6 +921,11 @@ async def get_overview(req: web.Request):
         dumps=lambda o: json.dumps(o, ensure_ascii=False), headers={"Cache-Control": "no-store"})
 
 
+# 导出与模型输入按整句排除私密区间，包括从公开段跨入私密段的句子。
+PUBLIC_UTT = """not exists (select 1 from labels l where l.private
+                and l.a_ms < max(utt.end_ms, utt.start_ms+1) and l.b_ms > utt.start_ms)"""
+
+
 async def get_export(req: web.Request):
     """把标注连同那段时间的数据一起导出来（给 AI 当例子、或者拿来对答案）：每条标注带上当时的句子、各种声音多久、去过哪、心率、走了多远。"""
     out = []
@@ -934,7 +939,7 @@ async def get_export(req: web.Request):
             out.append(lab)
             continue
         lines = [{"t": s, "end": e, "who": who, "text": text, "flags": flags or "", "draft": pas == 1, "conf": conf, "unclear": conf is not None and conf < CONF_HIDE}
-                 for s, e, who, text, flags, pas, conf in db.execute("select start_ms,end_ms,who,text,flags,pass,conf from utt where start_ms>=? and start_ms<? order by start_ms,id", (a, b)).fetchall()]
+                 for s, e, who, text, flags, pas, conf in db.execute(f"select start_ms,end_ms,who,text,flags,pass,conf from utt where start_ms>=? and start_ms<? and {PUBLIC_UTT} order by start_ms,id", (a, b)).fetchall()]
         sound = {}
         for sp, mu, top, dbv, ms in db.execute("select speech,music,top,db,end_ms-start_ms from sound where start_ms>=? and start_ms<?", (a, b)).fetchall():
             k = kind_of(sp, mu, top, dbv)
@@ -1446,11 +1451,12 @@ async def _molo_day_extras_async(date, req: web.Request):
 
 
 def _public_scene_cards(scenes, cards):
-    private = [(s["a"], s["b"]) for s in scenes if s["private"]]
-    if not private:
+    protected = [s for s in scenes if s["private"] or s.get("mark_id")]
+    if not protected:
         return cards
     return [c for c in cards if not any(
-        x < b and y > a for x, y in (c.get("spans") or [(c["a_ms"], c["b_ms"])]) for a, b in private
+        x < s["b"] and y > s["a"] and (s["private"] or s["mark_id"] != c.get("mark_id"))
+        for x, y in (c.get("spans") or [(c["a_ms"], c["b_ms"])]) for s in protected
     )]
 
 
@@ -1577,7 +1583,7 @@ def scenes_of(date, segs=None, promoted_marks=None):
         out.sort(key=lambda s: s["a"])
     for lab in all_labels:
         if not lab["private"] and (lab["scene"] or lab["activity"]):
-            for p, q in free(max(a, lab["a"]), min(b, lab["b"])):
+            for p, q in free(max(a, lab["a"]), min(b, lab["b"]), minimum=1):
                 out.append({"a": p, "b": q, "scene": lab["scene"] or lab["activity"], "place": (place_names(p, q) or [None])[0],
                             "source": "label", "private": False, "people": lab["people"], "filled": lab["note"] == "app 补"})
         out.sort(key=lambda s: s["a"])
@@ -1685,8 +1691,9 @@ def scenes_of(date, segs=None, promoted_marks=None):
     return out
 
 
-def scene_lines(s):
-    return db.execute("select id,start_ms,end_ms,text,who,spk,conf from utt where start_ms>=? and start_ms<? order by start_ms, id", (s["a"], s["b"])).fetchall()
+def scene_lines(s, *, for_model=False):
+    guard = f" and {PUBLIC_UTT}" if for_model else ""
+    return db.execute(f"select id,start_ms,end_ms,text,who,spk,conf from utt where start_ms>=? and start_ms<?{guard} order by start_ms, id", (s["a"], s["b"])).fetchall()
 
 
 def scene_sig(rows):
@@ -1723,7 +1730,7 @@ async def summarize_scene(http, date, s, rows):
     head = f"场景：{scene_title(s)}" + (f"（地点：{s['place']}）" if s.get("place") and s["place"] != scene_title(s) else "") + f"\n时间：{clock_of(s['a'])}–{clock_of(s['b'])}\n"
     if s.get("people"):
         head += "在场的人：" + "、".join(s["people"]) + "\n"
-    out = await llm_json(http, SUM_SYSTEM, head + "\n" + body, 8000, timeout=240)
+    out = await llm_json(http, SUM_SYSTEM, head + "\n" + body, 8000, timeout=240, public_ranges=[_model_range(s, rows)])
     return {"title": str(out.get("title") or "")[:24], "gist": str(out.get("gist") or ""),
             "points": [str(x) for x in (out.get("points") or [])][:4], "todos": [str(x) for x in (out.get("todos") or [])][:5]}
 
@@ -1742,11 +1749,13 @@ def scene_plan(date):
     now = int(time.time() * 1000)
     cache, plan = sum_rows(date), []
     for s in scenes_of(date):
-        rows = scene_lines(s)
+        rows = scene_lines(s, for_model=True)
         clear = [r for r in rows if r[6] is None or r[6] >= CONF_HIDE]
         chars = sum(len(r[3]) for r in clear)
         sig = scene_sig(rows)
         c = cache.get(s["a"])
+        if s["private"] or (c and c["b"] != s["b"]):
+            c = None
         live = s["b"] > now - FINAL_AFTER_MS            # 场景还在进行（最后几分钟还有话）
         if s["private"]:
             state = "private"
@@ -1826,12 +1835,21 @@ CARD_TYPES = ("express", "stress", "todo", "followup", "care")
 BASE = {"at": 0.0, "v": 65}
 
 
-async def llm_json(http, system, user, max_tokens=8000, timeout=300):
+def _model_range(s, rows):
+    return s["a"], max(s["b"], max((r[2] for r in rows), default=s["b"]))
+
+
+async def llm_json(http, system, user, max_tokens=8000, timeout=300, *, public_ranges=()):
     """问大模型（YUYIN_LLM_PROVIDER 选哪家），回 JSON；没回 JSON 再来一次。"""
     if not llm_key():
         raise RuntimeError("AI is off (YUYIN_LLM_PROVIDER)")
+    def check_privacy():
+        for a, b in public_ranges:
+            if db.execute("select 1 from labels where private and a_ms<? and b_ms>? limit 1", (b, a)).fetchone():
+                raise RuntimeError("scene_became_private")
     system = system + LANG_RULE
     for _ in range(2):
+        check_privacy()
         if LLM_PROVIDER == "claude-cli":
             text = await claude_cli_chat(system + "\n\n只输出 JSON 本身，不要代码块，也不要别的文字。", user, timeout=timeout)
         elif LLM_PROVIDER == "anthropic":
@@ -1845,6 +1863,7 @@ async def llm_json(http, system, user, max_tokens=8000, timeout=300):
                     raise RuntimeError(f"LLM {r.status}: {(await r.text())[:160]}")
                 o = await r.json()
             text = o["choices"][0]["message"].get("content") or ""
+        check_privacy()
         m = re.search(r"\{.*\}", text, re.S)
         try:
             return json.loads(m.group(0) if m else text)
@@ -1984,7 +2003,7 @@ async def judge_scene(http, date, s, rows, summ, cv=None, trust="full"):
     names = {"sleep": "睡眠", "workout": "锻炼", "noise": "环境噪音（dB）", "sun_min": "日照（分钟）", "spo2": "血氧（%）", "temp": "睡觉时手腕温度（℃）",
              "wifi": "连的 Wi-Fi（分钟）", "audio": "连着的耳机 / 音箱 / 车（分钟）", "charging_min": "手机在充电（分钟）", "cal": "日历上的事"}
     head.update({names[k]: sig[k] for k in names if k in sig})
-    out = await llm_json(http, JUDGE_SYSTEM, json.dumps(head, ensure_ascii=False), 6000)
+    out = await llm_json(http, JUDGE_SYSTEM, json.dumps(head, ensure_ascii=False), 6000, public_ranges=[_model_range(s, rows)])
     j = {"doing": str(out.get("doing") or "")[:24], "short": str(out.get("short") or "")[:6] or None, "sure": str(out.get("sure") or ""),
          "why": [str(x) for x in (out.get("why") or [])][:3], "body": out.get("body") or None, "tip": out.get("tip") or None}
     if trust in ("nopend", "none"):                      # 写完再查：没录音的段不许说「安静、没人说话」
@@ -2012,7 +2031,8 @@ async def cards_for_scene(http, date, s, rows, judge, summ, cards=True):
     head["关注主题"] = [t["label"] for t in fp["topics"] if t.get("on")] or ["其他"]
     if fp["filter_media"]:
         head["注意"] = "视频、播客、外放的声音不算「我」的想法，不要写成灵感"
-    out = await llm_json(http, CARD_SYSTEM, json.dumps(head, ensure_ascii=False) + "\n\n对话：\n" + "\n".join(text))
+    out = await llm_json(http, CARD_SYSTEM, json.dumps(head, ensure_ascii=False) + "\n\n对话：\n" + "\n".join(text),
+                         public_ranges=[_model_range(s, rows)])
     save_v5(date, s, clear, out, sig)
     if not cards:                                       # 0.18：句子不够 30 句只写复盘和灵感，不出卡片（和以前一样）
         return 0
@@ -2080,6 +2100,8 @@ async def think(app, date, force=False):
                         log(f"大脑 {date} {clock_of(s['a'])} 总结没写成：{e}")
                 jsig = f'{p["sig"]}|{s["b"] // 600_000}|{scene_title(s)}|{trust}'
                 j = judged.get(s["a"])
+                if j and j["b"] != s["b"]:
+                    j = None
                 if not j or (j["sig"] != jsig and now - j["at"] > 15 * 60_000):
                     try:
                         body = await judge_scene(http, date, s, p["rows"], summ, cv, trust)
@@ -2107,7 +2129,8 @@ async def think(app, date, force=False):
         judged = ai_rows(date)
         TN = {"full": "录音、心率都有", "nopend": "没有录音（吊坠不在线），判断只是推测", "nowatch": "没有心率", "none": "没有数据"}
         items = [{"时间": f'{clock_of(p["s"]["a"])}–{clock_of(p["s"]["b"])}', "场景": scene_title(p["s"]), "判断": judged[p["s"]["a"]]["body"].get("doing"),
-                  "总结": ((p["cache"] or {}).get("body") or {}).get("title"), "数据": TN.get(p.get("trust"), "")} for p in plan if p["s"]["a"] in judged]
+                  "总结": ((p["cache"] or {}).get("body") or {}).get("title"), "数据": TN.get(p.get("trust"), "")}
+                 for p in plan if not p["s"]["private"] and judged.get(p["s"]["a"], {}).get("b") == p["s"]["b"]]
         if items:
             da, db_ = day_bounds(date)
             ex = extra_signals(da, db_)
@@ -2118,7 +2141,8 @@ async def think(app, date, force=False):
             old = db.execute("select sig, created_ms from day_ai where day=?", (date,)).fetchone()
             if not old or (old[0] != dsig and now - old[1] > 30 * 60_000):
                 try:
-                    out = await llm_json(http, DAY_SYSTEM, json.dumps(items, ensure_ascii=False), 4000)
+                    out = await llm_json(http, DAY_SYSTEM, json.dumps(items, ensure_ascii=False), 4000,
+                                         public_ranges=[_model_range(p["s"], p["rows"]) for p in plan if not p["s"]["private"]])
                     body = {"headline": str(out.get("headline") or ""), "highlights": [str(x) for x in (out.get("highlights") or [])][:3],
                             "body": out.get("body") or None, "tip": out.get("tip") or None}
                     db.execute("insert or replace into day_ai values(?,?,?,?)", (date, dsig, json.dumps(body, ensure_ascii=False), int(time.time() * 1000)))
@@ -2273,7 +2297,9 @@ async def get_scene(req: web.Request):
     cv = scene_cov(s, cd)
     tr = trust_of(s, cv)
     cols = "id,day,a_ms,b_ms,scene,type,title,body,quote,better,action,score,urgent,urgent_why,ctx,state,created_ms,updated_ms"
-    cards = [card_out(r) for r in db.execute(f"select {cols} from cards where day=? and a_ms=? and state in ('new','saved','done') order by urgent desc, score desc", (date, a)).fetchall()]
+    cards = [] if s["private"] else [card_out(r) for r in db.execute(
+        f"select {cols} from cards where day=? and a_ms=? and b_ms=? and state in ('new','saved','done') order by urgent desc, score desc",
+        (date, a, s["b"]))]
     sig = scene_signals(s, rows)
     if isinstance(sig.get("sleep"), list):
         # 过滤掉无手表/HealthKit 时 guess_sleep 产生的简略条目，避免 iOS SceneDetail.Sleep 解码缺字段报错
@@ -3274,7 +3300,8 @@ async def count_habit(http, h, date, s, rows, sig):
         hits = []
         for k in range(0, len(items), 80):
             chunk = [ln for it in items[k:k + 80] for ln in it]
-            out = await llm_json(http, COUNT_SYSTEM, json.dumps({"习惯": h["name"], "哪些算": h["rule"]}, ensure_ascii=False) + "\n\n对话（只摘了我说的话和前一句）：\n" + "\n".join(chunk), 12000)
+            out = await llm_json(http, COUNT_SYSTEM, json.dumps({"习惯": h["name"], "哪些算": h["rule"]}, ensure_ascii=False) + "\n\n对话（只摘了我说的话和前一句）：\n" + "\n".join(chunk), 12000,
+                                 public_ranges=[_model_range(s, rows)])
             hits += out.get("hits") or []
         for x in hits:
             t, tx = str(x.get("t") or ""), str(x.get("text") or "")
@@ -3651,6 +3678,11 @@ async def get_day(req: web.Request):
     eff_extras_rev = f"degraded:{time.time_ns()}" if extras_degraded else extras_rev
     if promoted_marks:
         eff_extras_rev += str(db.execute("select count(*),max(created_ms) from mark_fb where day=?", (date,)).fetchone())
+    # 跨午夜的句子归到前一天，次日的私密标签不在当天 scenes 内。
+    private_tail = {r[0] for r in db.execute(
+        f"select id from utt where start_ms>=? and start_ms<? and end_ms>? and not ({PUBLIC_UTT})", (a, b, b))}
+    if private_tail:
+        eff_extras_rev += str(sorted(private_tail))
     # 这一天的数据有没有变过：App 每几秒问一次，带着上次的 rev，没变就只回一句「一样」，省流量
     # rev 只给一个短指纹（0.15）：拼起来的原串已经两百多字节，0.12 及以前的 App 按「不到 200 字节」认「一样」，会误报连不上
     rev = hashlib.sha1("-".join(str(x) for x in db.execute("""select
@@ -3697,6 +3729,8 @@ async def get_day(req: web.Request):
                 g["_spk"].add(spk or 0)
         if not lite:
             g["lines"].append(line_out(r))
+            if uid in private_tail:
+                g["lines"][-1]["private"] = True
     for g in segs:
         g["n_others"] = len(g.pop("_spk"))
     loc = db.execute("select t_ms,lat,lon,name,hacc from track where t_ms>=? and t_ms<? order by t_ms", (a - 6 * 3600_000, b)).fetchall()
@@ -3728,7 +3762,8 @@ async def get_day(req: web.Request):
     acts, sound_ms = acts_of(a, b)
     cache, judged, fbs = sum_rows(date), ai_rows(date), fb_rows(date, bool(promoted_marks))
     cd = cov_data(a, b)
-    ncards = dict(db.execute("select a_ms, count(*) from cards where day=? and state in ('new','saved') group by a_ms", (date,)).fetchall())
+    ncards = {(x, y): n for x, y, n in db.execute(
+        "select a_ms,b_ms,count(*) from cards where day=? and state in ('new','saved') group by a_ms,b_ms", (date,))}
     v5rows = {(r[0], r[1]): json.loads(r[2]) for r in db.execute("select a_ms, b_ms, body from scene_v5 where day=?", (date,)).fetchall()}
     nsp = dict(db.execute("select a_ms, count(*) from sparks where day=? and status in ('recent','rescued') group by a_ms", (date,)).fetchall())
     scenes = []
@@ -3752,7 +3787,7 @@ async def get_day(req: web.Request):
                        "judge": eff_judge,
                        "summ": eff_summ, "fb": fbs.get((x["a"], x.get("mark_id", ""))),
                        # 0.15：覆盖、标签、缺了的原因、这段有几张卡片、是不是你补的
-                       "cov": cv, "trust": tr, "why": guess_note(x) or why_missing(x, cv, tr, cd), "cards": ncards.get(x["a"], 0), "filled": bool(x.get("filled")),
+                       "cov": cv, "trust": tr, "why": guess_note(x) or why_missing(x, cv, tr, cd), "cards": 0 if x["private"] else ncards.get((x["a"], x["b"]), 0), "filled": bool(x.get("filled")),
                        "guess": bool(x.get("guess")),
                        # 0.18（v5 今日页）：做得好 / 可改进 / 代表性原话 / 压力分 / 这段出了几条灵感（旧 App 不认，不影响）
                        "v5": eff_v5})

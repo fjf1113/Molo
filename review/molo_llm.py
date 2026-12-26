@@ -1133,7 +1133,8 @@ def _run_primary_stage_with_provider(
     active_todos_hint: list[dict[str, Any]],
     user_profile: str,
     user_context_prefix: str,
-    scene_candidates_block: str,
+    scene_candidates: list[dict[str, Any]],
+    tz_off: int,
     quota_day_key: str,
     fence_token: int,
     lease_owner: str,
@@ -1143,7 +1144,7 @@ def _run_primary_stage_with_provider(
     ctx_block = clamp_utf8("\n".join(_format_utt_line(u, ctx_tag="参考上下文") for u in context_utts[:20]), 4000)
     arg_overhead = 0 if pass_via_stdin else 3  # "-p="
 
-    def _build_final_prompt(main_text: str, supp_text: str) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    def _render(main_text: str, supp_text: str, scene_candidates_block: str):
         if stage == "work_base":
             return (
                 build_work_prompt(
@@ -1163,6 +1164,30 @@ def _run_primary_stage_with_provider(
             ("life_headline", "growth_insights", "todos", "reminder_actions"),
             ("growth_insights", "todos", "playbook_cards", "reminder_actions", "work_supplement", "scene_cards"),
         )
+
+    sent_ids = set()
+
+    def _build_final_prompt(main_text, supp_text):
+        # 先保住主复盘原文与已有上下文，场景卡只用本次调用的剩余预算。
+        result = _render(main_text, supp_text, "")
+        sent_ids.clear()
+        if utf8_len(result[0]) + arg_overhead >= single_max_b:
+            return result
+        selected = []
+        for c in sorted(scene_candidates, key=lambda item: not item.get("mark_id")):
+            block = format_scene_candidates_block([*selected, c], tz_offset_hours=tz_off)
+            trial = _render(main_text, supp_text, block)
+            if utf8_len(trial[0]) + arg_overhead <= single_max_b:
+                result = trial
+                selected.append(c)
+                sent_ids.add(c["scene_id"])
+        return result
+
+    def _validated_data(data):
+        if "scene_cards" in data:
+            data["scene_cards"] = [c for c in data["scene_cards"] or []
+                                   if isinstance(c, dict) and str(c.get("scene_id")) in sent_ids]
+        return data
 
     lres = store.reserve_logical_stage(
         provider=provider_name, quota_day_key=quota_day_key, date_str=date_str, stage=stage,
@@ -1197,7 +1222,7 @@ def _run_primary_stage_with_provider(
             )
             if not settled and fence_token > 0:
                 return {"ok": False, "status": "lease_fenced", "reason": "logical_settle_fenced"}
-            data = res["data"]
+            data = _validated_data(res["data"])
             data.pop("_cli_session_id", None)
             data["_provider"] = actual_provider_tag
             data["_model"] = model_name
@@ -1207,11 +1232,13 @@ def _run_primary_stage_with_provider(
             digest = raw_main_text + ("\n" + raw_supp_text if raw_supp_text else "")
             return {"ok": True, "data": data, "digest": digest, "_actual_provider": actual_provider_tag}
 
-        batches, _ = partition_utterances_utf8(all_writable, map_max_b)
+        map_overhead = utf8_len(build_map_prompt(date_str, stage, 0, 1, "")) + arg_overhead + 32
+        batches, _ = partition_utterances_utf8(all_writable, min(map_max_b, single_max_b - map_overhead))
         map_outputs: list[dict[str, Any]] = []
         side_todos: list[dict[str, Any]] = []
         side_cancellations: list[dict[str, Any]] = []
         covered_ranges_seen: list[tuple[str, int, int]] = []
+        used_model = False
         for b in batches:
             mp = build_map_prompt(date_str, stage, b["batch_index"], len(batches), b["text"])
             bh = sha256_short(mp)
@@ -1228,6 +1255,7 @@ def _run_primary_stage_with_provider(
             if not res.get("ok"):
                 store.settle_logical_stage_by_id(lres_id, succeeded=False, fence_token=fence_token, lease_owner=lease_owner)
                 return res
+            used_model |= not res.get("cached")
             covered_ranges_seen.extend(b["source_ranges"])
             map_outputs.append(
                 _compact_map_output(
@@ -1274,6 +1302,7 @@ def _run_primary_stage_with_provider(
                 if not res.get("ok"):
                     store.settle_logical_stage_by_id(lres_id, succeeded=False, fence_token=fence_token, lease_owner=lease_owner)
                     return res
+                used_model |= not res.get("cached")
                 next_items.append(
                     _compact_map_output(
                         res["data"], batch_out_max_b, side_todos=side_todos, side_cancellations=side_cancellations
@@ -1301,11 +1330,11 @@ def _run_primary_stage_with_provider(
             store.settle_logical_stage_by_id(lres_id, succeeded=False, fence_token=fence_token, lease_owner=lease_owner)
             return res
         settled = store.settle_logical_stage_by_id(
-            lres_id, succeeded=True, fence_token=fence_token, lease_owner=lease_owner
+            lres_id, succeeded=used_model or not res.get("cached"), fence_token=fence_token, lease_owner=lease_owner
         )
         if not settled and fence_token > 0:
             return {"ok": False, "status": "lease_fenced", "reason": "logical_settle_fenced"}
-        data = res["data"]
+        data = _validated_data(res["data"])
         existing_todo_keys = {(str(t.get("source_key") or ""), str(t.get("title") or "").strip()) for t in (data.get("todos") or []) if isinstance(t, dict)}
         for st_item in side_todos:
             tk = (str(st_item.get("source_key") or ""), str(st_item.get("title") or "").strip())
@@ -1363,7 +1392,6 @@ def run_primary_stage_codex(
         raise ValueError("allow_paid_api_fallback 必须保持 false")
 
     tz_off = int(cfg.get("timezone_offset_hours", 8))
-    scene_candidates_block = format_scene_candidates_block(scene_candidates or [], tz_offset_hours=tz_off)
 
     provider = "mock" if force_mock else str(llm_cfg.get("provider") or "codex-cli")
     if provider == "mock":
@@ -1401,7 +1429,7 @@ def run_primary_stage_codex(
     d_log_lim = max(1, min(10, int(quotas.get("codex_daily_logical_limit", 5))))
     d_phys_lim = max(d_log_lim, int(quotas.get("codex_daily_physical_limit", 24)))
     timeout_sec = int(llm_cfg.get("timeout_sec", 240))
-    single_max_b = min(140_000, max(12_000, int(llm_cfg.get("single_pass_max_bytes", 120_000))))
+    single_max_b = min(140_000, int(llm_cfg.get("single_pass_max_bytes", 120_000)))
     map_max_b = min(110_000, max(8_000, int(llm_cfg.get("map_batch_max_bytes", 96_000))))
     batch_out_max_b = min(4_500, max(1_500, int(llm_cfg.get("max_batch_output_bytes", 4_000))))
     group_max_b = min(100_000, max(8_000, int(llm_cfg.get("group_reduce_max_bytes", 90_000))))
@@ -1419,7 +1447,7 @@ def run_primary_stage_codex(
             store=store, date_str=date_str, stage=stage,
             writable_utts=writable_utts, work_supp_utts=work_supp_utts, context_utts=context_utts,
             active_todos_hint=active_todos_hint, user_profile=user_profile, user_context_prefix=user_context_prefix,
-            scene_candidates_block=scene_candidates_block,
+            scene_candidates=scene_candidates or [], tz_off=tz_off,
             quota_day_key=quota_day_key, fence_token=fence_token, lease_owner=lease_owner, runner_fn=runner_fn,
         )
     else:
@@ -1433,7 +1461,7 @@ def run_primary_stage_codex(
     can_failover = (
         bool(llm_cfg.get("failover_to_gemini", False))
         and bool(so_cfg.get("enabled", True))
-        and res.get("status") in ("deferred_quota", "rate_limited", "blocked")
+        and (res.get("status") in ("deferred_quota", "rate_limited", "blocked") or res.get("reason") == "auth_expired")
     )
     if not can_failover:
         return res
@@ -1458,9 +1486,11 @@ def run_primary_stage_codex(
                 "gemini", auth_broken=1, last_error=g_msg, fence_token=fence_token, lease_owner=lease_owner
             )
             return res
+        if store.get_provider_health("gemini").get("auth_broken"):
+            store.update_provider_health("gemini", auth_broken=0, fence_token=fence_token, lease_owner=lease_owner)
     g_log_lim = max(1, min(10, int(quotas.get("gemini_daily_logical_limit", 5))))
     g_phys_lim = max(g_log_lim, int(quotas.get("gemini_daily_physical_limit", 16)))
-    g_max_b = min(60_000, max(20_000, int(so_cfg.get("max_prompt_bytes", 58_000))))
+    g_max_b = min(60_000, int(so_cfg.get("max_prompt_bytes", 58_000)))
     g_map_b = min(42_000, max(12_000, g_max_b - 14_000))
     g_model = str(so_cfg.get("model") or "gemini-4-neon-high")
     g_timeout = int(so_cfg.get("timeout_sec", 210))
@@ -1472,7 +1502,7 @@ def run_primary_stage_codex(
         store=store, date_str=date_str, stage=stage,
         writable_utts=writable_utts, work_supp_utts=work_supp_utts, context_utts=context_utts,
         active_todos_hint=active_todos_hint, user_profile=user_profile, user_context_prefix=user_context_prefix,
-        scene_candidates_block=scene_candidates_block,
+        scene_candidates=scene_candidates or [], tz_off=tz_off,
         quota_day_key=quota_day_key, fence_token=fence_token, lease_owner=lease_owner, runner_fn=runner_fn,
     )
     if fb.get("ok"):
@@ -1490,6 +1520,7 @@ def _hierarchical_compress_for_gemini(
     stage: str,
     digest_text: str,
     target_bytes: int,
+    max_arg_bytes: int,
     agy_cmd: list[str],
     model_name: str,
     timeout_sec: int,
@@ -1502,25 +1533,31 @@ def _hierarchical_compress_for_gemini(
 ) -> dict[str, Any]:
     """P1-04: Zero silent middle-truncation! Hierarchical lossless compression when Gemini digest exceeds budget."""
     lines = [ln for ln in digest_text.splitlines() if ln.strip()]
-    # Partition lines into <= 28,000 byte batches (leaving 14,000B margin for prompt + -p=)
+    # 每个中间调用也必须计入 -p=、提示模板和批次序号。
+    limit = min(42_000, max_arg_bytes)
+    overhead = max(utf8_len(build_map_prompt(date_str, f"{stage}_gem", 0, 1, "")),
+                   utf8_len(build_group_reduce_prompt(date_str, f"{stage}_gem", 2, 0, [])))
+    budget = min(26_000, limit - overhead - 3 - 32)
+    if budget < 4:
+        return {"ok": False, "status": "failed_permanent", "reason": "gemini_prompt_too_large"}
     batches: list[str] = []
     cur: list[str] = []
     cb = 0
     for ln in lines:
         lb = utf8_len(ln) + 1
-        if lb > 26_000:
+        if lb > budget:
             if cur:
                 batches.append("\n".join(cur))
                 cur, cb = [], 0
             # Split single huge line into full-coverage slices
             pos = 0
             while pos < len(ln):
-                sl = clamp_utf8(ln[pos:], 24_000)
+                sl = clamp_utf8(ln[pos:], min(24_000, budget))
                 if not sl:
                     break
                 batches.append(sl)
                 pos += len(sl)
-        elif cb + lb > 26_000 and cur:
+        elif cb + lb > budget and cur:
             batches.append("\n".join(cur))
             cur, cb = [ln], lb
         else:
@@ -1538,7 +1575,7 @@ def _hierarchical_compress_for_gemini(
             store=store, provider="gemini", job_key=jkey, date_str=date_str, stage=stage,
             level=1, batch_index=bi, input_hash=bh, model=model_name, cmd=agy_cmd,
             prompt_text=mp, pass_via_stdin=False, required_keys=("events", "todos"),
-            list_keys=("events", "todos"), max_total_bytes=42_000, timeout_sec=timeout_sec,
+            list_keys=("events", "todos"), max_total_bytes=limit, timeout_sec=timeout_sec,
             quota_day_key=quota_day_key, daily_logical_limit=g_log_lim, daily_physical_limit=g_phys_lim,
             fence_token=fence_token, lease_owner=lease_owner, count_quota=True, runner_fn=runner_fn,
         )
@@ -1558,7 +1595,7 @@ def _hierarchical_compress_for_gemini(
         gb = 2
         for it in cur_items:
             ib = utf8_len(json.dumps(it, ensure_ascii=False, separators=(",", ":"))) + 1
-            if g and gb + ib > 26_000:
+            if g and gb + ib > budget:
                 groups.append(g)
                 g, gb = [], 2
             g.append(it)
@@ -1574,7 +1611,7 @@ def _hierarchical_compress_for_gemini(
                 store=store, provider="gemini", job_key=jkey, date_str=date_str, stage=stage,
                 level=level, batch_index=gi, input_hash=rh, model=model_name, cmd=agy_cmd,
                 prompt_text=rp, pass_via_stdin=False, required_keys=("events", "todos"),
-                list_keys=("events", "todos"), max_total_bytes=42_000, timeout_sec=timeout_sec,
+                list_keys=("events", "todos"), max_total_bytes=limit, timeout_sec=timeout_sec,
                 quota_day_key=quota_day_key, daily_logical_limit=g_log_lim, daily_physical_limit=g_phys_lim,
                 fence_token=fence_token, lease_owner=lease_owner, count_quota=True, runner_fn=runner_fn,
             )
@@ -1669,7 +1706,7 @@ def run_second_opinion_gemini(
     try:
         compact_primary = {
             k: v for k, v in primary_summary.items()
-            if not k.startswith("_") and k not in ("reminder_actions",)
+            if not k.startswith("_") and k not in ("reminder_actions", "revisions", "deleted_source_keys", "scene_cards")
         }
         # P1-04 FIX: If primary summary ITSELF is huge, deterministically shrink compact_primary so Gemini prompt ALWAYS converges <= 42,000B!
         primary_budget = max(4000, max_arg_bytes // 2)
@@ -1705,9 +1742,13 @@ def run_second_opinion_gemini(
         # Account for `-p=` prefix (3 bytes)!
         if utf8_len(f"-p={prompt}") > max_arg_bytes:
             overhead = utf8_len(f"-p={build_gemini_second_opinion_prompt(date_str, stage, user_profile, compact_primary, '', user_context_prefix=user_context_prefix)}")
-            avail = max(1024, max_arg_bytes - overhead - 128)
+            avail = max_arg_bytes - overhead
+            if avail < 2:
+                store.settle_logical_stage_by_id(lres_id, succeeded=False, fence_token=fence_token, lease_owner=lease_owner)
+                return {"status": "failed_permanent", "_error": "gemini_prompt_too_large", "_based_on_primary_hash": primary_hash}
             comp = _hierarchical_compress_for_gemini(
                 store=store, date_str=date_str, stage=stage, digest_text=digest_text, target_bytes=avail,
+                max_arg_bytes=max_arg_bytes,
                 agy_cmd=agy_cmd, model_name=model_name, timeout_sec=timeout_sec,
                 quota_day_key=quota_day_key, g_log_lim=g_log_lim, g_phys_lim=g_phys_lim,
                 fence_token=fence_token, lease_owner=lease_owner, runner_fn=runner_fn,
@@ -1720,11 +1761,6 @@ def run_second_opinion_gemini(
                     "_based_on_primary_hash": primary_hash,
                 }
             prompt = build_gemini_second_opinion_prompt(date_str, stage, user_profile, compact_primary, comp["digest"], user_context_prefix=user_context_prefix)
-            if utf8_len(f"-p={prompt}") > max_arg_bytes:
-                trimmed_d = clamp_utf8(comp["digest"], max(256, max_arg_bytes - overhead - 128))
-                prompt = build_gemini_second_opinion_prompt(date_str, stage, user_profile, compact_primary, trimmed_d, user_context_prefix=user_context_prefix)
-
-        assert utf8_len(f"-p={prompt}") <= max_arg_bytes, f"gemini_arg_exceeds_{max_arg_bytes}"
 
         in_hash = sha256_short(f"{primary_hash}|{prompt}")
         jkey = sha256_short(f"gemini|{date_str}|{stage}|0|0|{in_hash}|{PROMPT_VERSION}|{model_name}", 24)

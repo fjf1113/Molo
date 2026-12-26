@@ -793,42 +793,35 @@ def evaluate_and_run(
                         continue
                     if not store.renew_lease("auto_review", lease_owner, fence_token, ttl_ms=300_000):
                         break
-                    with store.read_tx() as conn:
-                        cov = set(json.loads(sr.get("covered_source_keys_json") or "[]"))
-                        u_rows = [
-                            dict(u)
-                            for u in conn.execute(
-                                "select * from utterance_ledger where date=? and status='active' order by start_ms asc",
-                                (sr["date"],),
-                            ).fetchall()
-                            if not cov or u["source_key"] in cov
-                        ]
+                    cov = set(json.loads(sr.get("covered_source_keys_json") or "[]"))
+                    primary_obj = json.loads(sr["primary_json"])
+                    if not cov or primary_obj.get("_failover_from") == "codex":
+                        continue
+                    # 延迟复核时私密标签或原文可能已变。旧摘要也可能包含失效内容，任一来源不再可用就跳过整次。
+                    try:
+                        current_day = fetch(cfg, f"/v1/day?date={urllib.parse.quote(sr['date'])}")
+                    except Exception:
+                        continue
                     day_marks = store.list_context_marks(sr["date"])
+                    ex_spans = re_mod._excluded_spans(current_day, day_marks)
+                    hashes = json.loads(sr["covered_hashes_json"] or "{}")
+                    filtered_u = [
+                        u for u in re_mod.normalize_day_utterances(sr["date"], current_day, [], [], cfg)
+                        if u["source_key"] in cov and re_mod._reviewable(u)
+                        and not re_mod._overlaps_exclusion(u, ex_spans)
+                        and u["content_hash"] == (hashes.get(u["source_key"]) or [None])[0]
+                    ]
+                    if len(filtered_u) != len(cov):
+                        continue
                     personas = store.list_speaker_personas()
                     sp_map = {str(p["speaker_id"]): str(p["display_name"]) for p in personas if p.get("display_name")}
-                    ex_spans = [
-                        (int(m["start_ms"]), int(m["end_ms"] if m.get("end_ms") else int(m["start_ms"]) + 900_000))
-                        for m in day_marks
-                        if m.get("exclude_from_review")
-                    ]
-                    filtered_u = []
-                    for u in u_rows:
-                        s_ms = int(u["start_ms"])
-                        e_ms = int(u.get("end_ms") or s_ms)
-                        if ex_spans and any(s_ms < ex_e and e_ms > ex_s for ex_s, ex_e in ex_spans):
-                            continue
-                        u["time_str"] = re_mod.ms_to_local_dt(s_ms, tz).strftime("%H:%M")
+                    for u in filtered_u:
                         if u.get("who") in sp_map:
                             u["who_name"] = sp_map[u["who"]]
-                        filtered_u.append(u)
-                    if not filtered_u:
-                        continue
                     digest = "\n".join(molo_llm._format_utt_line(u) for u in filtered_u)
-                    primary_obj = json.loads(sr["primary_json"])
-                    if primary_obj.get("_failover_from") == "codex":
-                        continue
                     u_ctx = molo_llm.format_user_context_prefix(
-                        day_marks, personas, tz_offset_hours=int(cfg.get("timezone_offset_hours", 8))
+                        re_mod._prompt_marks(current_day, day_marks), personas,
+                        tz_offset_hours=int(cfg.get("timezone_offset_hours", 8))
                     )
                     so_res = molo_llm.run_second_opinion_gemini(
                         store=store, date_str=sr["date"], stage=sr["stage"],

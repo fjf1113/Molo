@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import datetime as dt
 import fcntl
@@ -642,7 +643,7 @@ def compute_day_fingerprint(
                 str(ln.get("who") or ""),
                 txt,
                 1 if ln.get("draft") else 0,
-                1 if ln.get("hide") else 0,
+                1 if ln.get("hide") or ln.get("private") else 0,
                 1 if ln.get("low") else 0,
             ])
         if lines:
@@ -704,7 +705,7 @@ def normalize_day_utterances(
             ver = str(ln.get("ver") if ln.get("ver") is not None else 0)
             who = ln.get("who")
             draft = 1 if ln.get("draft") else 0
-            hide = 1 if ln.get("hide") else 0
+            hide = 1 if ln.get("hide") or ln.get("private") else 0
             low = 1 if ln.get("low") else 0
 
             line_seg = {
@@ -744,6 +745,18 @@ def normalize_day_utterances(
 
     utts.sort(key=lambda u: (u["start_ms"], u["end_ms"], u["source_key"]))
     return utts
+
+
+def _invalidate_scene_sources(conn, date_str, keys):
+    if not keys:
+        return
+    starts = sorted(r[0] for r in conn.execute(
+        "select start_ms, source_key from utterance_ledger where date=?", (date_str,)
+    ) if r[1] in keys)
+    for row in conn.execute("select * from scene_cards where date=?", (date_str,)).fetchall():
+        spans = json.loads(row["spans_json"]) or [(row["a_ms"], row["b_ms"])]
+        if any(bisect.bisect_left(starts, a) < bisect.bisect_left(starts, b) for a, b in spans):
+            conn.execute("delete from scene_cards where card_key=?", (row["card_key"],))
 
 
 def sync_utterance_ledger(
@@ -819,10 +832,8 @@ def sync_utterance_ledger(
                 )
 
         # Side-effect invalidation (invalidates active op_token too per P0-05!)
+        _invalidate_scene_sources(conn, date_str, set(modified + deleted))
         for skey in [*modified, *deleted]:
-            # 补卡不属于 work/evening 阶段，来源变化时也必须同步失效。
-            start = prev_rows[skey]["start_ms"]
-            conn.execute("delete from scene_cards where date=? and a_ms<=? and b_ms>?", (date_str, start, start))
             c1 = conn.execute(
                 "update todos set status='stale', pending_op=null, op_token=null, op_claimed_ms=0, "
                 "version=version+1, updated_ms=? "
@@ -1470,6 +1481,13 @@ def _subtract_spans(a, b, cuts):
         yield a, b
 
 
+def _prompt_marks(day_data, marks):
+    private = _excluded_spans(day_data, [])
+    return [m for m in marks if any(_subtract_spans(
+        m["start_ms"], max(m["start_ms"] + 1, m.get("end_ms") or 0), private
+    ))]
+
+
 def select_stage_scene_candidates(
     day_data: dict[str, Any],
     day_marks: list[dict[str, Any]],
@@ -1489,12 +1507,16 @@ def select_stage_scene_candidates(
     by_mark_id = {}
     occupied = []
     known_ids = set()
+    marks = sorted((m for m in day_marks if _is_promoted_scene_mark(m)),
+                   key=lambda m: (int(m["end_ms"]) - int(m["start_ms"]), int(m["start_ms"])))
+    current = {m["mark_id"]: m for m in marks}
     # 优先采用服务端已切好的标记片段。同一标记只发一项，所有取词都按 spans。
     for sc, sa, sb in scenes:
         mid = str(sc.get("mark_id") or "").strip()
         if sc.get("private") or mid:
             occupied.append((sa, sb))
-        if not mid:
+        mk = current.get(mid)
+        if not mk or not (mk["start_ms"] <= sa < sb <= mk["end_ms"]):
             continue
         known_ids.add(mid)
         if sc.get("private"):
@@ -1503,9 +1525,9 @@ def select_stage_scene_candidates(
         if not spans:
             continue
         item = by_mark_id.setdefault(mid, {
-            "spans": [], "mark_id": mid, "mark_tag": sc.get("mark_tag") or "",
-            "mark_title": sc.get("mark_title") or "", "mark_note": sc.get("mark_note") or "",
-            "scene_name": sc.get("scene") or sc.get("place") or sc.get("title") or "对话",
+            "spans": [], "mark_id": mid, "mark_tag": mk["tag"],
+            "mark_title": mk.get("title") or "", "mark_note": mk.get("note") or "",
+            "scene_name": molo_llm.format_tag_label(mk["tag"]),
             "stress": None,
         })
         item["spans"].extend(spans)
@@ -1513,9 +1535,7 @@ def select_stage_scene_candidates(
         if isinstance(stress, (int, float)):
             item["stress"] = max(item["stress"] or 0, int(stress))
 
-    # readonly_agent 不带标记。与 scenes_of 一致，后台标签优先，短活动先占位。
-    marks = sorted((m for m in day_marks if _is_promoted_scene_mark(m)),
-                   key=lambda m: (int(m["end_ms"]) - int(m["start_ms"]), int(m["start_ms"])))
+    # readonly_agent 不带标记。私密标签优先，短活动先占位，再分配普通场景。
     for mk in marks:
         mid = str(mk.get("mark_id") or "").strip()
         if not mid or mid in known_ids:
@@ -1772,6 +1792,7 @@ def _commit_primary_stage_result(
         # P1-06 FIX: If ALL sources of an earlier stage have been deleted/hidden, mark that prior stage 'superseded_deleted'!
         if primary_data.get("deleted_source_keys"):
             del_set = set(map(str, primary_data["deleted_source_keys"]))
+            _invalidate_scene_sources(conn, date_str, del_set)
             del_set.update(r[0] for r in conn.execute(
                 "select source_key from stage_consumed_utterances where date=? and deleted=1", (date_str,)
             ))
@@ -1783,9 +1804,8 @@ def _commit_primary_stage_result(
                     prev_keys = set(json.loads(prev_sr["covered_source_keys_json"] or "[]"))
                 except ValueError:
                     prev_keys = set()
-                if prev_keys & del_set:
-                    store.delete_scene_cards_for_stage_in_tx(conn, date_str, prev_sr["stage"])
                 if prev_keys and prev_keys.issubset(del_set):
+                    store.delete_scene_cards_for_stage_in_tx(conn, date_str, prev_sr["stage"])
                     conn.execute(
                         "update stage_runs set status='superseded_deleted', updated_ms=? where run_key=?",
                         (ts, prev_sr["run_key"]),
@@ -3030,7 +3050,7 @@ def run_stage_pipeline(
             fc = _enrich_and_filter(fc_raw, fresh_ex)
             fd_u = _enrich_and_filter(fd_u, fresh_ex)
             fresh_fp = _calc_fp_for_utts(fresh_utts, fw, fs, fc, fd_u, fresh_m_fp)
-            if fresh_fp != stage_fp:
+            if fresh_fp != stage_fp or fresh_ex != excluded_spans:
                 ts_g = now_ms()
                 with store.write_tx() as conn:
                     if fence_token > 0 and not store.assert_lease_in_tx(conn, "auto_review", lease_owner, fence_token, now=ts_g):
@@ -3120,17 +3140,21 @@ def run_stage_pipeline(
         flush_delivery_outbox(store, cfg, output_dir, dry_run=dry_run)
         return {"ok": True, "date": date_str, "stage": stage, "status": "empty", "ledger_diff": diff, "materialized": mat}
 
+    blocked_keys = {u["source_key"] for u in utts if not _reviewable(u) or _overlaps_exclusion(u, excluded_spans)}
     with store.read_tx() as conn:
         active_todos_hint = [
             {"todo_id": r["todo_id"], "title": r["title"], "status": r["status"], "due_date": r["due_date"]}
             for r in conn.execute(
-                "select todo_id, title, status, due_date from todos where date=? and status in ('synced','candidate')",
+                "select todo_id, title, status, due_date, source_key, source_time_ms from todos "
+                "where date=? and status in ('synced','candidate')",
                 (date_str,),
             ).fetchall()
+            if r["source_key"] not in blocked_keys
+            and not any(a <= r["source_time_ms"] < b for a, b in excluded_spans)
         ]
 
     tz_off = int(cfg.get("timezone_offset_hours", 8))
-    user_context_prefix = molo_llm.format_user_context_prefix(day_marks, speaker_personas, tz_offset_hours=tz_off)
+    user_context_prefix = molo_llm.format_user_context_prefix(_prompt_marks(day_data, day_marks), speaker_personas, tz_offset_hours=tz_off)
     scene_candidates = (
         select_stage_scene_candidates(day_data, day_marks, [*writable_utts, *work_supp_utts], max_cards=6)
         if stage in ("work_base", "evening_base")
@@ -4255,7 +4279,7 @@ def backfill_scene_cards_for_day(
             for u in clean_utts if molo_llm.scene_contains_utterance(c, u)
         ]
         scene_transcripts[c["scene_id"]] = "\n".join(lines)
-    user_context_prefix = molo_llm.format_user_context_prefix(day_marks, speaker_personas, tz_offset_hours=tz_off)
+    user_context_prefix = molo_llm.format_user_context_prefix(_prompt_marks(day_data, day_marks), speaker_personas, tz_offset_hours=tz_off)
     res = molo_llm.run_scene_cards_backfill_codex(
         store=store, date_str=date_str, candidates=cands, scene_transcripts=scene_transcripts,
         cfg=cfg, quota_day_key=quota_day_key, user_context_prefix=user_context_prefix,

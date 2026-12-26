@@ -635,7 +635,7 @@ struct EpisodeView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 if let d {
-                    let effV5 = d.v5 ?? scene?.v5
+                    let effV5 = d.v5
                     lite(d)                                      // 0.13：一句话 + 最多两件事 + 建议 + 一行依据（点了才看下面这些）
                     if let v = effV5, v.good != nil || v.improve != nil || v.quote != nil {
                         v5Box(v)                                 // 0.18：做得好 / 可改进 / 代表性原话
@@ -728,7 +728,9 @@ struct EpisodeView: View {
         do {
             let o = try await Server.call("/v1/scene?date=\(date)&a=\(requestedA)", timeout: 20)
             guard generation == loadGeneration, requestedA == effA else { return }
-            let detail = try JSONDecoder().decode(SceneDetail.self, from: JSONSerialization.data(withJSONObject: o))
+            var detail = try JSONDecoder().decode(SceneDetail.self, from: JSONSerialization.data(withJSONObject: o))
+            // 只有旧服务缺字段时可用同一段的缓存。显式 null 表示服务端已屏蔽该卡。
+            if o["v5"] == nil, scene?.b == detail.b, scene?.markId == detail.mark_id { detail.v5 = scene?.v5 }
             guard detail.a == requestedA, expected == nil || detail.mark_id == expected else {
                 dismiss()
                 return

@@ -2280,15 +2280,20 @@ class SceneCardRegressionTests(unittest.TestCase):
             with self.store.read_tx() as conn:
                 self.assertIsNone(conn.execute("select name from sqlite_master where name='scene_cards'").fetchone())
 
-    def test_p0_1_p1_1_p1_3_extras_roles_boundaries_matching_and_feedback(self):
+    def load_server(self):
         import importlib.util
-        import molo_review_api as api
         spec = importlib.util.spec_from_file_location("scene_server", Path(SERVER_DIR) / "molo_server.py")
         srv = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(os.environ, MOLO_HOME=str(self.root), MOLO_DATA=str(self.root / "data")), \
-             mock.patch.dict(sys.modules, scene_server=srv):
+        sys.modules[spec.name] = srv
+        self.addCleanup(sys.modules.pop, spec.name)
+        with mock.patch.dict(os.environ, MOLO_HOME=str(self.root), MOLO_DATA=str(self.root / "data")):
             spec.loader.exec_module(srv)
         self.addCleanup(srv.db.close)
+        return srv
+
+    def test_p0_1_p1_1_p1_3_extras_roles_boundaries_matching_and_feedback(self):
+        import molo_review_api as api
+        srv = self.load_server()
         t = self.t
         for role, device, allowed in [("master", None, True), ("admin", None, True), ("capture", "bound", True),
                                       ("capture", None, False), ("readonly_agent", "bound", False), (None, None, False)]:
@@ -2351,6 +2356,271 @@ class SceneCardRegressionTests(unittest.TestCase):
                 self.assertNotEqual(degraded["rev"], day["rev"])
                 self.assertFalse(degraded.get("same"))
                 self.assertEqual(asyncio.run(srv.post_feedback(req)).status, 503)
+
+    def test_private_overrides_mark_and_public_label_in_export_and_ai(self):
+        srv, t = self.load_server(), self.t
+        srv.db.executemany("insert into labels(a_ms,b_ms,scene,private) values(?,?,?,?)", [
+            (t-30000, t+700000, "历史", 0), (t+200000, t+300000, "", 1)])
+        srv.db.executemany("insert into utt(device,start_ms,end_ms,text) values('test',?,?,?)", [
+            (t+1000, t+2000, "公开"), (t+199000, t+201000, "跨界"), (t+210000, t+220000, "私密")])
+        srv.db.commit()
+        scenes = srv.scenes_of(self.date, promoted_marks=[self.mk])
+        with self.subTest("priority"):
+            self.assertEqual([(s["a"]-t, s["b"]-t, s["source"], s["private"]) for s in scenes], [
+                (-30000, 0, "label", False), (0, 200000, "mark", False),
+                (200000, 300000, "label", True), (300000, 600000, "mark", False),
+                (600000, 700000, "label", False)])
+        with self.subTest("export"):
+            labs = json.loads(asyncio.run(srv.get_export({})).text)["labels"]
+            self.assertEqual([u["text"] for u in labs[0]["data"]["lines"]], ["公开"])
+        with self.subTest("ai"):
+            self.assertEqual([r[3] for p in srv.scene_plan(self.date) if not p["s"]["private"]
+                              for r in p["rows"]], ["公开"])
+        with self.subTest("old cache"):
+            srv.db.execute("insert into scene_sum(day,a_ms,b_ms,body) values(?,?,?,?)",
+                           (self.date, t-30000, t+700000, '{"title":"过期摘要"}'))
+            self.assertIsNone(srv.scene_plan(self.date)[0]["cache"])
+        with self.subTest("legacy card"):
+            srv.db.execute("insert into cards(day,a_ms,b_ms,title,state) values(?,?,?,?,?)",
+                           (self.date, t-30000, t+700000, "过期卡片", "saved"))
+            class Request(dict):
+                query = {"date": self.date, "a": str(t-30000)}
+                app = {}
+            req = Request()
+            with mock.patch.object(srv, "kick_think"), mock.patch.object(srv, "get_ingest"):
+                self.assertEqual(json.loads(asyncio.run(srv.get_scene(req)).text)["cards"], [])
+                self.assertEqual(json.loads(asyncio.run(srv.get_day(req)).text)["scenes"][0]["cards"], 0)
+
+    def test_nested_mark_blocks_old_cards_but_preserves_valid_fragments(self):
+        srv, t = self.load_server(), self.t
+        inner = dict(self.mk, mark_id="inner", start_ms=t+360000, end_ms=t+480000)
+        scenes = srv.scenes_of(self.date, promoted_marks=[self.mk, inner])
+        split = dict(self.card, spans=[[t, t+360000], [t+480000, t+600000]])
+        self.assertEqual(srv._public_scene_cards(scenes, [self.card, split]), [split])
+        ordinary = [dict(s, mark_id="", source="label") if s.get("mark_id") == "focus" else s
+                    for s in scenes]
+        self.assertEqual(srv._public_scene_cards(ordinary, [dict(self.card, mark_id="")]), [])
+
+    def test_cross_midnight_private_line_invalidates_day(self):
+        srv = self.load_server()
+        _, b = srv.day_bounds(self.date)
+        srv.db.execute("insert into utt(device,start_ms,end_ms,text) values('test',?,?,?)",
+                       (b-1000, b+3000, "跨午夜"))
+        class Request(dict):
+            query = {"date": self.date}
+            app = {}
+        req = Request()
+        with mock.patch.object(srv, "kick_think"), mock.patch.object(srv, "get_ingest") as ingest:
+            ingest.return_value.day_queue_rev.return_value = "stable"
+            req.query["rev"] = json.loads(asyncio.run(srv.get_day(req)).text)["rev"]
+            srv.db.execute("insert into labels(a_ms,b_ms,private) values(?,?,1)", (b, b+5000))
+            day = json.loads(asyncio.run(srv.get_day(req)).text)
+            self.assertFalse(day.get("same"))
+            line, = re_mod.normalize_day_utterances(self.date, day, [], [], self.cfg)
+            self.assertFalse(re_mod._reviewable(line))
+
+    def test_queued_summary_rechecks_privacy(self):
+        srv, t = self.load_server(), self.t
+        for i in range(4):
+            a = t + i*600000
+            srv.db.execute("insert into labels(a_ms,b_ms,scene) values(?,?,?)", (a, a+600000, str(i)))
+            srv.db.executemany("insert into utt(device,start_ms,end_ms,text) values('test',?,?,?)",
+                               [(a+j, a+j+100, "第四段私密文字"*3 if i == 3 else "公开文字"*4)
+                                for j in (0, 1000, 2000)])
+        srv.db.commit()
+        sent = []
+        async def chat(system, prompt, **kw):
+            sent.append(prompt)
+            if len(sent) == 3:
+                srv.db.execute("insert into labels(a_ms,b_ms,private) values(?,?,1)", (a, a+600000))
+                srv.db.commit()
+            await asyncio.sleep(0)
+            return '{"title":"摘要"}'
+        with mock.patch.object(srv, "llm_key", return_value=True), mock.patch.object(srv, "LLM_PROVIDER", "claude-cli"), \
+             mock.patch.object(srv, "claude_cli_chat", chat):
+            asyncio.run(srv.write_summaries({"http": None}, self.date))
+        self.assertEqual(len(sent), 3)
+        self.assertNotIn("第四段私密文字", "".join(sent))
+
+    def test_backfill_ignores_stale_and_fully_private_mark_metadata(self):
+        t = self.t
+        self.store.upsert_context_mark(**{**self.mark, "mark_id": "secret", "start_ms": t+700000,
+                                          "end_ms": t+800000, "note": "私密备注"})
+        day = {"segments": [{"lines": [self.line(1000), self.line(5000)]}], "scenes": [
+            {"a": t, "b": t+600000, "mark_id": "focus", "mark_title": "过时标题", "mark_note": "已删备注"},
+            {"a": t+700000, "b": t+800000, "private": True}]}
+        seen = []
+        def runner(cmd, prompt, *args):
+            seen.append(prompt)
+            return 0, '{"scene_cards":[]}', ""
+        re_mod.backfill_scene_cards_for_day(store=self.store, date_str=self.date, cfg=self.cfg,
+                                             day_data=day, track_points=[], llm_runner_fn=runner)
+        self.assertIn("主题", seen[0])
+        self.assertNotRegex(seen[0], "私密备注|过时标题|已删备注")
+
+    def test_partial_correction_keeps_unaffected_scene_and_rechecks_private(self):
+        t = self.t
+        self.store.upsert_context_mark(**{**self.mark, "mark_id": "other", "start_ms": t+700000,
+                                          "end_ms": t+900000})
+        day = {"segments": [{"lines": [self.line(i) for i in (1000, 5000, 701000, 705000)]}]}
+        private = dict(day, scenes=[dict(a=t, b=t+600000, private=True)])
+        params = dict(store=self.store, date_str=self.date, cfg=self.cfg, track_points=[], rules=[],
+                      output_dir=self.root / "out", work_cutoff_ms=t+3600000, dry_run=True, force_mock_llm=True)
+        re_mod.run_stage_pipeline(**params, stage="work_base", day_data=day)
+        self.assertEqual(len(self.store.list_scene_cards(self.date)), 2)
+        with self.subTest("privacy changed during recheck"):
+            result = re_mod.run_stage_pipeline(**params, stage="correction_delta", day_data=private,
+                                               recheck_day_fn=lambda: day)
+            self.assertEqual(result["status"], "superseded")
+        with self.subTest("only affected card removed"):
+            re_mod.run_stage_pipeline(**params, stage="correction_delta", day_data=private)
+            self.assertEqual([c["mark_id"] for c in self.store.list_scene_cards(self.date)], ["other"])
+
+    def test_edit_in_gap_does_not_delete_split_card(self):
+        t = self.t
+        def sync(text):
+            day = {"segments": [{"lines": [self.line(250000, text)]}]}
+            utts = re_mod.normalize_day_utterances(self.date, day, [], [], self.cfg)
+            re_mod.sync_utterance_ledger(self.store, self.date, utts)
+        sync("原文")
+        self.store.upsert_scene_cards(self.date, [dict(self.card, spans=[[t, t+200000], [t+300000, t+600000]])])
+        sync("改文")
+        self.assertEqual(len(self.store.list_scene_cards(self.date)), 1)
+        self.store.upsert_context_mark(**{**self.mark, "mark_id": "skip", "exclude_from_review": True,
+                                          "start_ms": t+220000, "end_ms": t+280000})
+        self.assertEqual(len(self.store.list_scene_cards(self.date)), 1)
+        self.store.upsert_context_mark(**{**self.mark, "mark_id": "skip", "exclude_from_review": True,
+                                          "start_ms": t+180000, "end_ms": t+280000})
+        self.assertEqual(self.store.list_scene_cards(self.date), [])
+
+    def test_delayed_gemini_does_not_send_deleted_or_newly_private_sources(self):
+        day = {"date": self.date, "segments": [{"lines": [self.line(1000, "后来设为私密")]}], "scenes": []}
+        params = dict(store=self.store, date_str=self.date, cfg=self.cfg, track_points=[], rules=[],
+                      output_dir=self.root / "out", work_cutoff_ms=self.t+3600000, dry_run=True,
+                      force_mock_llm=True, run_second_opinion=False, day_data=day)
+        re_mod.run_stage_pipeline(**params, stage="work_base")
+        prompts = []
+        def runner(cmd, prompt, *args):
+            prompts.append(prompt)
+            return 0, '{"blind_spots":[],"better_phrasings":[],"long_term_takeaway":"建议"}', ""
+        def tick():
+            ar_mod.evaluate_and_run(self.cfg, self.store.state_dir, self.root / "out",
+                now_dt=dt.datetime(2026, 12, 16, 12, tzinfo=TZ8), llm_runner_fn=runner,
+                fetcher=lambda cfg, url: day if url.startswith("/v1/day") else {"status": {"asr_ok": True}},
+                bark_fn=lambda *args, **kw: {"ok": True})
+        day["scenes"] = [dict(a=self.t, b=self.t+600000, private=True)]
+        with self.subTest("pending primary"):
+            tick()
+            self.assertEqual(prompts, [])
+        prompts.clear()
+        re_mod.run_stage_pipeline(**params, stage="correction_delta")
+        with self.subTest("deletion with empty coverage"):
+            tick()
+            self.assertEqual(prompts, [])
+        # 修订历史只留本地。新一轮来源可见时，允许复核当前摘要及原话。
+        with self.store.write_tx() as conn:
+            conn.execute("update stage_runs set primary_json=? where stage='correction_delta'",
+                         (json.dumps({"revisions": [{"headline": "旧版私密结论"}]}),))
+        day["segments"][0]["lines"].append(self.line(700000, "公开修订原文"))
+        re_mod.run_stage_pipeline(**params, stage="correction_delta")
+        tick()
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("公开修订原文", prompts[0])
+        self.assertNotRegex(prompts[0], "旧版私密结论|后来设为私密")
+
+    def test_optional_cards_do_not_force_extra_model_calls(self):
+        self.cfg["llm"]["single_pass_max_bytes"] = 12000
+        candidates = [dict(self.card, scene_id=f"s{i}", mark_title="议"*120, mark_note="要"*80)
+                      for i in range(16)]
+        calls = []
+        def runner(cmd, prompt, stdin, *args):
+            calls.append(prompt)
+            return 0, '{"events":[],"todos":[],"headline":"总结","highlights":[],"growth_insights":[],"scene_cards":[{"scene_id":"s15","title":"未发送"}]}', ""
+        res = molo_llm.run_primary_stage_codex(
+            store=self.store, date_str=self.date, stage="work_base", cfg=self.cfg, quota_day_key=self.date,
+            writable_utts=[self.line(1000, "原文"*900, source_key="u1")], work_supp_utts=[], context_utts=[],
+            active_todos_hint=[], scene_candidates=candidates, runner_fn=runner)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 1)
+        self.assertLessEqual(len(calls[0].encode()), 12000)
+        self.assertIn("原文"*900, calls[0])
+        self.assertIn('scene_id="s0"', calls[0])
+        self.assertNotIn('scene_id="s15"', calls[0])
+        self.assertFalse(res["data"].get("scene_cards"))
+
+    def test_map_batch_fits_small_primary_budget(self):
+        self.cfg["llm"]["single_pass_max_bytes"] = 12000
+        def runner(cmd, prompt, *args):
+            return 0, '{"events":[],"todos":[],"headline":"总结","highlights":[],"growth_insights":[]}', ""
+        params = dict(
+            store=self.store, date_str=self.date, stage="work_base", cfg=self.cfg, quota_day_key=self.date,
+            writable_utts=[self.line(1000, "转写"*3000, source_key="u1")], work_supp_utts=[], context_utts=[],
+            active_todos_hint=[], scene_candidates=[dict(self.card, scene_id="s1")], runner_fn=runner)
+        res = molo_llm.run_primary_stage_codex(**params)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["data"]["_covered_source_ranges"][-1][-1], 6000)
+        before = self.store.get_quota_snapshot("codex", self.date)
+        self.assertTrue(molo_llm.run_primary_stage_codex(**params)["ok"])
+        self.assertEqual(self.store.get_quota_snapshot("codex", self.date), before)
+
+    def test_gemini_compression_obeys_argument_limit(self):
+        self.cfg["llm"]["second_opinion"]["max_prompt_bytes"] = 20000
+        sizes = []
+        def runner(cmd, *args):
+            sizes.append(len(cmd[-1].encode()))
+            return 0, '{"events":[],"todos":[],"blind_spots":[],"long_term_takeaway":"总结"}', ""
+        result = molo_llm.run_second_opinion_gemini(
+            store=self.store, date_str=self.date, stage="work_base", cfg=self.cfg, quota_day_key=self.date,
+            primary_summary={}, primary_hash="p", dialogue_digest="长对话"*4000, runner_fn=runner)
+        self.assertEqual(result["status"], "done")
+        self.assertLessEqual(max(sizes), 20000)
+
+    def test_small_explicit_limits_are_not_raised_for_primary_or_failover(self):
+        self.cfg["llm"]["single_pass_max_bytes"] = 8000
+        self.cfg["llm"]["second_opinion"]["max_prompt_bytes"] = 8000
+        for gemini in (False, True):
+            with self.subTest(gemini=gemini):
+                if gemini:
+                    self.store.update_provider_health("codex", auth_broken=1)
+                sizes = []
+                def runner(cmd, prompt, stdin, *args):
+                    sizes.append(len((prompt if stdin else cmd[-1]).encode()))
+                    return 0, '{"events":[],"todos":[],"headline":"小结","highlights":[],"growth_insights":[]}', ""
+                result = molo_llm.run_primary_stage_codex(
+                    store=self.store, date_str=self.date, stage="work_base", cfg=self.cfg, quota_day_key=self.date,
+                    writable_utts=[self.line(1000, "讨论"*950, source_key="u")], work_supp_utts=[], context_utts=[],
+                    active_todos_hint=[], scene_candidates=[dict(self.card, scene_id="s1")], runner_fn=runner)
+                self.assertTrue(result["ok"], result)
+                self.assertLessEqual(max(sizes), 8000)
+
+    def test_gemini_oversized_header_fails_without_billing(self):
+        self.cfg["llm"]["second_opinion"]["max_prompt_bytes"] = 3000
+        result = molo_llm.run_second_opinion_gemini(
+            store=self.store, date_str=self.date, stage="work_base", cfg=self.cfg, quota_day_key=self.date,
+            primary_summary={}, primary_hash="p", dialogue_digest="原文", user_context_prefix="背景"*700,
+            runner_fn=lambda *args: (0, '{"events":[],"todos":[]}', ""))
+        self.assertEqual(result["status"], "failed_permanent")
+        self.assertEqual(self.store.get_quota_snapshot("gemini", self.date)["physical_attempted"], 0)
+
+    def test_primary_auth_expiry_and_gemini_relogin(self):
+        self.store.update_provider_health("gemini", auth_broken=1)
+        with mock.patch.object(molo_llm, "verify_subscription_auth", return_value=(True, "")), \
+             mock.patch.object(molo_llm.subprocess, "Popen") as popen:
+            popen.return_value.pid = os.getpid()
+            popen.return_value.returncode = 0
+            def respond(**kw):
+                if kw.get("input"):
+                    popen.return_value.returncode = 1
+                    return "", "401 unauthorized"
+                popen.return_value.returncode = 0
+                return '{"headline":"小结","highlights":[],"growth_insights":[],"todos":[]}', ""
+            popen.return_value.communicate.side_effect = respond
+            res = molo_llm.run_primary_stage_codex(
+                store=self.store, date_str=self.date, stage="work_base", cfg=self.cfg, quota_day_key=self.date,
+                writable_utts=[self.line(1000, source_key="u1")], work_supp_utts=[], context_utts=[],
+                active_todos_hint=[], scene_candidates=[dict(self.card, scene_id="s1")])
+        self.assertEqual(res.get("_actual_provider"), "gemini_failover", res)
+        self.assertEqual(self.store.get_provider_health("gemini")["auth_broken"], 0)
 
     def test_p0_2_mark_holes_and_readonly_partition(self):
         t = self.t
@@ -2434,6 +2704,11 @@ class SceneCardRegressionTests(unittest.TestCase):
     def test_primary_private_filter_and_unverified_quotes_never_reach_day_results(self):
         lines = [self.line(1000), self.line(5000), self.line(100000, "私密原话"), self.line(99999, "跨界原话")]
         day = {"segments": [{"lines": lines}], "scenes": [{"a": self.t+100000, "b": self.t+130000, "private": True}]}
+        with self.store.write_tx() as conn:
+            conn.executemany("insert into todos(todo_id,date,stage,source_key,source_time_ms,title,due_date) "
+                             "values(?,?,'work_base',?,?,?,?)", [
+                (str(i), self.date, f"default:{self.t+i}:{self.t+i+1000}", self.t+i, title, self.date)
+                for i, title in [(1000, "公开待办"), (99999, "跨界待办"), (100000, "私密待办")]])
         seen = []
         def runner(cmd, prompt, *args):
             seen.append(prompt)
@@ -2445,6 +2720,8 @@ class SceneCardRegressionTests(unittest.TestCase):
         self.assertEqual(result["status"], "done")
         self.assertNotIn("私密原话", seen[0])
         self.assertNotIn("跨界原话", seen[0])
+        self.assertIn("公开待办", seen[0])
+        self.assertNotRegex(seen[0], "私密待办|跨界待办")
         self.assertEqual(self.store.list_scene_cards(self.date)[0]["quote_text"], "")
         with self.store.read_tx() as conn:
             raw = conn.execute("select primary_json from stage_runs where stage='work_base'").fetchone()[0]

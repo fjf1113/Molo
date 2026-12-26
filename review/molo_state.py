@@ -1448,8 +1448,14 @@ class MoloStateStore:
                 conn.execute("delete from scene_cards where mark_id=?", (mid,))
             if new_excl and (not old or not old["exclude_from_review"] or old["date"] != date_str
                              or old["start_ms"] != start_ms or old["end_ms"] != new_end):
-                conn.execute("delete from scene_cards where date=? and a_ms<? and b_ms>?",
-                             (date_str, new_end or int(start_ms) + 900_000, int(start_ms)))
+                stop = new_end or int(start_ms) + 900_000
+                for card in conn.execute(
+                    "select card_key, spans_json, a_ms, b_ms from scene_cards where date=? and a_ms<? and b_ms>?",
+                    (date_str, stop, int(start_ms)),
+                ).fetchall():
+                    spans = json.loads(card["spans_json"]) or [(card["a_ms"], card["b_ms"])]
+                    if any(x < stop and y > int(start_ms) for x, y in spans):
+                        conn.execute("delete from scene_cards where card_key=?", (card["card_key"],))
             conn.execute(
                 """
                 insert into context_marks(
