@@ -1460,7 +1460,7 @@ enum DemoV5 {
             "gaps": [["a": at(18, 0), "b": at(18, 30), "min": 30, "why": "吊坠补电（30 分钟）", "open": false]],
             "funnel": ["recorded_ms": 48_960_000, "speech_ms": 8_280_000, "scenes": 6, "sparks": 4, "insights": 3, "noise_pct": 83],
             "rescue": rescue,
-            "server": ["version": "1.1.8", "engine": "accurate", "model": "gpt-6.3-astra + gemini-4-neon", "retain_days": 30, "asr": "Qwen3-ASR"],
+            "server": ["version": "1.1.9", "engine": "accurate", "model": "gpt-6.3-astra + gemini-4-neon", "retain_days": 30, "asr": "Qwen3-ASR"],
         ]
     }
 }
