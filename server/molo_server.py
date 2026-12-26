@@ -89,7 +89,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.1.7"
+VERSION = "1.1.8"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -2137,20 +2137,81 @@ db.commit()
 HEALTH_KINDS = ("sleep", "workout", "noise", "temp", "sun", "spo2")
 SLEEP_STAGE = {0: "在床上", 1: "睡着", 2: "醒着", 3: "核心", 4: "深睡", 5: "快速眼动"}
 _SLEEP_STAGE_ALIASES = {
-    "inbed": 0, "在床上": 0, "卧床": 0, "卧床时间": 0, "就寝": 0, "就寝时间": 0,
-    "asleep": 1, "asleepunspecified": 1, "睡着": 1, "睡眠": 1, "已入睡": 1, "睡眠中": 1,
-    "未指定": 1, "未指定睡眠": 1, "睡眠（未指定）": 1, "睡眠(未指定)": 1, "睡眠未指定": 1,
-    "awake": 2, "醒着": 2, "清醒": 2, "清醒时间": 2,
-    "asleepcore": 3, "core": 3, "核心": 3, "核心睡眠": 3, "浅睡": 3,
-    "asleepdeep": 4, "deep": 4, "深睡": 4, "深度": 4, "深度睡眠": 4,
-    "asleeprem": 5, "rem": 5, "快速眼动": 5, "快速眼动睡眠": 5, "快速眼动期": 5,
-    "快速动眼": 5, "快速动眼睡眠": 5, "快速动眼期": 5,
+    "inbed": 0, "在床上": 0, "在床": 0, "卧床": 0, "卧床时间": 0, "就寝": 0, "就寝时间": 0,
+    "asleep": 1, "asleepunspecified": 1, "unspecified": 1, "睡着": 1, "已睡着": 1, "睡眠": 1, "已入睡": 1, "入睡": 1, "睡眠中": 1,
+    "未指定": 1, "未指定睡眠": 1, "睡眠未指定": 1, "未分类": 1, "睡眠未分类": 1,
+    "awake": 2, "醒着": 2, "清醒": 2, "清醒时间": 2, "已醒": 2,
+    "asleepcore": 3, "core": 3, "coresleep": 3, "light": 3, "lightsleep": 3,
+    "核心": 3, "核心睡眠": 3, "基础": 3, "基础睡眠": 3, "浅睡": 3, "浅度": 3, "浅度睡眠": 3, "轻度": 3, "轻度睡眠": 3,
+    "睡眠核心": 3, "睡眠核心睡眠": 3, "睡眠浅睡": 3, "睡眠浅度": 3,
+    "asleepdeep": 4, "deep": 4, "deepsleep": 4,
+    "深睡": 4, "深度": 4, "深度睡眠": 4, "深层": 4, "深层睡眠": 4, "睡眠深度": 4, "睡眠深度睡眠": 4, "睡眠深睡": 4,
+    "asleeprem": 5, "rem": 5, "remsleep": 5, "rem睡眠": 5, "rem期": 5,
+    "快速眼动": 5, "快速眼动睡眠": 5, "快速眼动期": 5, "快速眼动期睡眠": 5, "快速眼动rem": 5, "快速眼动期rem": 5, "快速眼动睡眠rem": 5,
+    "快速动眼": 5, "快速动眼睡眠": 5, "快速动眼期": 5, "快速动眼期睡眠": 5, "快速动眼rem": 5, "快速动眼期rem": 5, "快速动眼睡眠rem": 5,
+    "睡眠快速眼动": 5, "睡眠快速眼动睡眠": 5, "睡眠快速动眼": 5, "睡眠快速动眼睡眠": 5, "睡眠rem": 5,
 }
+# 不剥离 '/'，避免把语义冲突的 "Asleep/Awake" 或 "睡眠/清醒" 误归类为单一阶段
+_SLEEP_STAGE_STRIP_RE = re.compile(r"[\s_\-–—·:：()（）]+")
+_ISO_DT_SEC_RE = re.compile(
+    r"^(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})[T ](?P<H>\d{2}):(?P<M>\d{2}):(?P<S>\d{2})"
+    r"(?:\.(?P<us>\d+))?(?P<tz>Z|[+-]\d{1,2}(?::?\d{2})?)?$"
+)
+_CN_SLASH_DT_RE = re.compile(
+    r"^(?P<y>\d{4})(?:年(?P<m1>\d{1,2})月(?P<d1>\d{1,2})日(?:[\s,]*)|[/-](?P<m2>\d{1,2})[/-](?P<d2>\d{1,2})[\s,]+)"
+    r"(?:(?P<ampm>上午|下午|AM|PM|am|pm)\s*)?"
+    r"(?P<H>\d{1,2}):(?P<M>\d{2}):(?P<S>\d{2})"
+    r"(?:\s*(?P<ampm_post>AM|PM|am|pm))?"
+    r"(?:\s*(?:GMT|UTC)?(?P<tz>[+-]\d{1,2}(?::?\d{2})?|Z))?$"
+)
+_TZ_OFFSET_RE = re.compile(r"^(?P<sign>[+-])(?P<hh>\d{1,2})(?::?(?P<mm>\d{2}))?$")
 PHONE_KINDS = ("wifi", "conn", "pendant")              # pendant（0.14.2）：吊坠连上 / 断开（带断开前的信号、苹果给的原因）和每次电量
 
 
+def _parse_sleep_stage(v) -> float:
+    """解析苹果健康睡眠阶段（支持 0–5 数字及中英文 Apple Health/快捷指令本地化名称）。"""
+    if isinstance(v, bool) or v is None:
+        raise ValueError("sleep_stage")
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            raise ValueError("sleep_stage")
+        key = _SLEEP_STAGE_STRIP_RE.sub("", s.lower())
+        mapped = _SLEEP_STAGE_ALIASES.get(key)
+        if mapped is not None:
+            return float(mapped)
+        try:
+            fv = float(s)
+        except ValueError:
+            raise ValueError("sleep_stage")
+    else:
+        try:
+            fv = float(v)
+        except (ValueError, TypeError):
+            raise ValueError("sleep_stage")
+    if not math.isfinite(fv) or fv != int(fv) or int(fv) not in (0, 1, 2, 3, 4, 5):
+        raise ValueError("sleep_stage")
+    return fv
+
+
+def _parse_tz_offset(tz_str: str | None):
+    if not tz_str:
+        return None
+    if tz_str == "Z":
+        return datetime.timezone.utc
+    m = _TZ_OFFSET_RE.match(tz_str)
+    if not m:
+        raise ValueError("ts")
+    sign = 1 if m.group("sign") == "+" else -1
+    hh = int(m.group("hh"))
+    mm = int(m.group("mm") or 0)
+    if hh > 23 or mm > 59:
+        raise ValueError("ts")
+    return datetime.timezone(datetime.timedelta(minutes=sign * (hh * 60 + mm)))
+
+
 def _parse_ts_ms(raw):
-    """接受 13 位毫秒、10 位秒或 ISO-8601 时间字符串（方便 iOS 快捷指令直传原生日期，无需手算时间戳）。"""
+    """接受 13 位毫秒、10 位秒、带秒的 ISO-8601 或带秒的中文/斜杠日期时间字符串（拒绝无秒精度的分钟/日期截断格式以防心率静默覆盖）。"""
     if isinstance(raw, bool) or raw is None:
         raise ValueError("ts")
     if isinstance(raw, int):
@@ -2171,10 +2232,50 @@ def _parse_ts_ms(raw):
                 return int(round(fv * 1000)) if 1_000_000_000 <= fv < 10_000_000_000 else int(fv)
             iv = int(s)
             return iv * 1000 if 1_000_000_000 <= iv < 10_000_000_000 else iv
-        try:
-            dt_obj = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
-        except ValueError:
-            raise ValueError("ts")
+        m_iso = _ISO_DT_SEC_RE.match(s)
+        if m_iso:
+            tz = _parse_tz_offset(m_iso.group("tz"))
+            us_raw = m_iso.group("us")
+            us = int(us_raw[:6].ljust(6, "0")) if us_raw else 0
+            try:
+                dt_obj = datetime.datetime(
+                    int(m_iso.group("y")), int(m_iso.group("m")), int(m_iso.group("d")),
+                    int(m_iso.group("H")), int(m_iso.group("M")), int(m_iso.group("S")),
+                    us, tzinfo=tz,
+                )
+            except ValueError:
+                raise ValueError("ts")
+        else:
+            m = _CN_SLASH_DT_RE.match(s)
+            if not m:
+                raise ValueError("ts")
+            ampm_pre = m.group("ampm")
+            ampm_post = m.group("ampm_post")
+            if ampm_pre and ampm_post:
+                raise ValueError("ts")
+            ampm = (ampm_pre or ampm_post or "").lower()
+            hh = int(m.group("H"))
+            if ampm in ("am", "上午"):
+                if not (1 <= hh <= 12):
+                    raise ValueError("ts")
+                hh = 0 if hh == 12 else hh
+            elif ampm in ("pm", "下午"):
+                if not (1 <= hh <= 12):
+                    raise ValueError("ts")
+                hh = 12 if hh == 12 else hh + 12
+            elif not (0 <= hh <= 23):
+                raise ValueError("ts")
+            tz = _parse_tz_offset(m.group("tz"))
+            mm_mon = int(m.group("m1") or m.group("m2"))
+            dd_day = int(m.group("d1") or m.group("d2"))
+            try:
+                dt_obj = datetime.datetime(
+                    int(m.group("y")), mm_mon, dd_day,
+                    hh, int(m.group("M")), int(m.group("S")),
+                    tzinfo=tz,
+                )
+            except ValueError:
+                raise ValueError("ts")
         if dt_obj.tzinfo is None:
             dt_obj = dt_obj.astimezone()
         return int(round(dt_obj.timestamp() * 1000))
@@ -2182,8 +2283,8 @@ def _parse_ts_ms(raw):
 
 
 _SHORTCUT_ERR_CODES = frozenset({
-    "body", "samples", "sample", "kind", "ts", "val",
-    "sleep_stage", "workout_meta", "workout_val",
+    "body", "samples", "sample", "columns", "column_len", "kind", "ts", "val",
+    "sleep_stage", "sleep_span", "workout_meta", "workout_val",
     "spo2_range", "temp_range", "noise_range", "sun_range",
     "hr_range", "hrv_range",
 })
@@ -2216,6 +2317,90 @@ def _normalize_shortcut_samples(raw_samples, is_shortcut: bool):
     return raw_samples
 
 
+class _TooManySamplesError(Exception):
+    pass
+
+
+def _parse_shortcut_column(raw, *, max_items: int = HEALTH_SHORTCUT_MAX_SAMPLES):
+    """解析快捷指令 0 循环列式字段：支持换行文本、JSON 数组或单值标量；超上限早停，保留中间空行以防错位。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (bool, dict)):
+        raise ValueError("columns")
+    if isinstance(raw, (int, float)):
+        return [raw]
+    if isinstance(raw, str):
+        if not raw.strip():
+            return []
+        text = raw.replace("\r\n", "\n").replace("\r", "\n")
+        if text.endswith("\n"):
+            text = text[:-1]
+        parts = text.split("\n", max_items + 1)
+        if len(parts) > max_items:
+            raise _TooManySamplesError()
+        return [line.strip() for line in parts]
+    if isinstance(raw, list):
+        if len(raw) > max_items:
+            raise _TooManySamplesError()
+        out = []
+        for item in raw:
+            if isinstance(item, (bool, dict, list)):
+                raise ValueError("columns")
+            out.append(item.strip() if isinstance(item, str) else item)
+        return out
+    raise ValueError("columns")
+
+
+def _extract_shortcut_payload(o, *, is_shortcut: bool, allow_columnar: bool, allowed_kinds):
+    """统一提取行式 {"samples": [...]} 或 0 循环列式 {"kind", "t", "v", ["end"]} 负载。
+    禁止行式与列式混用；空列也会校验 kind。返回 (samples, is_columnar, too_many)。"""
+    if not isinstance(o, dict):
+        raise ValueError("body")
+    has_samples = "samples" in o
+    has_col_keys = any(k in o for k in ("kind", "t", "v", "end"))
+    if has_samples:
+        if has_col_keys:
+            raise ValueError("body")
+        samples = _normalize_shortcut_samples(o["samples"], is_shortcut)
+        if is_shortcut and len(samples) > HEALTH_SHORTCUT_MAX_SAMPLES:
+            return [], False, True
+        return samples, False, False
+    if allow_columnar and "kind" in o and ("t" in o or "v" in o):
+        raw_kind = o.get("kind")
+        if not isinstance(raw_kind, str) or not raw_kind.strip():
+            raise ValueError("kind")
+        kind = raw_kind.strip().lower()
+        if kind not in allowed_kinds:
+            raise ValueError("kind")
+        if "t" not in o or "v" not in o:
+            raise ValueError("columns")
+        try:
+            ts = _parse_shortcut_column(o["t"])
+            vs = _parse_shortcut_column(o["v"])
+        except _TooManySamplesError:
+            return [], True, True
+        if len(ts) != len(vs):
+            raise ValueError("column_len")
+        ends = None
+        if "end" in o and o["end"] is not None:
+            try:
+                ends = _parse_shortcut_column(o["end"])
+            except _TooManySamplesError:
+                return [], True, True
+            if len(ends) != len(ts):
+                raise ValueError("column_len")
+            if any(e in (None, "") for e in ends):
+                raise ValueError("ts")
+        elif kind == "sleep" and ts:
+            raise ValueError("sleep_span")
+        if ends is not None:
+            samples = [{"kind": kind, "t": ts[i], "end": ends[i], "v": vs[i]} for i in range(len(ts))]
+        else:
+            samples = [{"kind": kind, "t": ts[i], "v": vs[i]} for i in range(len(ts))]
+        return samples, True, False
+    raise ValueError("body")
+
+
 def ai_conf():
     """设置页「AI 总结」的四个开关（都默认开）：every 每段结束就读、gate 有价值才发、learn 忽略过的那类少发、clear 第二天清空。"""
     c = app_config().get("ai") or {}
@@ -2223,10 +2408,12 @@ def ai_conf():
 
 
 async def post_health(req: web.Request):
-    """手表的其他数据：{"device", "samples": [{"kind", "t", "end", "v", "s", "src"}]}，重传不会重复。
+    """手表的其他数据：{"device", "samples": [{"kind", "t", "end", "v", "s", "src"}]} 或快捷指令 0 循环列式 {"kind", "t", "end", "v"}，重传不会重复。
     kind：sleep（v 是阶段：0 在床上 1 睡着 2 醒着 3 核心 4 深睡 5 快速眼动）、workout（v 是苹果的锻炼类型编号，s 是 {"name","kcal","km"}）、
     noise（环境噪音 dB）、temp（睡觉时手腕温度 ℃）、sun（日照分钟）、spo2（血氧 %）。"""
-    is_shortcut = req.get("principal_role") == "health_shortcut"
+    role = req.get("principal_role")
+    is_shortcut = role == "health_shortcut"
+    allow_columnar = is_shortcut or role == "master"
     if is_shortcut and req.content_length and req.content_length > HEALTH_SHORTCUT_MAX_BYTES:
         return web.json_response({"error": "payload_too_large"}, status=413)
     body = await req.read()
@@ -2234,11 +2421,14 @@ async def post_health(req: web.Request):
         return web.json_response({"error": "payload_too_large"}, status=413)
     try:
         o = json.loads(body)
-        if not isinstance(o, dict) or "samples" not in o:
-            raise ValueError("body")
-        samples = _normalize_shortcut_samples(o["samples"], is_shortcut)
-        if is_shortcut and len(samples) > HEALTH_SHORTCUT_MAX_SAMPLES:
+        samples, is_columnar, too_many = _extract_shortcut_payload(
+            o, is_shortcut=is_shortcut, allow_columnar=allow_columnar, allowed_kinds=HEALTH_KINDS,
+        )
+        if is_columnar and len(body) > HEALTH_SHORTCUT_MAX_BYTES:
+            return web.json_response({"error": "payload_too_large"}, status=413)
+        if too_many:
             return web.json_response({"error": "too_many_samples"}, status=400)
+        strict_shortcut = is_shortcut or is_columnar
         dev_id = req.get("device_id")
         device = f"shortcut_{dev_id}" if is_shortcut else str(o.get("device") or "phone")
         forced_src = f"ios_shortcut_{dev_id}" if is_shortcut else None
@@ -2246,35 +2436,31 @@ async def post_health(req: web.Request):
         for x in samples:
             if not isinstance(x, dict):
                 raise ValueError("sample")
-            kind = x["kind"]
+            raw_kind = x["kind"]
+            kind = raw_kind.strip().lower() if (strict_shortcut and isinstance(raw_kind, str)) else raw_kind
             if kind not in HEALTH_KINDS:
                 raise ValueError("kind")
-            t_ms = _parse_ts_ms(x["t"]) if is_shortcut else int(x["t"])
+            t_ms = _parse_ts_ms(x["t"]) if strict_shortcut else int(x["t"])
             raw_end = x.get("end")
-            end_ms = (_parse_ts_ms(raw_end) if is_shortcut else int(raw_end)) if raw_end not in (None, "") else t_ms
-            if is_shortcut and (t_ms < HEALTH_TS_MIN_MS or t_ms > HEALTH_TS_MAX_MS or end_ms < t_ms or end_ms > HEALTH_TS_MAX_MS):
-                raise ValueError("ts")
+            end_ms = (_parse_ts_ms(raw_end) if strict_shortcut else int(raw_end)) if raw_end not in (None, "") else t_ms
+            if strict_shortcut:
+                if t_ms < HEALTH_TS_MIN_MS or t_ms > HEALTH_TS_MAX_MS or end_ms < HEALTH_TS_MIN_MS or end_ms > HEALTH_TS_MAX_MS:
+                    raise ValueError("ts")
+                if kind == "sleep" and end_ms <= t_ms:
+                    raise ValueError("sleep_span")
+                if end_ms < t_ms:
+                    raise ValueError("ts")
             v, sx = x.get("v"), x.get("s")
             if isinstance(v, bool):
                 raise ValueError("val")
-            if is_shortcut and kind == "sleep" and isinstance(v, str):
-                mapped = _SLEEP_STAGE_ALIASES.get(re.sub(r"[\s_-]+", "", v.strip().lower()))
-                if mapped is not None:
-                    fv = float(mapped)
-                else:
-                    try:
-                        fv = float(v.strip())
-                    except ValueError:
-                        raise ValueError("sleep_stage")
+            if strict_shortcut and kind == "sleep":
+                fv = _parse_sleep_stage(v)
             else:
                 fv = None if v in (None, "") else float(v)
             if fv is not None and not math.isfinite(fv):
                 raise ValueError("val")
-            if is_shortcut:
-                if kind == "sleep":
-                    if fv is None or fv != int(fv) or int(fv) not in (0, 1, 2, 3, 4, 5):
-                        raise ValueError("sleep_stage")
-                elif kind == "workout":
+            if strict_shortcut:
+                if kind == "workout":
                     if sx is not None and not isinstance(sx, dict):
                         raise ValueError("workout_meta")
                     if fv is not None and fv < 0:
@@ -3488,7 +3674,8 @@ def put_hr(samples, *, forced_src=None, allow_legacy_delete=True, strict_bounds=
     for x in samples:
         if not isinstance(x, dict):
             raise ValueError("sample")
-        k = x.get("kind", "hr")
+        raw_k = x.get("kind", "hr")
+        k = raw_k.strip().lower() if (strict_bounds and isinstance(raw_k, str)) else raw_k
         if k not in ("hr", "hrv"):
             raise ValueError("kind")
         t_ms = _parse_ts_ms(x["t"]) if strict_bounds else int(x["t"])
@@ -3591,8 +3778,10 @@ def motion_mode(runs, a, b):
 
 
 async def post_hr(req: web.Request):
-    """心率单独传：{"device", "samples": [{"kind": "hr"|"hrv", "t", "end", "v", "motion", "src"}]}，重传不会重复。"""
-    is_shortcut = req.get("principal_role") == "health_shortcut"
+    """心率单独传：{"device", "samples": [{"kind": "hr"|"hrv", "t", "end", "v", "motion", "src"}]} 或快捷指令 0 循环列式 {"kind": "hr"|"hrv", "t", "v"}，重传不会重复。"""
+    role = req.get("principal_role")
+    is_shortcut = role == "health_shortcut"
+    allow_columnar = is_shortcut or role == "master"
     if is_shortcut and req.content_length and req.content_length > HEALTH_SHORTCUT_MAX_BYTES:
         return web.json_response({"error": "payload_too_large"}, status=413)
     body = await req.read()
@@ -3600,18 +3789,21 @@ async def post_hr(req: web.Request):
         return web.json_response({"error": "payload_too_large"}, status=413)
     try:
         o = json.loads(body)
-        if not isinstance(o, dict) or "samples" not in o:
-            raise ValueError("body")
-        samples = _normalize_shortcut_samples(o["samples"], is_shortcut)
-        if is_shortcut and len(samples) > HEALTH_SHORTCUT_MAX_SAMPLES:
+        samples, is_columnar, too_many = _extract_shortcut_payload(
+            o, is_shortcut=is_shortcut, allow_columnar=allow_columnar, allowed_kinds=("hr", "hrv"),
+        )
+        if is_columnar and len(body) > HEALTH_SHORTCUT_MAX_BYTES:
+            return web.json_response({"error": "payload_too_large"}, status=413)
+        if too_many:
             return web.json_response({"error": "too_many_samples"}, status=400)
+        strict_shortcut = is_shortcut or is_columnar
         dev_id = req.get("device_id")
         device = f"shortcut_{dev_id}" if is_shortcut else str(o.get("device") or "phone")
         n = put_hr(
             samples,
             forced_src=f"ios_shortcut_{dev_id}" if is_shortcut else None,
             allow_legacy_delete=not is_shortcut,
-            strict_bounds=is_shortcut,
+            strict_bounds=strict_shortcut,
         )
     except (KeyError, ValueError, TypeError, OverflowError) as exc:
         db.rollback()
