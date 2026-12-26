@@ -10,7 +10,7 @@
    - 涉及电池焊接/接线，必须先剪断黑线再接开关，上板前万用表测正极性。
    - 严禁将 `.env`、`config.json`、真实配对 `token`、Bark key、个人录音或真实经纬度提交到仓库。
 3. **开源与许可边界**：
-   - 软件代码基于 MIT（保留 `LICENSE` 与 `NOTICE.md`）；`hardware/` 遵循 CC BY-NC 4.0，仅限个人非商业自用。
+   - 本项目原创代码、修改部分与集成版本基于 `PolyForm Noncommercial License 1.0.0`，`hardware/` 下的 3D 外壳设计文件遵循 `CC BY-NC 4.0`（均限非商业用途，允许按许可条款修改与分享，禁止商用；上游组件保留其各自原有许可协议与版权声明，详见 `LICENSE` 与 `NOTICE.md`）。
 4. **Codex 协作核验规范**：
    - 凡是涉及代码改动，交付前用本机 Codex CLI `gpt-6.3-astra`（`--effort high`）做一轮实打实的校验核实（只修编译错误、真实 bug 与数据/并发隐患，不陷入反复套娃）。
    - 凡是涉及需求梳理、产品方案或架构权衡，可调用本机 Codex CLI `gpt-6.3-astra`（`--effort medium`）补充第二视角意见，帮助对齐需求边界。
