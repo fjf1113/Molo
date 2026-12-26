@@ -89,7 +89,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.2.5"
+VERSION = "1.2.6"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -1549,14 +1549,16 @@ def scenes_of(date, segs=None, promoted_marks=None):
             cut = nxt
         return [(p, q) for p, q in cut if q - p >= minimum]
 
-    # 私密标签优先，不能被更早开始的公开标签覆盖，也不能丢失不足一分钟的私密片段。
-    for r in db.execute(f"select {LABEL_COLS} from labels where b_ms>? and a_ms<? "
-                        "order by coalesce(private,0) desc, a_ms, id", (a, b)):
-        lab = label_out(r)
-        if lab["scene"] or lab["activity"] or lab["private"]:
+    # 优先级：1) 私密标签（隐私红线最高优先）；2) Molo 活动区间标记；3) 非私密历史后台标签；4) 机器推测与对话。
+    all_labels = [
+        label_out(r)
+        for r in db.execute(f"select {LABEL_COLS} from labels where b_ms>? and a_ms<? order by a_ms, id", (a, b))
+    ]
+    for lab in all_labels:
+        if lab["private"]:
             for p, q in free(max(a, lab["a"]), min(b, lab["b"]), minimum=1):
                 out.append({"a": p, "b": q, "scene": lab["scene"] or lab["activity"], "place": (place_names(p, q) or [None])[0],
-                            "source": "label", "private": lab["private"], "people": lab["people"], "filled": lab["note"] == "app 补"})
+                            "source": "label", "private": True, "people": lab["people"], "filled": lab["note"] == "app 补"})
     if promoted_marks is None:
         promoted_marks = []
     for mk in sorted(promoted_marks, key=lambda m: (int(m["end_ms"]) - int(m["start_ms"]), int(m["start_ms"]))):
@@ -1572,6 +1574,12 @@ def scenes_of(date, segs=None, promoted_marks=None):
                 "mark_title": (mk.get("title") or "").strip(),
                 "mark_note": (mk.get("note") or "").strip(),
             })
+        out.sort(key=lambda s: s["a"])
+    for lab in all_labels:
+        if not lab["private"] and (lab["scene"] or lab["activity"]):
+            for p, q in free(max(a, lab["a"]), min(b, lab["b"])):
+                out.append({"a": p, "b": q, "scene": lab["scene"] or lab["activity"], "place": (place_names(p, q) or [None])[0],
+                            "source": "label", "private": False, "people": lab["people"], "filled": lab["note"] == "app 补"})
         out.sort(key=lambda s: s["a"])
     for g in suggest(date):
         if not (g.get("scene") or g.get("place")):
