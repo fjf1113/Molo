@@ -2111,5 +2111,224 @@ print("HEALTH_SHORTCUT_AND_PREFS_OK")
 
         asyncio.run(run())
 
+    def test_health_shortcut_columnar_batch_and_sleep_stages(self):
+        """0-loop columnar batch ingest for iOS Shortcuts: newline/array/empty/CN dates/sleep stages/anti-misalignment/bounds."""
+        srv_dir = os.path.dirname(os.path.abspath(__file__))
+        rev_dir = os.path.abspath(os.path.join(srv_dir, "..", "review"))
+        code = f"""
+import asyncio, datetime, hashlib, json, os, shutil, sys, tempfile
+tmp = tempfile.mkdtemp(prefix="molo_hscol_")
+home_tmp = tempfile.mkdtemp(prefix="molo_hscol_home_")
+os.makedirs(os.path.join(home_tmp, "review", "state"), exist_ok=True)
+os.makedirs(os.path.join(home_tmp, "review", "output"), exist_ok=True)
+os.environ["MOLO_DATA"] = tmp
+os.environ["MOLO_HOME"] = home_tmp
+os.environ["MOLO_REVIEW_SCRIPTS_DIR"] = {rev_dir!r}
+cfg_dst = os.path.join(home_tmp, "review", "config.json")
+with open(os.path.join({rev_dir!r}, "config.example.json"), encoding="utf-8") as fh:
+    cfg = json.load(fh)
+cfg["paths"]["state_dir"] = os.path.join(home_tmp, "review", "state")
+cfg["paths"]["output_dir"] = os.path.join(home_tmp, "review", "output")
+with open(cfg_dst, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh)
+os.environ["MOLO_REVIEW_CONFIG"] = cfg_dst
+sys.path.insert(0, {srv_dir!r})
+import molo_server as ys
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+async def main():
+    raw_tok = "hs_col_token_0123456789abcdef"
+    tok_h = hashlib.sha256(raw_tok.encode()).hexdigest()
+    cur = ys.db.execute(
+        "insert into devices(name, token_hash, created_ms, last_ms, revoked, role, bound_client_device) "
+        "values('iPhone Columnar Shortcut', ?, 1000, 1000, 0, 'health_shortcut', NULL)",
+        (tok_h,),
+    )
+    dev_id = cur.lastrowid
+    t0_ms = int(datetime.datetime.fromisoformat("2026-12-26T08:00:00+08:00").timestamp() * 1000)
+    ys.db.execute("insert into hr values('hr', ?, ?, 70.0, NULL, '')", (t0_ms, t0_ms))
+    ys.db.commit()
+    ys.load_devices()
+
+    app = web.Application(client_max_size=8 * 1024 * 1024, middlewares=[ys.guard])
+    app.add_routes([
+        web.post("/v1/hr", ys.post_hr),
+        web.post("/v1/health", ys.post_health),
+    ])
+    hs_hdr = {{"Authorization": f"Bearer {{raw_tok}}"}}
+    master_hdr = {{"Authorization": f"Bearer {{ys.TOKEN}}"}}
+    async with TestClient(TestServer(app)) as cli:
+        # 1. Columnar HR via newline-separated text + auto-capitalized kind + trailing newline + CRLF
+        r1 = await cli.post("/v1/hr", headers=hs_hdr, json={{
+            "kind": " Hr ",
+            "t": "2026-12-26T08:00:00+08:00\\r\\n2026-12-26T08:05:00+08:00\\n2026-12-26T08:10:00+08:00\\n",
+            "v": "68\\n72.5\\n75\\n",
+        }})
+        assert r1.status == 200, await r1.text()
+        assert (await r1.json())["n"] == 3
+        # Legacy empty-src row preserved
+        rows0 = ys.db.execute("select src, v from hr where t_ms=? order by src", (t0_ms,)).fetchall()
+        assert rows0 == [("", 70.0), (f"ios_shortcut_{{dev_id}}", 68.0)], rows0
+
+        # 2. Columnar HRV via JSON array + Chinese/slash date formats (with seconds, no-space CN, +8:00/+8:30 tz) + scalar 1-sample
+        r2 = await cli.post("/v1/hr", headers=hs_hdr, json={{
+            "kind": "HRV",
+            "t": [
+                "2026年12月26日 08:05:10",
+                "2026年12月26日上午12:15:30",
+                "2026年12月26日 下午6:32:10",
+                "2026/12/26 下午12:15:05 GMT+8:00",
+                "2026/12/26 09:00:00 +8:30",
+                "2026-12-26T09:30:00+8:30",
+                "2026-12-26T09:45:00+08",
+                "2026-12-26T10:00:00.123456789Z",
+            ],
+            "v": [42.5, "51.2", 38, "44.0", 49.5, 50.0, 51.0, 52.0],
+        }})
+        assert r2.status == 200, await r2.text()
+        assert (await r2.json())["n"] == 8
+        # Verify exact timestamps for CN/slash/ISO-ns/+8:30/+08 dates
+        expected_ts = [
+            int(datetime.datetime(2026, 12, 26, 8, 5, 10).astimezone().timestamp() * 1000),
+            int(datetime.datetime(2026, 12, 26, 0, 15, 30).astimezone().timestamp() * 1000),
+            int(datetime.datetime(2026, 12, 26, 18, 32, 10).astimezone().timestamp() * 1000),
+            int(datetime.datetime(2026, 12, 26, 12, 15, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp() * 1000),
+            int(datetime.datetime(2026, 12, 26, 9, 0, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8, minutes=30))).timestamp() * 1000),
+            int(datetime.datetime(2026, 12, 26, 9, 30, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8, minutes=30))).timestamp() * 1000),
+            int(datetime.datetime(2026, 12, 26, 9, 45, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp() * 1000),
+            int(round(datetime.datetime(2026, 12, 26, 10, 0, 0, 123456, tzinfo=datetime.timezone.utc).timestamp() * 1000)),
+        ]
+        got_hrv_ts = [r[0] for r in ys.db.execute("select t_ms from hr where kind='hrv' order by t_ms").fetchall()]
+        assert got_hrv_ts == sorted(expected_ts), (got_hrv_ts, sorted(expected_ts))
+
+        r_scalar = await cli.post("/v1/hr", headers=hs_hdr, json={{
+            "kind": "hr",
+            "t": "2026-12-26T09:00:00+08:00",
+            "v": 65,
+        }})
+        assert r_scalar.status == 200, await r_scalar.text()
+        assert (await r_scalar.json())["n"] == 1
+
+        # 3. Empty columnar payloads return 200 with n=0
+        for ep, payload in (
+            ("/v1/hr", {{"kind": "hr", "t": "", "v": ""}}),
+            ("/v1/hr", {{"kind": "hrv", "t": [], "v": []}}),
+            ("/v1/hr", {{"kind": "hr", "t": None, "v": None}}),
+            ("/v1/health", {{"kind": "sleep", "t": "", "end": "", "v": ""}}),
+        ):
+            r_emp = await cli.post(ep, headers=hs_hdr, json=payload)
+            assert r_emp.status == 200, (ep, payload, await r_emp.text())
+            assert (await r_emp.json())["n"] == 0
+
+        # 4. Columnar sleep with expanded localized stage names + punctuation variants
+        sleep_stages = [
+            ("2026-12-26T00:00:00+08:00", "2026-12-26T00:10:00+08:00", "在床", 0.0),
+            ("2026-12-26T00:10:00+08:00", "2026-12-26T00:20:00+08:00", "已睡着", 1.0),
+            ("2026-12-26T00:20:00+08:00", "2026-12-26T00:30:00+08:00", "已醒", 2.0),
+            ("2026-12-26T00:30:00+08:00", "2026-12-26T01:00:00+08:00", "浅度睡眠", 3.0),
+            ("2026-12-26T01:00:00+08:00", "2026-12-26T01:30:00+08:00", "睡眠 — 核心", 3.0),
+            ("2026-12-26T01:30:00+08:00", "2026-12-26T01:45:00+08:00", "睡眠（核心睡眠）", 3.0),
+            ("2026-12-26T01:45:00+08:00", "2026-12-26T02:00:00+08:00", "Asleep (Core)", 3.0),
+            ("2026-12-26T02:00:00+08:00", "2026-12-26T02:45:00+08:00", "深层睡眠", 4.0),
+            ("2026-12-26T02:45:00+08:00", "2026-12-26T03:00:00+08:00", "睡眠（深度睡眠）", 4.0),
+            ("2026-12-26T03:00:00+08:00", "2026-12-26T03:15:00+08:00", "睡眠（深度）", 4.0),
+            ("2026-12-26T03:15:00+08:00", "2026-12-26T03:30:00+08:00", "快速动眼 (REM)", 5.0),
+            ("2026-12-26T03:30:00+08:00", "2026-12-26T03:45:00+08:00", "快速动眼期（REM）", 5.0),
+            ("2026-12-26T03:45:00+08:00", "2026-12-26T04:00:00+08:00", "快速眼动期（REM）", 5.0),
+            ("2026-12-26T04:00:00+08:00", "2026-12-26T04:15:00+08:00", "REM 睡眠", 5.0),
+            ("2026-12-26T04:15:00+08:00", "2026-12-26T04:45:00+08:00", "快速眼动期睡眠", 5.0),
+        ]
+        r_sl = await cli.post("/v1/health", headers=hs_hdr, json={{
+            "kind": "Sleep",
+            "t": "\\n".join(x[0] for x in sleep_stages),
+            "end": "\\n".join(x[1] for x in sleep_stages),
+            "v": "\\n".join(x[2] for x in sleep_stages),
+        }})
+        assert r_sl.status == 200, await r_sl.text()
+        assert (await r_sl.json())["n"] == len(sleep_stages)
+        got_sl = [r[0] for r in ys.db.execute("select v from health where kind='sleep' order by t_ms").fetchall()]
+        assert got_sl == [x[3] for x in sleep_stages], got_sl
+
+        # 5. Master can also use columnar mode with strict validation and 512 KiB bound
+        r_m = await cli.post("/v1/health", headers=master_hdr, json={{
+            "kind": "spo2",
+            "t": "2026-12-26T05:00:00+08:00",
+            "v": "0.985",
+        }})
+        assert r_m.status == 200, await r_m.text()
+        assert ys.db.execute("select v from health where kind='spo2'").fetchone() == (98.5,)
+        big_pad = " " * (512 * 1024)
+        r_m_big = await cli.post("/v1/hr", headers=master_hdr, json={{"kind": "hr", "t": "2026-12-26T05:00:00+08:00", "v": 70, "pad": big_pad}})
+        assert r_m_big.status == 413, r_m_big.status
+
+        # 6. Codex P1/P2 regressions: minute-only timestamps, zero-duration sleep, mixed payloads, empty-col wrong kind, contradictory stages, bad tz, redaction, and sample cap
+        logged = []
+        orig_log = ys.log
+        ys.log = lambda *a: logged.append(" ".join(str(x) for x in a))
+        try:
+            bad_cases = [
+                # P1 #1: minute-only & date-only timestamps must fail fast (prevent silent HR overwrite)
+                ("/v1/hr", {{"kind": "hr", "t": ["2026/12/26 08:00", "2026/12/26 08:00"], "v": [68, 74]}}),
+                ("/v1/hr", {{"kind": "hr", "t": "2026-12-26", "v": 70}}),
+                ("/v1/hr", {{"kind": "hr", "t": "2026-12-26T08:00+08:00", "v": 70}}),
+                # P1 #2: zero/negative-duration or missing-end sleep must fail fast with sleep_span (prevent poisoning sleep_runs)
+                ("/v1/health", {{"kind": "sleep", "t": "2026-12-26T02:00:00+08:00", "v": "核心"}}),
+                ("/v1/health", {{"kind": "sleep", "t": "2026-12-26T02:00:00+08:00", "end": "2026-12-26T02:00:00+08:00", "v": "核心"}}),
+                ("/v1/health", {{"kind": "sleep", "t": "2026-12-26T02:00:00+08:00", "end": "2026-12-26T01:59:00+08:00", "v": "核心"}}),
+                ("/v1/health", {{"samples": [{{"kind": "sleep", "t": "2026-12-26T02:00:00+08:00", "v": "核心"}}]}}),
+                ("/v1/health", {{"samples": [{{"kind": "sleep", "t": "2026-12-26T02:00:00+08:00", "end": "2026-12-26T01:59:00+08:00", "v": "核心"}}]}}),
+                # P2 #3: mixed row+columnar & wrong kind on empty columns
+                ("/v1/hr", {{"samples": [], "kind": "hr", "t": "2026-12-26T08:00:00+08:00", "v": 68}}),
+                ("/v1/hr", {{"kind": "sleep", "t": "", "v": ""}}),
+                ("/v1/health", {{"kind": "hr", "t": "", "v": ""}}),
+                # P2 #4: invalid ISO offset +08:60 & bad CN/AM-PM dates
+                ("/v1/hr", {{"kind": "hr", "t": "2026-12-26T08:00:00+08:60", "v": "70"}}),
+                ("/v1/hr", {{"kind": "hr", "t": "2026年12月26日 下午14:00:00", "v": "70"}}),
+                ("/v1/hr", {{"kind": "hr", "t": "2026年12月26日 上午0:00:00", "v": "70"}}),
+                ("/v1/hr", {{"kind": "hr", "t": "2026年2月30日 08:00:00", "v": "70"}}),
+                ("/v1/hr", {{"kind": "hr", "t": "2026/12/26 上午8:00:00 PM", "v": "70"}}),
+                # P2 #5: contradictory slash sleep stages must be rejected
+                ("/v1/health", {{"kind": "sleep", "t": "2026-12-26T02:00:00+08:00", "end": "2026-12-26T02:30:00+08:00", "v": "Asleep/Awake"}}),
+                ("/v1/health", {{"kind": "sleep", "t": "2026-12-26T02:00:00+08:00", "end": "2026-12-26T02:30:00+08:00", "v": "睡眠/清醒"}}),
+                # Anti-misalignment & bad types
+                ("/v1/hr", {{"kind": "hr", "t": "2026-12-26T08:00:00+08:00\\n2026-12-26T08:05:00+08:00", "v": "68"}}),
+                ("/v1/hr", {{"kind": "hr", "t": "2026-12-26T08:00:00+08:00\\n\\n2026-12-26T08:10:00+08:00", "v": "68\\n70\\n72"}}),
+                ("/v1/health", {{"kind": "sleep", "t": "2026-12-26T00:00:00+08:00\\n2026-12-26T01:00:00+08:00", "end": "2026-12-26T00:30:00+08:00\\n", "v": "核心\\n深度"}}),
+                ("/v1/health", {{"kind": "sleep", "t": "2026-12-26T00:00:00+08:00\\n2026-12-26T01:00:00+08:00", "end": "2026-12-26T00:30:00+08:00\\n\\n2026-12-26T02:00:00+08:00", "v": "核心\\n深度"}}),
+                ("/v1/health", {{"kind": "sleep", "t": ["2026-12-26T00:00:00+08:00"], "end": [""], "v": ["核心"]}}),
+                ("/v1/hr", {{"kind": "hr", "t": True, "v": "70"}}),
+                ("/v1/hr", {{"kind": "hr", "t": "PRIVATE_SECRET_TS"}}),
+            ]
+            for ep, payload in bad_cases:
+                rb = await cli.post(ep, headers=hs_hdr, json=payload)
+                assert rb.status == 400, (ep, payload, rb.status, await rb.text())
+            assert all("PRIVATE_SECRET" not in line and "\\n" not in line for line in logged), logged
+            sleep_span_logs = [line for line in logged if line.endswith(": sleep_span")]
+            assert len(sleep_span_logs) == 5, (len(sleep_span_logs), sleep_span_logs)
+        finally:
+            ys.log = orig_log
+
+        # Exceeding HEALTH_SHORTCUT_MAX_SAMPLES (2001 items)
+        r_many = await cli.post("/v1/hr", headers=hs_hdr, json={{
+            "kind": "hr",
+            "t": "\\n".join(["2026-12-26T08:00:00+08:00"] * 2001),
+            "v": "\\n".join(["70"] * 2001),
+        }})
+        assert r_many.status == 400, r_many.status
+        assert (await r_many.json())["error"] == "too_many_samples"
+
+try:
+    asyncio.run(main())
+finally:
+    ys.db.close()
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.rmtree(home_tmp, ignore_errors=True)
+print("HEALTH_SHORTCUT_COLUMNAR_OK")
+"""
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("HEALTH_SHORTCUT_COLUMNAR_OK", proc.stdout)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
