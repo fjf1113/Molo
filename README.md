@@ -317,7 +317,12 @@ chmod +x review/molo_ctl.sh
 
 - 感谢开源项目 **余音（[leemingynng-create/yuyin](https://github.com/leemingynng-create/yuyin)）** 带来的启发，促使本项目在其基础上复刻并深度扩展；
 - 感谢 **[JeffreyJiaruiYang/teletine](https://github.com/JeffreyJiaruiYang/teletine)** 在模块化外壳与物理硬开关形态上的启发；
-- 感谢 [BasedHardware/omi](https://github.com/BasedHardware/omi)、`sherpa-onnx`、`Three.js` 等上游组件（完整版权声明见 [`NOTICE.md`](NOTICE.md)）。
+- 感谢 [BasedHardware/omi](https://github.com/BasedHardware/omi)、`sherpa-onnx`、`Three.js` 等上游组件（完整版权声明见 [`NOTICE.md`](NOTICE.md)）；
+- 特别感谢 **Codex（GPT-6.3-Astra）** 与 **Gemini Neon** 在代码编写与交叉核验上的帮助。
+
+我没有传统的编程基础。Molo 的需求定义、硬件选型、产品打磨与实机验证，都是我一步步完成的，代码则由两位 AI 搭档协助编写与核验。
+
+如果你在使用或阅读源码的过程中发现任何问题，欢迎随时提 Issue、提交 PR，或直接指出不合理的地方。
 
 ### 许可与使用范围（源码开放，限非商业用途）
 
