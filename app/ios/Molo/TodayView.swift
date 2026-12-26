@@ -76,19 +76,23 @@ struct TodayStream: View {
                 out.append(.gap(a, b, why))
             }
         }
-        if !marks.isEmpty {
-            out += marks.map { .mark($0) }
+        let promotedMarkIds = Set(scenes.compactMap(\.markId))
+        let unpromotedMarks = marks.filter { !promotedMarkIds.contains($0.mark_id) }
+        if !unpromotedMarks.isEmpty {
+            out += unpromotedMarks.map { .mark($0) }
             out.sort { $0.sortMs < $1.sortMs }
         }
         return out
     }
-    /// v5 的「折叠」：路上或不到 15 分钟、又没说几句、没有复盘和灵感的段
+    /// v5 的「折叠」：路上或不到 15 分钟、又没说几句、没有复盘和灵感的段（用户手动标记的段永不折叠）
     static func isMinor(_ s: DayScene) -> Bool {
-        (s.isTravel || s.ms < 15 * 60_000) && s.clear < 8 && s.sparkN == 0 && s.v5?.good == nil && s.v5?.improve == nil
+        if s.markId != nil { return false }
+        return (s.isTravel || s.ms < 15 * 60_000) && s.clear < 8 && s.sparkN == 0 && s.v5?.good == nil && s.v5?.improve == nil
     }
     private func keep(_ it: StreamItem) -> Bool {
         switch (lens, it) {
         case (.spark, .mark): return true
+        case (.spark, .scene(let s, _)): return s.markId != nil
         case (.spark, _): return false
         case (_, .mark): return true
         case (.all, _): return true
@@ -219,7 +223,9 @@ struct TodayStream: View {
     }
     private func dotColor(_ it: StreamItem) -> Color {
         switch it {
-        case .scene(let s, let minor): return minor ? V5.faint : s.railColor
+        case .scene(let s, let minor):
+            if s.markId != nil { return V5.accent }
+            return minor ? V5.faint : s.railColor
         case .gap: return V5.faint.opacity(0.5)
         case .mark(let m): return m.isExcluded ? V5.amber : V5.accent
         }
@@ -240,11 +246,21 @@ struct TodayStream: View {
     private func card(_ s: DayScene) -> some View {
         let m = s.mood
         let narr: String? = s.missing ? (s.why.map { String(localized: "没录音：\($0)。说了什么不知道，只按地点和时间推测。") } ?? String(localized: "没录音。说了什么不知道，只按地点和时间推测。"))
-            : s.summ?.gist ?? s.judge?.body
+            : (s.summ?.gist ?? s.judge?.body ?? s.markNote)
+        let sceneHead = displayName(s.name == "对话" ? (s.place ?? "对话") : s.name)
+        let placeSuffix = (s.markId != nil && s.place != nil && !(s.place ?? "").isEmpty && s.place != s.name) ? " · \(s.place!)" : ""
         return Button { open(s.a) } label: {
             VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 6) {
-                    Text("\(clock(s.a)) – \(clock(s.b)) · \(displayName(s.name == "对话" ? (s.place ?? "对话") : s.name))").font(.system(size: 11.5, weight: .medium).monospacedDigit()).foregroundStyle(V5.faint).lineLimit(1)
+                HStack(spacing: 5) {
+                    if let tag = s.markTag {
+                        Image(systemName: MoloMeta.tagIcon(tag))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(V5.accent)
+                    }
+                    Text("\(clock(s.a)) – \(clock(s.b)) · \(sceneHead)\(placeSuffix)")
+                        .font(.system(size: 11.5, weight: s.markId != nil ? .semibold : .medium).monospacedDigit())
+                        .foregroundStyle(s.markId != nil ? V5.accent : V5.faint)
+                        .lineLimit(1)
                     Spacer(minLength: 4)
                     V5Chip(text: s.yours ? String(localized: "你写的") : m.0, color: s.yours ? V5.accent : m.1, bg: s.yours ? V5.accentSoft : m.2)
                 }

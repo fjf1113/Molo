@@ -362,6 +362,26 @@ create table if not exists day_events (
     payload_json text not null default '{}',
     created_ms integer not null default 0
 );
+
+create table if not exists scene_cards (
+    card_key text primary key,
+    date text not null,
+    a_ms integer not null,
+    b_ms integer not null,
+    mark_id text not null default '',
+    stage text not null default '',
+    scene_name text not null default '',
+    title text not null default '',
+    gist text not null default '',
+    quote_text text not null default '',
+    quote_who text not null default '',
+    quote_t_ms integer,
+    good text not null default '',
+    improve text not null default '',
+    source_origin text not null default '',
+    updated_ms integer not null default 0
+);
+create index if not exists idx_scene_cards_date on scene_cards(date, a_ms);
 """
 
 
@@ -1414,7 +1434,93 @@ class MoloStateStore:
     def delete_context_mark(self, mark_id: str) -> bool:
         with self.write_tx() as conn:
             cur = conn.execute("delete from context_marks where mark_id=?", (mark_id,))
+            conn.execute("delete from scene_cards where mark_id=?", (mark_id,))
             return cur.rowcount > 0
+
+    # ---------- Scene Cards (Timeline Rich Summaries) ----------
+
+    def list_scene_cards(self, date_str: str) -> list[dict[str, Any]]:
+        with self.read_tx() as conn:
+            rows = conn.execute(
+                "select * from scene_cards where date=? order by a_ms asc, updated_ms desc",
+                (date_str,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_scene_cards_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        date_str: str,
+        cards: list[dict[str, Any]],
+        *,
+        ts: Optional[int] = None,
+    ) -> int:
+        now = int(ts if ts is not None else now_ms())
+        written = 0
+        for item in cards:
+            if not isinstance(item, dict):
+                continue
+            try:
+                a_ms = int(item["a_ms"])
+                b_ms = int(item["b_ms"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if b_ms <= a_ms:
+                continue
+            mark_id = str(item.get("mark_id") or "").strip()
+            card_key = str(item.get("card_key") or "").strip() or (
+                f"{date_str}:mk:{mark_id}" if mark_id else f"{date_str}:sc:{a_ms}"
+            )
+            title = str(item.get("title") or "").strip()[:40]
+            gist = str(item.get("gist") or "").strip()[:300]
+            quote_text = str(item.get("quote_text") or "").strip()[:120]
+            quote_who = str(item.get("quote_who") or "").strip()[:24]
+            q_t = item.get("quote_t_ms")
+            quote_t_ms = int(q_t) if isinstance(q_t, (int, float)) and int(q_t) > 0 else None
+            good = str(item.get("good") or "").strip()[:120]
+            improve = str(item.get("improve") or "").strip()[:120]
+            if not (title or gist or quote_text or good or improve):
+                continue
+            scene_name = str(item.get("scene_name") or "").strip()[:40]
+            stage = str(item.get("stage") or "").strip()[:32]
+            source_origin = str(item.get("source_origin") or "").strip()[:32]
+            conn.execute(
+                """
+                insert into scene_cards(
+                    card_key, date, a_ms, b_ms, mark_id, stage, scene_name,
+                    title, gist, quote_text, quote_who, quote_t_ms, good, improve,
+                    source_origin, updated_ms
+                ) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                on conflict(card_key) do update set
+                    a_ms=excluded.a_ms,
+                    b_ms=excluded.b_ms,
+                    mark_id=excluded.mark_id,
+                    stage=excluded.stage,
+                    scene_name=excluded.scene_name,
+                    title=excluded.title,
+                    gist=excluded.gist,
+                    quote_text=excluded.quote_text,
+                    quote_who=excluded.quote_who,
+                    quote_t_ms=excluded.quote_t_ms,
+                    good=excluded.good,
+                    improve=excluded.improve,
+                    source_origin=excluded.source_origin,
+                    updated_ms=excluded.updated_ms
+                """,
+                (
+                    card_key, date_str, a_ms, b_ms, mark_id, stage, scene_name,
+                    title, gist, quote_text, quote_who, quote_t_ms, good, improve,
+                    source_origin, now,
+                ),
+            )
+            written += 1
+        return written
+
+    def upsert_scene_cards(self, date_str: str, cards: list[dict[str, Any]]) -> int:
+        if not cards:
+            return 0
+        with self.write_tx() as conn:
+            return self.upsert_scene_cards_in_tx(conn, date_str, cards)
 
     # ---------- Phase 1C: Speaker Personas ----------
 

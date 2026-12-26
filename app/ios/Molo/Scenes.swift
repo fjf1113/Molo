@@ -23,6 +23,10 @@ struct SceneData: Decodable {
     var filled: Bool? = nil         // 你在「补一句」里补的
     var guess: Bool? = nil          // 0.17：没戴手表的夜里，按手机推算的睡觉
     var v5: SceneV5? = nil          // 0.18：做得好 / 可改进 / 代表性原话 / 压力分 / 几条灵感
+    var mark_id: String? = nil      // Molo：活动区间标记切分出的独立场景
+    var mark_tag: String? = nil
+    var mark_title: String? = nil
+    var mark_note: String? = nil
 }
 struct Cov: Decodable, Equatable { var audio: Double; var hr: Double; var phone: Double }
 struct Judge: Decodable, Equatable { var doing: String; var short: String? = nil; var sure: String? = nil; var why: [String]? = nil; var body: String? = nil; var tip: String? = nil }
@@ -48,12 +52,26 @@ struct DayScene: Identifiable, Equatable {
     var fb: Feedback? = nil
     var trust = "full", why: String? = nil, cards = 0, filled = false, cov: Cov? = nil, sleepGuess = false
     var v5: SceneV5? = nil
+    var markId: String? = nil
+    var markTag: String? = nil
+    var markTitle: String? = nil
+    var markNote: String? = nil
     var id: Int { a }
-    static func == (l: DayScene, r: DayScene) -> Bool { l.a == r.a && l.b == r.b && l.ai == r.ai && l.judge == r.judge && l.fb == r.fb && l.trust == r.trust && l.cards == r.cards && l.filled == r.filled && l.v5 == r.v5 && l.segments.map(\.count) == r.segments.map(\.count) }
+    static func == (l: DayScene, r: DayScene) -> Bool {
+        l.a == r.a && l.b == r.b && l.ai == r.ai && l.judge == r.judge && l.summ == r.summ && l.fb == r.fb
+            && l.trust == r.trust && l.cards == r.cards && l.filled == r.filled && l.v5 == r.v5
+            && l.markId == r.markId && l.markTitle == r.markTitle && l.markNote == r.markNote
+            && l.segments.map(\.count) == r.segments.map(\.count)
+    }
     var inferred: Bool { trust == "nopend" && fb?.fix == nil && !filled }    // 没录音，判断只是推测
     var yours: Bool { fb?.fix != nil || filled }                               // 你改过 / 你补的
-    /// 卡片的大标题：你改过的 > AI 判断 > 场景名（只用来显示：固定的中文名按界面语言翻译）
-    var doing: String { displayName(fb?.fix ?? judge?.doing ?? name) }
+    /// 卡片的大标题：你改过的 > AI 判断 > 手动标记标题 > 场景名
+    var doing: String {
+        if let fix = fb?.fix, !fix.isEmpty { return displayName(fix) }
+        if let jd = judge?.doing, !jd.isEmpty { return displayName(jd) }
+        if let mt = markTitle, !mt.isEmpty { return mt }
+        return displayName(name)
+    }
 
     var lines: [Line] { segments.flatMap(\.lines) }
     var clear: Int { segments.reduce(0) { $0 + $1.clearN } }
@@ -77,6 +95,12 @@ struct DayScene: Identifiable, Equatable {
         case "羽毛球", "篮球", "足球", "网球", "乒乓球", "跳舞", "有氧", "椭圆机", "划船", "爬楼", "锻炼": return "figure.mixed.cardio"
         case let s where s.contains("家"): return "house.fill"
         case let s where s.contains("办公") || s.contains("公司") || s.contains("上班"): return "briefcase.fill"
+        case let s where s.contains("开会") || s.contains("评审"): return "person.3.fill"
+        case let s where s.contains("1对1") || s.contains("汇报"): return "person.2.fill"
+        case let s where s.contains("亲密"): return "heart.fill"
+        case let s where s.contains("社交") || s.contains("饭局"): return "sparkles"
+        case let s where s.contains("灵感") || s.contains("备忘"): return "lightbulb.fill"
+        case let s where s.contains("健身") || s.contains("运动"): return "figure.run"
         case let s where s.contains("驾乘") || s.contains("坐车") || s.contains("开车"): return "car.fill"
         case let s where s.contains("骑车"): return "bicycle"
         case let s where s.contains("跑步"): return "figure.run"
@@ -115,8 +139,9 @@ extension DayData {
             out = sc.map { x in
                 var name = (x.scene?.isEmpty == false ? x.scene : nil) ?? (x.place?.isEmpty == false ? x.place : nil) ?? "对话"
                 if name == "路上", let m = moveName(x.mode) { name = "路上 · " + m }
-                return DayScene(a: x.a, b: x.b, name: name, place: x.place == name ? nil : x.place, ai: x.ai, guess: x.source != "label", segments: [],
-                                judge: x.judge, summ: x.summ, fb: x.fb, trust: x.trust ?? "full", why: x.why, cards: x.cards ?? 0, filled: x.filled ?? false, cov: x.cov, sleepGuess: x.guess ?? false, v5: x.v5)
+                return DayScene(a: x.a, b: x.b, name: name, place: x.place == name ? nil : x.place, ai: x.ai, guess: x.source != "label" && x.source != "mark", segments: [],
+                                judge: x.judge, summ: x.summ, fb: x.fb, trust: x.trust ?? "full", why: x.why, cards: x.cards ?? 0, filled: x.filled ?? false, cov: x.cov, sleepGuess: x.guess ?? false, v5: x.v5,
+                                markId: x.mark_id, markTag: x.mark_tag, markTitle: x.mark_title, markNote: x.mark_note)
             }
         } else {
             // 家里没给场景：按地点变了、或者隔了 20 分钟以上来分

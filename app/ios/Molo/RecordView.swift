@@ -59,7 +59,11 @@ struct RecordView: View {
                 }.padding(.horizontal, 18).padding(.bottom, 40)
             }
             .background(V5Background())
-            .navigationDestination(for: Int.self) { a in EpisodeView(date: app.dateKey, a: a) }
+            .navigationDestination(for: Int.self) { a in
+                EpisodeView(date: app.dateKey, a: a, dayMarks: combinedMarks) {
+                    Task { await loadDayMarks(); await app.refresh() }
+                }
+            }
             .toolbar(.hidden, for: .navigationBar)
         }
         .task(id: app.dateKey) {
@@ -68,8 +72,8 @@ struct RecordView: View {
         }
         .sheet(isPresented: $picking) { MonthCalendarSheet(selected: app.date) { pick($0) }.presentationDetents([.fraction(0.64), .large]) }
         .sheet(item: $gap) { g in GapSheet(date: app.dateKey, a: g.a, b: g.b) { Task { await app.refresh() } }.presentationDetents([.medium, .large]) }
-        .sheet(isPresented: $showMarkEditor) { MoloMarkEditorSheet(defaultDate: app.date) { Task { await loadDayMarks() } }.presentationDetents([.large]) }
-        .sheet(item: $editingMark) { mk in MoloMarkEditorSheet(editingMark: mk) { Task { await loadDayMarks() } }.presentationDetents([.large]) }
+        .sheet(isPresented: $showMarkEditor) { MoloMarkEditorSheet(defaultDate: app.date) { Task { await loadDayMarks(); await app.refresh() } }.presentationDetents([.large]) }
+        .sheet(item: $editingMark) { mk in MoloMarkEditorSheet(editingMark: mk) { Task { await loadDayMarks(); await app.refresh() } }.presentationDetents([.large]) }
         .onAppear { openPending() }
         .onChange(of: app.openScene) { _, _ in openPending() }
         .onChange(of: scenes.count) { _, n in      // 截图用：-ep 4 打开第 5 段的详情
@@ -131,6 +135,7 @@ struct RecordView: View {
         if synced {
             markToast = nil
             await loadDayMarks()
+            await app.refresh()
         } else {
             markToast = "已从列表移除，回家连 Wi-Fi 后会自动同步删除 M1 记录"
             try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -579,6 +584,11 @@ struct SceneDetail: Decodable {
     var why: String? = nil
     var cards: [InsightCard]? = nil
     var filled: Bool? = nil
+    var v5: SceneV5? = nil
+    var mark_id: String? = nil
+    var mark_tag: String? = nil
+    var mark_title: String? = nil
+    var mark_note: String? = nil
 }
 
 /// JSON 里一个位置可能是字也可能是数（["12:50", 75]）
@@ -593,6 +603,8 @@ struct AnyCodable: Decodable {
 struct EpisodeView: View {
     let date: String, a: Int
     var startFixing = false
+    var dayMarks: [MoloContextMark] = []
+    var onMarksChanged: () -> Void = {}
     @EnvironmentObject var app: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var d: SceneDetail?
@@ -601,16 +613,49 @@ struct EpisodeView: View {
     @State private var reading = false
     @State private var evOpen = Config.arg("-evopen") != nil      // 「依据」那一行展开了没有
     @State private var noteOpen: Set<Int> = []
+    @State private var editingMarkSheet: MoloContextMark? = nil
+    @State private var activeA: Int? = nil
     static let options = ["睡觉", "在家休息", "上班", "开会", "吃饭", "开车", "坐车", "走路", "运动", "购物", "见朋友", "看视频"]
 
-    var scene: DayScene? { app.scenes.first { $0.a == a } }
+    private var effA: Int { activeA ?? a }
+    var scene: DayScene? { app.scenes.first { $0.a == effA } }
+    private var linkedMarkId: String? { d?.mark_id ?? scene?.markId }
+    private var linkedMark: MoloContextMark? {
+        guard let mid = linkedMarkId, !mid.isEmpty else { return nil }
+        let base = dayMarks.first(where: { $0.mark_id == mid })
+        let start: Int = d?.a ?? scene?.a ?? base?.start_ms ?? effA
+        let end: Int? = d?.b ?? scene?.b ?? base?.end_ms
+        let tagVal: String = d?.mark_tag ?? scene?.markTag ?? base?.tag ?? "meeting"
+        let locVal: String? = d?.place ?? scene?.place ?? base?.location
+        let titleVal: String = d?.mark_title ?? scene?.markTitle ?? base?.title ?? ""
+        let noteVal: String = d?.mark_note ?? scene?.markNote ?? base?.note ?? ""
+        let exclVal: Int = base?.exclude_from_review ?? 0
+        let srcVal: String = base?.source ?? "ios"
+        return MoloContextMark(
+            mark_id: mid, date: date, start_ms: start, end_ms: end,
+            tag: tagVal, location: locVal, title: titleVal, note: noteVal,
+            exclude_from_review: exclVal, source: srcVal
+        )
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 if let d {
+                    let effV5 = d.v5 ?? scene?.v5
                     lite(d)                                      // 0.13：一句话 + 最多两件事 + 建议 + 一行依据（点了才看下面这些）
-                    if let v = scene?.v5, v.good != nil || v.improve != nil || v.quote != nil { v5Box(v) }      // 0.18：做得好 / 可改进 / 代表性原话
+                    if let v = effV5, v.good != nil || v.improve != nil || v.quote != nil {
+                        v5Box(v)                                 // 0.18：做得好 / 可改进 / 代表性原话
+                    } else if linkedMarkId != nil && d.signals.talk.n > 0 {
+                        HStack(spacing: 7) {
+                            Image(systemName: "sparkles").font(.system(size: 12)).foregroundStyle(V5.accent)
+                            Text("工作 / 晚间复盘完成后自动补全 AI 总结、代表原话与做得好 / 可改进")
+                                .font(.system(size: 12)).foregroundStyle(V5.sub)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(V5.accentSoft.opacity(0.6), in: RoundedRectangle(cornerRadius: 14))
+                    }
                     if evOpen {
                         let isBody = d.signals.sleep != nil || d.signals.workout != nil      // 睡觉、锻炼的段：没说话就不放「和谁」「录音总结」
                         if let w = d.judge?.why, !w.isEmpty { whyBox(w, d.judge?.sure) }
@@ -633,6 +678,34 @@ struct EpisodeView: View {
         .background(V5Background())
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
+        .toolbar {
+            if let mk = linkedMark {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        editingMarkSheet = mk
+                    } label: {
+                        Label("编辑标记", systemImage: "slider.horizontal.3")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                }
+            }
+        }
+        .sheet(item: $editingMarkSheet) { mk in
+            MoloMarkEditorSheet(editingMark: mk) {
+                onMarksChanged()
+                Task {
+                    await app.refresh()
+                    if let moved = app.scenes.first(where: { $0.markId == mk.mark_id }) {
+                        activeA = moved.a
+                        await load()
+                    } else if app.scenes.contains(where: { $0.a == effA }) {
+                        await load()
+                    } else {
+                        dismiss()
+                    }
+                }
+            }.presentationDetents([.large])
+        }
         .task {
             fixing = startFixing
             while d == nil && !Task.isCancelled {               // 连不上就每 5 秒再试，连上了自动换成完整的
@@ -644,14 +717,14 @@ struct EpisodeView: View {
 
     private func load() async {
         do {
-            let o = try await Server.call("/v1/scene?date=\(date)&a=\(a)", timeout: 20)
+            let o = try await Server.call("/v1/scene?date=\(date)&a=\(effA)", timeout: 20)
             d = try JSONDecoder().decode(SceneDetail.self, from: JSONSerialization.data(withJSONObject: o))
             err = nil
         } catch { err = (error as? Server.Failure)?.errorDescription ?? String(localized: "读不到这一段") }
     }
     private func send(_ body: [String: Any]) async {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        _ = try? await Server.call("/v1/feedback", method: "POST", json: body.merging(["date": date, "a": a]) { $1 })
+        _ = try? await Server.call("/v1/feedback", method: "POST", json: body.merging(["date": date, "a": effA]) { $1 })
         fixing = false
         await load(); await app.refresh()
     }
@@ -733,19 +806,26 @@ struct EpisodeView: View {
 
     @ViewBuilder private func lite(_ d: SceneDetail) -> some View {
         let s = scene, trust = trustOf(d), fix = d.fb?.fix
-        let title = fix ?? d.judge?.doing ?? d.title
+        let title = fix ?? d.judge?.doing ?? d.mark_title ?? s?.markTitle ?? d.title
         let place = s.map { $0.name == "对话" ? ($0.place ?? $0.name) : $0.name } ?? d.place ?? d.title
-        Text(verbatim: "\(clock(d.a)) – \(clock(d.b)) · \(displayName(place))").font(.system(size: 13).monospacedDigit()).foregroundStyle(Color.sub)
+        let placeExtra = (linkedMarkId != nil && d.place != nil && !(d.place ?? "").isEmpty && d.place != place) ? " · \(d.place!)" : ""
+        Text(verbatim: "\(clock(d.a)) – \(clock(d.b)) · \(displayName(place))\(placeExtra)").font(.system(size: 13).monospacedDigit()).foregroundStyle(Color.sub)
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(displayName(title)).font(.system(size: 25, weight: .bold)).fixedSize(horizontal: false, vertical: true)
             if fix != nil || d.filled == true { Mine() } else if trust == "nopend" { Guess() }
         }
-        // 一句话：缺录音就说缺了什么；不然是录音总结的一句话
+        // 一句话：缺录音就说缺了什么；不然是录音总结的一句话（尚未生成 AI 摘要时优先显示手动标记备注）
+        let markNote = (d.mark_note ?? s?.markNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if trust == "nopend" || trust == "none" {
             Text(d.why.map { String(localized: "这段没有录音：\($0)。有没有说话、和谁说了什么，都不知道。") } ?? String(localized: "这段没有录音。有没有说话、和谁说了什么，都不知道。"))
                 .font(.system(size: 15.5)).foregroundStyle(amber).lineSpacing(3)
-        } else if let g = d.summ?.gist {
-            Text(g).font(.system(size: 15.5)).foregroundStyle(Color.primary.opacity(0.8)).lineSpacing(3).lineLimit(3)
+        } else if let g = d.summ?.gist, !g.isEmpty {
+            Text(g).font(.system(size: 15.5)).foregroundStyle(Color.primary.opacity(0.8)).lineSpacing(3).lineLimit(4)
+            if !markNote.isEmpty && markNote != g {
+                Text("标记备注：\(markNote)").font(.system(size: 13)).foregroundStyle(V5.sub).lineSpacing(2)
+            }
+        } else if !markNote.isEmpty {
+            Text(markNote).font(.system(size: 15.5)).foregroundStyle(Color.primary.opacity(0.8)).lineSpacing(3)
         }
         // 值得注意的（这段的卡片，最多两件）：0.18 起有 v5 复盘的段不再列卡片（12-08 之前的老数据还是列）
         let notes = s?.v5 == nil ? Array((d.cards ?? []).prefix(2)) : []
