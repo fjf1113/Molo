@@ -2478,7 +2478,7 @@ class SceneCardRegressionTests(unittest.TestCase):
         self.store.upsert_scene_cards(self.date, [self.card])
         self.store.upsert_context_mark(**{**self.mark, "title": "新标题"})
         self.assertEqual(self.store.list_scene_cards(self.date), [])
-        day = {"scenes": [{"a": self.t+45000, "b": self.t+300000, "source": "label"}]}
+        day = {"scenes": [{"a": self.t+45000, "b": self.t+300000, "source": "label", "private": True}]}
         self.assertEqual(re_mod.select_stage_scene_candidates(day, [self.mk], [self.line(1000), self.line(2000)]), [])
 
     def test_primary_concurrent_mark_edit_requeues_stage(self):

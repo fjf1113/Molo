@@ -1492,7 +1492,7 @@ def select_stage_scene_candidates(
     # 优先采用服务端已切好的标记片段。同一标记只发一项，所有取词都按 spans。
     for sc, sa, sb in scenes:
         mid = str(sc.get("mark_id") or "").strip()
-        if sc.get("source") == "label" or sc.get("private") or mid:
+        if sc.get("private") or mid:
             occupied.append((sa, sb))
         if not mid:
             continue
