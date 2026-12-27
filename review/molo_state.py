@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import hashlib
 import json
 import os
@@ -314,6 +315,12 @@ create table if not exists scheduler_lease (
     expires_ms integer not null default 0,
     updated_ms integer not null default 0
 );
+
+create table if not exists health_mark_links (
+    mark_id text primary key, date text not null, start_ms integer not null,
+    end_ms integer not null, protected integer not null default 0
+);
+create index if not exists health_mark_day on health_mark_links(date);
 
 create table if not exists context_marks (
     mark_id text primary key,
@@ -1457,6 +1464,117 @@ class MoloStateStore:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    @staticmethod
+    def _same_workout(a, b, x, y):
+        # A single Watch session can cover two separate third-party sets.
+        # Adjacency alone must never merge consecutive workouts.
+        # A single manually entered timestamp is a start mark, not a 15-minute workout.
+        if not b or not y or b == a or y == x:
+            return abs(x - a) < 60000
+        overlap = min(b, y) - max(a, x)
+        return overlap > 0 and overlap * 5 >= min(b - a, y - x) * 4
+
+    @staticmethod
+    def _remove_auto(conn, mid):
+        conn.execute("delete from scene_cards where mark_id=?", (mid,))
+        conn.execute("delete from context_marks where mark_id=?", (mid,))
+
+    @classmethod
+    def _prefer_user_mark(cls, conn, mid, day, a, b, tag, excluded):
+        # Manual edits/deletions must survive every future replay of iCloud.
+        conn.execute("update health_mark_links set protected=1 where mark_id=?", (mid,))
+        if tag != "workout" and not excluded:
+            return
+        for row in conn.execute(
+            "select * from health_mark_links where date=? and protected=0", (day,)
+        ).fetchall():
+            x, y = row["start_ms"], row["end_ms"]
+            if cls._same_workout(a, b, x, y) or (excluded and x < (b or a + 900000) and y > a):
+                cls._remove_auto(conn, row["mark_id"])
+                conn.execute("update health_mark_links set protected=1 where mark_id=?", (row["mark_id"],))
+
+    def sync_health_workouts(self, workouts):
+        """Reconcile a complete snapshot of live workouts, never individual export pages."""
+        by_day = {}
+        for uid, a, b, meta, origin in workouts:
+            info = json.loads(meta)
+            title = info["name"]
+            if origin and not any(k in origin.lower() for k in ("watch", "iphone", "ipad")):
+                title += " · " + origin
+            while a < b:
+                day = dt.datetime.fromtimestamp(a / 1000).date()
+                midnight = dt.datetime.combine(day + dt.timedelta(days=1), dt.time())
+                end = min(b, round(midnight.timestamp() * 1000))
+                key = day.isoformat()
+                mid = f"hk-{uid}-{key}"
+                by_day.setdefault(key, []).append((mid, a, end, title))
+                a = end
+        with self.write_tx() as conn:
+            links = {r["mark_id"]: r for r in conn.execute("select * from health_mark_links")}
+            wanted = set()
+            ts = now_ms()
+            for day, items in by_day.items():
+                covered = []
+                for r in self.day_marks_in_tx(conn, day):
+                    link = links.get(r["mark_id"])
+                    if link and not link["protected"]:
+                        continue
+                    if r["tag"] == "workout" or r["exclude_from_review"]:
+                        covered.append((r["start_ms"], r["end_ms"], r["exclude_from_review"]))
+                # Keep suppressed intervals so a duplicate export from a second app
+                # cannot re-create a workout the user has already removed.
+                covered.extend(
+                    (r["start_ms"], r["end_ms"], False)
+                    for r in links.values()
+                    if r["date"] == day and r["protected"]
+                )
+                user_count = len(covered)
+                for mid, a, b, title in sorted(items, key=lambda it: (it[1] - it[2], it[0])):
+                    old = links.get(mid)
+                    if old and old["protected"]:
+                        continue
+                    match = next(
+                        (
+                            i
+                            for i, (x, y, private) in enumerate(covered)
+                            if self._same_workout(a, b, x, y) or (private and x < b and (y or x + 900000) > a)
+                        ),
+                        None,
+                    )
+                    if match is not None:
+                        # Remember the user's decision even when their mark arrived first.
+                        if match < user_count:
+                            if old:
+                                self._remove_auto(conn, mid)
+                            conn.execute(
+                                "insert or replace into health_mark_links values(?,?,?,?,1)", (mid, day, a, b)
+                            )
+                            wanted.add(mid)
+                        continue
+                    if (
+                        not old
+                        and conn.execute("select 1 from context_marks where mark_id=?", (mid,)).fetchone()
+                    ):
+                        continue
+                    wanted.add(mid)
+                    covered.append((a, b, False))
+                    previous = conn.execute(
+                        "select start_ms,end_ms,title from context_marks where mark_id=?", (mid,)
+                    ).fetchone()
+                    if previous and tuple(previous) == (a, b, title):
+                        continue
+                    self._remove_auto(conn, mid)
+                    conn.execute("insert or replace into health_mark_links values(?,?,?,?,0)", (mid, day, a, b))
+                    conn.execute(
+                        """insert into context_marks(mark_id,date,start_ms,end_ms,tag,title,source,created_ms,updated_ms)
+                                    values(?,?,?,?,'workout',?,'health_export',?,?)""",
+                        (mid, day, a, b, title, ts, ts),
+                    )
+            for mid, link in links.items():
+                if not link["protected"] and mid not in wanted:
+                    self._remove_auto(conn, mid)
+                    conn.execute("delete from health_mark_links where mark_id=?", (mid,))
+
     def upsert_context_mark(
         self,
         *,
@@ -1480,6 +1598,7 @@ class MoloStateStore:
             ).fetchone()
             new_end = int(end_ms) if end_ms is not None else None
             new_excl = 1 if exclude_from_review else 0
+            self._prefer_user_mark(conn, mid, date_str, int(start_ms), new_end, tag, new_excl)
             if old is not None and (
                 str(old["date"]) != date_str
                 or int(old["start_ms"]) != int(start_ms)
@@ -1527,6 +1646,7 @@ class MoloStateStore:
 
     def delete_context_mark(self, mark_id: str) -> bool:
         with self.write_tx() as conn:
+            conn.execute("update health_mark_links set protected=1 where mark_id=?", (mark_id,))
             cur = conn.execute("delete from context_marks where mark_id=?", (mark_id,))
             conn.execute("delete from scene_cards where mark_id=?", (mark_id,))
             return cur.rowcount > 0

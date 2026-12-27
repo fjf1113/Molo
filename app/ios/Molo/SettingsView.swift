@@ -56,6 +56,7 @@ struct SettingsView: View {
                     NavigationLink(value: "push") { SettingRow(icon: "bell.fill", color: .red, title: "通知", value: pushCard || pushDev ? String(localized: "要紧的才推") : String(localized: "关了")) }
                 }.listRowBackground(V5.card)
                 Section("采集与识别") {
+                    NavigationLink(value: "healthSync") { SettingRow(icon: "heart.fill", color: .red, title: "健康数据", value: "同步方式与状态") }
                     NavigationLink(value: "src") { SettingRow(icon: "square.stack.3d.up.fill", color: V5.blue, title: "数据来源", value: String(localized: "\(sourcesOn) 项在记")) }
                     NavigationLink(value: "voice") { SettingRow(icon: "person.wave.2", color: V5.green, title: "我的声音", value: voiceText) }
                     NavigationLink(value: "personas") { SettingRow(icon: "person.2.wave.2.fill", color: V5.accent, title: "人物画像与声纹", value: "伴侣 · 领导 · 同事") }
@@ -129,6 +130,7 @@ struct SettingsView: View {
                     case "src": SourcesView()
                     case "push": PushView()
                     case "ai": FocusRulesView()
+                    case "healthSync": HealthSyncView()
                     case "reminders": ReminderPrefsView()
                     case "voice": VoiceView()
                     case "personas": MoloPersonasView()
@@ -189,7 +191,7 @@ struct SourcesView: View {
                     }
                 }
             }
-            Section {} footer: { Text("Apple Watch 的数据来自苹果健康，第一次会让你授权一次；在 iPhone 的「健康 → 共享 → App → Molo」可以逐项改。日历连标题一起传。") }
+            Section {} footer: { Text("这里的 Apple Watch 开关仅用于支持原生健康权限的版本。JSON 和快捷指令由「设置 → 健康数据」控制。日历连标题一起传。") }
         }
         .id(tick)
         .navigationTitle("数据来源").navigationBarTitleDisplayMode(.inline)

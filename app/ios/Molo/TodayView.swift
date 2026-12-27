@@ -29,7 +29,7 @@ enum StreamItem: Identifiable {
 }
 
 extension DayScene {
-    var stress: Int? { v5?.stress }
+    var stress: Int? { markTag == "workout" ? nil : v5?.stress }
     var social: Bool { others > 0 && talkMs >= 120_000 }
     var sparkN: Int { v5?.sparks ?? 0 }
     var hrAvg: Int? { let h = segments.compactMap(\.hr); return h.isEmpty ? nil : h.reduce(0, +) / h.count }
@@ -37,6 +37,7 @@ extension DayScene {
     /// 「低压专注 · ♥ 66」
     var mood: (String, Color, Color) {
         let hr = hrAvg.map { " · ♥ \($0)" } ?? ""
+        if markTag == "workout" { return (String(localized: "运动") + hr, V5.blue, V5.blueSoft) }
         if missing { return (String(localized: "推测"), V5.amber, V5.amberSoft) }
         if isSleep { return (String(localized: "睡觉") + hr, V5.purple, V5.purpleSoft) }
         if let s = stress, s >= 50 { return (String(localized: "压力偏高") + hr, V5.amber, V5.amberSoft) }
@@ -132,6 +133,7 @@ struct TodayStream: View {
         }()
         let maxStress = overlapping.compactMap(\.stress).max()
         let hrText = avgHR.map { " · ♥ \($0)" } ?? ""
+        if mark.tag == "workout" { return (String(localized: "运动") + hrText, V5.blue, V5.blueSoft) }
         if let st = maxStress, st >= 50 {
             return (String(localized: "压力偏高") + hrText, V5.amber, V5.amberSoft)
         }

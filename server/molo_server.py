@@ -89,7 +89,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.2.9"
+VERSION = "1.3.0"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -550,6 +550,7 @@ def note_fail(ip, what):
 TOO_MANY = lambda: web.json_response({"error": "too many attempts"}, status=429, headers={"Retry-After": str(FAIL_WINDOW)})
 MASTER_ONLY = ("/v1/pair/new", "/v1/devices")
 MOLO_ADMIN_OR_MASTER_ONLY = frozenset({
+    "/v1/molo/health_sync",
     "/v1/molo/reviews",
     "/v1/molo/review",
     "/v1/molo/reviews/rerun",
@@ -850,7 +851,7 @@ async def get_overview(req: web.Request):
     put(f"select {day % 'start_ms'}, count(*), sum(who='me'), sum(end_ms-start_ms), sum(pass=1), sum(conf<{CONF_HIDE}) from utt where start_ms>=? group by 1", ("sentences", "mine", "speech_ms", "drafts", "unclear"))
     put(f"select {day % 'start_ms'}, sum(end_ms-start_ms), sum(bytes), sum(lost) from chunks where start_ms>=? group by 1", ("recorded_ms", "audio_bytes", "lost"))
     put(f"select {day % 't_ms'}, count(*) from track where t_ms>=? group by 1", ("track",))
-    put(f"select {day % 't_ms'}, count(*), round(avg(v)) from hr where kind='hr' and t_ms>=? group by 1", ("hr", "hr_avg"))
+    put(f"select {day % 't_ms'}, count(*), round(avg(v)) from active_hr where kind='hr' and t_ms>=? group by 1", ("hr", "hr_avg"))
     put(f"select {day % 'a_ms'}, count(*), sum(b_ms-a_ms) from labels where a_ms>=? group by 1", ("labels", "labeled_ms"))
     for d, sp, mu, top, dbv, ms in db.execute(f"select {day % 'start_ms'}, speech, music, top, db, end_ms-start_ms from sound where start_ms>=?", (cut,)).fetchall():
         k = days.setdefault(d, {}).setdefault("sound_ms", {})
@@ -912,7 +913,7 @@ async def get_overview(req: web.Request):
         "days": days, "today": datetime.date.today().isoformat(), "now_ms": int(time.time() * 1000),
         "total": {"sentences": db.execute("select count(*) from utt").fetchone()[0], "recorded_ms": db.execute("select coalesce(sum(end_ms-start_ms),0) from chunks").fetchone()[0],
                   "labels": db.execute("select count(*) from labels").fetchone()[0], "labeled_ms": db.execute("select coalesce(sum(b_ms-a_ms),0) from labels").fetchone()[0],
-                  "track": db.execute("select count(*) from track").fetchone()[0], "hr": db.execute("select count(*) from hr").fetchone()[0], "first_ms": first},
+                  "track": db.execute("select count(*) from track").fetchone()[0], "hr": db.execute("select count(*) from active_hr").fetchone()[0], "first_ms": first},
         "status": {"version": VERSION, "last_received_ms": last, "last_audio_ms": last_audio, "last_received_audio_start_ms": last_rx_audio_start,
                    "asr_ok": asr_ok, "me": STATE["me"], "drafts": db.execute("select count(*) from utt where pass=1").fetchone()[0],
                    "skipped": STATS["skipped"], "uptime_s": int(time.time() - STATS["started"]), "retain_days": keep, "audio_bytes": kept,
@@ -953,7 +954,7 @@ async def get_export(req: web.Request):
         if not places:                                  # 这段时间里没查到地名：用之前最近的那个
             before = db.execute("select name from track where t_ms<? and t_ms>=? and name is not null order by t_ms desc limit 1", (a, a - 6 * 3600_000)).fetchone()
             places = [before[0]] if before else []
-        hrs = [v for (v,) in db.execute("select v from hr where kind='hr' and t_ms>=? and t_ms<?", (a, b)).fetchall()]
+        hrs = [v for (v,) in db.execute("select v from active_hr where kind='hr' and t_ms>=? and t_ms<?", (a, b)).fetchall()]
         lab["data"] = {"lines": lines, "sound_ms": sound, "places": places, "track_points": len(pts), "km": round(sum(km_between(p[1:3], q[1:3]) for p, q in zip(good, good[1:])), 2),
                        "hr": {"n": len(hrs), "avg": round(sum(hrs) / len(hrs)) if hrs else None, "min": round(min(hrs)) if hrs else None, "max": round(max(hrs)) if hrs else None}}
         out.append(lab)
@@ -1877,9 +1878,15 @@ def base_hr():
     """平时静坐的心率：过去 14 天心率的第 25 百分位（一小时算一次）。"""
     if time.time() - BASE["at"] > 3600:
         cut = int((time.time() - 14 * 86400) * 1000)
-        vs = sorted(v for (v,) in db.execute("select v from hr where kind='hr' and t_ms>=?", (cut,)).fetchall())
+        vs = sorted(v for (v,) in db.execute("select v from active_hr where kind='hr' and t_ms>=?", (cut,)).fetchall())
         BASE.update(v=round(vs[len(vs) // 4]) if vs else 65, at=time.time())
     return BASE["v"]
+
+
+def resting_samples(hr, a, b):
+    """Filter by the actual session interval even if the Watch reported stationary motion."""
+    intervals = [(w["a"], w["b"]) for w in workouts(a, b)]
+    return [(t, v) for t, v in hr if not any(x <= t < y for x, y in intervals)] if intervals else hr
 
 
 def scene_signals(s, rows=None):
@@ -1899,9 +1906,10 @@ def scene_signals(s, rows=None):
                 return x["kind"]
         return None
     base = base_hr()
-    hr = db.execute("select t_ms, v from hr where kind='hr' and t_ms>=? and t_ms<? order by t_ms", (a, b)).fetchall()
-    high = [(t, v) for t, v in hr if kind_at(t) in ("stationary", None) and v - base >= 15]
-    hrv = db.execute("select t_ms, v from hr where kind='hrv' and t_ms>=? and t_ms<? order by t_ms", (a, b)).fetchall()
+    hr = db.execute("select t_ms, v from active_hr where kind='hr' and t_ms>=? and t_ms<? order by t_ms", (a, b)).fetchall()
+    resting = [] if s.get("mark_tag") == "workout" else resting_samples(hr, a, b)
+    high = [(t, v) for t, v in resting if kind_at(t) in ("stationary", None) and v - base >= 15]
+    hrv = db.execute("select t_ms, v from active_hr where kind='hrv' and t_ms>=? and t_ms<? order by t_ms", (a, b)).fetchall()
     move = {}
     for x in runs:
         move[x["kind"]] = move.get(x["kind"], 0) + x["b"] - x["a"]
@@ -2308,7 +2316,7 @@ async def get_scene(req: web.Request):
             sig["sleep"] = valid_sleep
         else:
             sig.pop("sleep", None)
-    hr = db.execute("select t_ms,v from hr where kind='hr' and t_ms>=? and t_ms<? order by t_ms", (day_a, day_b)).fetchall()
+    hr = db.execute("select t_ms,v from active_hr where kind='hr' and t_ms>=? and t_ms<? order by t_ms", (day_a, day_b)).fetchall()
     hr_t = [x[0] for x in hr]
     v5r = db.execute("select body from scene_v5 where day=? and a_ms=? and b_ms=?", (date, a, s["b"])).fetchone()
     nsp = db.execute("select count(*) from sparks where day=? and a_ms=? and status in ('recent','rescued')", (date, a)).fetchone()[0]
@@ -2336,6 +2344,52 @@ create table if not exists cal(device text, id text, a_ms integer, b_ms integer,
 create index if not exists cal_a on cal(a_ms);
 """)
 db.commit()
+import molo_health
+HEALTH_SYNC = molo_health.HealthSync(DB_PATH)
+molo_health.init(db, HEALTH_SYNC.folder)
+
+
+async def handle_health_sync(req):
+    if not _molo_extras_allowed(req):
+        return web.json_response({"error": "forbidden"}, status=403)
+    cmd = {}
+    if req.method == "POST":
+        try:
+            cmd = await req.json()
+        except (ValueError, TypeError):
+            cmd = None
+        if (not isinstance(cmd, dict) or not cmd or set(cmd) - {"mode", "scan"}
+                or ("mode" in cmd and cmd["mode"] not in molo_health.MODES)
+                or ("scan" in cmd and type(cmd["scan"]) is not bool)):
+            return web.json_response({"error": "invalid_health_settings"}, status=400)
+    try:
+        result = await asyncio.to_thread(HEALTH_SYNC.run, cmd.get("mode"),
+                                         cmd.get("scan", False) or cmd.get("mode") == "icloud")
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+    except (sqlite3.Error, OSError):
+        return web.json_response({"error": "健康数据暂不可用，请稍后刷新"}, status=503)
+
+
+async def health_loop():
+    while True:
+        try:
+            if molo_health.mode(db) == "icloud":
+                await asyncio.to_thread(HEALTH_SYNC.run, scan=True)
+        except Exception as exc:
+            log("健康导入暂未完成，下轮重试", type(exc).__name__)
+        await asyncio.sleep(300)
+
+
+def begin_health_upload():
+    # Take the write lock before checking mode, after the request body has arrived.
+    # No await between this guard and commit/rollback.
+    db.execute("begin immediate")
+    if molo_health.mode(db) == "shortcut":
+        return True
+    db.rollback()
+    return False
+
+
 HEALTH_KINDS = ("sleep", "workout", "noise", "temp", "sun", "spo2")
 SLEEP_STAGE = {0: "在床上", 1: "睡着", 2: "醒着", 3: "核心", 4: "深睡", 5: "快速眼动"}
 _SLEEP_STAGE_ALIASES = {
@@ -2639,6 +2693,8 @@ async def post_health(req: web.Request):
         dev_id = req.get("device_id")
         device = f"shortcut_{dev_id}" if is_shortcut else str(o.get("device") or "phone")
         forced_src = f"ios_shortcut_{dev_id}" if is_shortcut else None
+        if not begin_health_upload():
+            return web.json_response({"error": "health_upload_disabled"}, status=409)
         rows = []
         for x in samples:
             if not isinstance(x, dict):
@@ -2754,7 +2810,7 @@ def sleep_runs(a, b):
     rows = [
         (t, e, int(v))
         for t, e, v in db.execute(
-            "select t_ms, end_ms, v from health where kind='sleep' and v is not null and end_ms>? and t_ms<? order by t_ms",
+            "select t_ms, end_ms, v from active_health where kind='sleep' and v is not null and end_ms>? and t_ms<? order by t_ms",
             (a - 16 * 3600_000, b + 16 * 3600_000),
         ).fetchall()
     ]
@@ -2788,13 +2844,13 @@ def sleep_runs(a, b):
 
 def workouts(a, b):
     out = []
-    for t, e, v, sx in db.execute("select t_ms, end_ms, v, s from health where kind='workout' and end_ms>? and t_ms<? order by t_ms", (a, b)).fetchall():
+    for t, e, v, sx, src in db.execute("select t_ms, end_ms, v, s, src from active_health where kind='workout' and end_ms>? and t_ms<? order by t_ms", (a, b)).fetchall():
         try:
             parsed = json.loads(sx) if sx else {}
             info = parsed if isinstance(parsed, dict) else {}
         except ValueError:
             info = {}
-        out.append({"a": t, "b": e, "name": info.get("name") or "锻炼", "kcal": info.get("kcal"), "km": info.get("km")})
+        out.append({"a": t, "b": e, "imported": src == "health_export", "duration": info.get("duration"), "name": info.get("name") or "锻炼", "kcal": info.get("kcal"), "km": info.get("km")})
     return out
 
 
@@ -2812,6 +2868,10 @@ def health_scenes(a, b):
         if g and not g.get("start_unknown") and g["b"] > a and g["a"] < b and not any(x["kind"] == "sleep" and x["a"] < g["b"] and g["a"] < x["b"] for x in out):
             out.append({"a": g["a"], "b": g["b"], "scene": "睡觉", "kind": "sleep", "guess": True, "why": g["why"]})
     for w in workouts(a, b):
+        # iCloud workouts are materialised as editable marks. Never reconstruct a
+        # second scene around a user-corrected, suppressed or deleted mark.
+        if w.get("imported"):
+            continue
         out.append({"a": w["a"], "b": w["b"], "scene": w["name"], "kind": "workout"})
     return [x for x in out if x["b"] - x["a"] >= 5 * 60_000]
 
@@ -2871,9 +2931,9 @@ def extra_signals(a, b):
             out["sleep"] = [{"from": clock_of(g["a"]), "to": clock_of(g["b"]), "说明": "没戴手表，按手机推算的在床上时间：" + "，".join(g["why"])}]
     wk = workouts(a, b)
     if wk:
-        out["workout"] = [{"name": w["name"], "from": clock_of(w["a"]), "to": clock_of(w["b"]), "min": round((w["b"] - w["a"]) / 60000),
+        out["workout"] = [{"name": w["name"], "from": clock_of(w["a"]), "to": clock_of(w["b"]), "min": round(w["duration"] / 60) if w.get("duration") else round((w["b"] - w["a"]) / 60000),
                            "kcal": w["kcal"], "km": w["km"]} for w in wk]
-    q = lambda k: db.execute("select t_ms, end_ms, v from health where kind=? and end_ms>? and t_ms<? order by t_ms", (k, a, b)).fetchall()
+    q = lambda k: db.execute("select t_ms, end_ms, v from active_health where kind=? and end_ms>? and t_ms<? order by t_ms", (k, a, b)).fetchall()
     noise = q("noise")
     if noise:
         out["noise"] = {"avg": round(overlap_avg(noise, a, b) or 0), "max": round(max(v for _, _, v in noise))}
@@ -2941,7 +3001,7 @@ def cov_data(a, b):
             pend[k] += y - x
             x = y
     watch, phone = [False] * n, [False] * n
-    for (t,) in db.execute("select t_ms from hr where kind='hr' and t_ms>=? and t_ms<?", (a, end)):
+    for (t,) in db.execute("select t_ms from active_hr where kind='hr' and t_ms>=? and t_ms<?", (a, end)):
         watch[(t - a) // CELL] = True
     for q in ("select t_ms from track where t_ms>=? and t_ms<?", "select t_ms from phone where t_ms>=? and t_ms<?"):
         for (t,) in db.execute(q, (a, end)):
@@ -3188,7 +3248,7 @@ def guess_sleep(date):
         t = db.execute("select max(end_ms) from utt where end_ms>? and end_ms<? and (conf is null or conf>=?)", (g0, a + 4 * 3600_000, CONF_HIDE)).fetchone()[0]
         if t:
             soft.append((t, "吊坠最后一次录到有人说话"))
-        hrs = [t for (t,) in db.execute("select t_ms from hr where kind='hr' and t_ms>? and t_ms<? order by t_ms", (g0, g1)).fetchall()]
+        hrs = [t for (t,) in db.execute("select t_ms from active_hr where kind='hr' and t_ms>? and t_ms<? order by t_ms", (g0, g1)).fetchall()]
         for i, t in enumerate(hrs):
             if (hrs[i + 1] if i + 1 < len(hrs) else g1) - t >= 2 * 3600_000:
                 if t <= a + 4 * 3600_000:
@@ -3447,13 +3507,18 @@ TENSE_CACHE = {}
 
 def tense_of_day(date):
     """这一天醒着、手机静止时心率最高的那一刻（比平时静坐高 20 以上才算）：(心率, 时刻) 或 None。"""
+    revision = db.execute("select revision from health_sync").fetchone()[0]
+    if TENSE_CACHE.get("_health") != revision:
+        TENSE_CACHE.clear()
+        TENSE_CACHE["_health"] = revision
     if date in TENSE_CACHE:
         return TENSE_CACHE[date]
     a, b = day_bounds(date)
     base = base_hr()
     still = [(r["a"], r["b"]) for r in motion_runs(a + 7 * 3600_000, b) if r["kind"] == "stationary"]
     best = None
-    for t, v in db.execute("select t_ms, v from hr where kind='hr' and t_ms>=? and t_ms<?", (a + 7 * 3600_000, b)).fetchall():
+    hr = db.execute("select t_ms, v from active_hr where kind='hr' and t_ms>=? and t_ms<?", (a + 7 * 3600_000, b)).fetchall()
+    for t, v in resting_samples(hr, a, b):
         if v - base >= 20 and any(x <= t < y for x, y in still) and (not best or v > best[0]):
             best = (v, t)
     if date != datetime.date.today().isoformat():
@@ -3688,7 +3753,7 @@ async def get_day(req: web.Request):
     rev = hashlib.sha1("-".join(str(x) for x in db.execute("""select
         (select count(*)||'.'||coalesce(max(id),0)||'.'||coalesce(sum(who='me'),0)||'.'||coalesce(sum(length(text)),0) from utt where start_ms>=?1 and start_ms<?2),
         (select count(*)||'.'||coalesce(max(t_ms),0)||'.'||count(name) from track where t_ms>=?1 and t_ms<?2),
-        (select count(*) from hr where t_ms>=?1 and t_ms<?2),
+        (select count(*) from active_hr where t_ms>=?1 and t_ms<?2),
         (select count(*)||'.'||coalesce(sum(pass=1),0)||'.'||coalesce(sum(conf<0.5),0)||'.'||coalesce(sum(conf<0.7),0) from utt where start_ms>=?1 and start_ms<?2),
         (select count(*) from sound where start_ms>=?1 and start_ms<?2),
         (select coalesce(max(end_ms),0) from chunks where start_ms>=?1 and start_ms<?2),
@@ -3698,13 +3763,13 @@ async def get_day(req: web.Request):
         (select count(*)||'.'||coalesce(max(created_ms),0) from scene_fb where day=?3),
         (select coalesce(max(created_ms),0) from day_ai where day=?3),
         (select count(*) from marks where t_ms>=?1 and t_ms<?2),
-        (select count(*)||'.'||coalesce(max(t_ms),0) from health where end_ms>=?1 - 57600000 and t_ms<?2),
+        (select count(*)||'.'||coalesce(max(t_ms),0) from active_health where end_ms>=?1 - 57600000 and t_ms<?2),
         (select count(*)||'.'||coalesce(max(t_ms),0) from phone where t_ms>=?1 and t_ms<?2),
         (select count(*)||'.'||coalesce(sum(length(title)),0) from cal where b_ms>?1 and a_ms<?2),
         (select count(*)||'.'||coalesce(max(updated_ms),0) from cards where day=?3),
         (select count(*)||'.'||coalesce(max(updated_ms),0) from labels where b_ms>?1 and a_ms<?2),
         (select count(*)||'.'||coalesce(max(created_ms),0) from scene_v5 where day=?3),
-        (select count(*)||'.'||coalesce(max(updated_ms),0) from sparks where day=?3)""", (a, b, date)).fetchone() + (get_ingest().day_queue_rev(a, b), eff_extras_rev)).encode()).hexdigest()[:20]
+        (select count(*)||'.'||coalesce(max(updated_ms),0) from sparks where day=?3)""", (a, b, date)).fetchone() + (get_ingest().day_queue_rev(a, b), eff_extras_rev, db.execute("select revision from health_sync").fetchone()[0])).encode()).hexdigest()[:20]
     if not extras_degraded and req.query.get("rev") == rev:
         return web.json_response({"same": True, "rev": rev})
     rows = db.execute("select id,start_ms,end_ms,text,lang,who,spk,engine,pass,flags,conf,device,ver from utt where start_ms>=? and start_ms<? order by start_ms, id", (a, b)).fetchall()
@@ -3734,8 +3799,8 @@ async def get_day(req: web.Request):
     for g in segs:
         g["n_others"] = len(g.pop("_spk"))
     loc = db.execute("select t_ms,lat,lon,name,hacc from track where t_ms>=? and t_ms<? order by t_ms", (a - 6 * 3600_000, b)).fetchall()
-    hr = db.execute("select t_ms,v from hr where kind='hr' and t_ms>=? and t_ms<? order by t_ms", (a, b)).fetchall()
-    hrv = db.execute("select t_ms,v from hr where kind='hrv' and t_ms>=? and t_ms<? order by t_ms", (a - 1800_000, b + 1800_000)).fetchall()
+    hr = db.execute("select t_ms,v from active_hr where kind='hr' and t_ms>=? and t_ms<? order by t_ms", (a, b)).fetchall()
+    hrv = db.execute("select t_ms,v from active_hr where kind='hrv' and t_ms>=? and t_ms<? order by t_ms", (a - 1800_000, b + 1800_000)).fetchall()
     loc_t, named = [x[0] for x in loc], [x for x in loc if x[3]]
     named_t, hr_t, hrv_t = [x[0] for x in named], [x[0] for x in hr], [x[0] for x in hrv]
     for g in segs:                                   # 每一段：当时在哪、心率多少
@@ -3883,7 +3948,7 @@ async def get_days(_req):
     for key, q in (("sentences", f"select {day % 'start_ms'}, count(*) from utt group by 1"),
                    ("recorded_ms", f"select {day % 'start_ms'}, sum(end_ms-start_ms) from chunks group by 1"),
                    ("track", f"select {day % 't_ms'}, count(*) from track group by 1"),
-                   ("hr", f"select {day % 't_ms'}, count(*) from hr where kind='hr' group by 1")):
+                   ("hr", f"select {day % 't_ms'}, count(*) from active_hr where kind='hr' group by 1")):
         for d, n in db.execute(q).fetchall():
             out.setdefault(d, {})[key] = n
     return web.json_response({"days": out})
@@ -4031,6 +4096,8 @@ async def post_hr(req: web.Request):
         strict_shortcut = is_shortcut or is_columnar
         dev_id = req.get("device_id")
         device = f"shortcut_{dev_id}" if is_shortcut else str(o.get("device") or "phone")
+        if not begin_health_upload():
+            return web.json_response({"error": "health_upload_disabled"}, status=409)
         n = put_hr(
             samples,
             forced_src=f"ios_shortcut_{dev_id}" if is_shortcut else None,
@@ -4072,7 +4139,7 @@ async def get_hr(req: web.Request):
     except ValueError:
         return web.json_response({"error": "date 要写成 YYYY-MM-DD"}, status=400)
     keys = ("kind", "t", "end", "v", "motion", "src")
-    rows = db.execute("select kind,t_ms,end_ms,v,motion,src from hr where t_ms>=? and t_ms<? order by t_ms", (a, b)).fetchall()
+    rows = db.execute("select kind,t_ms,end_ms,v,motion,src from active_hr where t_ms>=? and t_ms<? order by t_ms", (a, b)).fetchall()
     return web.json_response({"n": len(rows), "samples": [dict(zip(keys, r)) for r in rows]}, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
 
@@ -4081,6 +4148,8 @@ async def post_context(req: web.Request):
     body = await req.read()
     try:
         o = json.loads(body)
+        if (o.get("hr") or o.get("hrv")) and not begin_health_upload():
+            return web.json_response({"error": "health_upload_disabled"}, status=409)
         n = put_track("legacy", o.get("loc", []))
         m = put_hr([{"kind": "hr", "t": x["t"], "v": x["bpm"]} for x in o.get("hr", [])] + [{"kind": "hrv", "t": x["t"], "v": x["ms"]} for x in o.get("hrv", [])])
     except (KeyError, ValueError, TypeError, OverflowError):
@@ -5009,7 +5078,7 @@ def save_v5(date, s, clear, out, sig):
     else:
         line = None
     body = {"good": (str(out["good"])[:60] if out.get("good") else None), "improve": (str(out["improve"])[:60] if out.get("improve") else None),
-            "quote": line, "stress": stress_of(sig["hr"]["avg"], sig["base_hr"])}
+            "quote": line, "stress": None if s.get("health") == "workout" or s.get("mark_tag") == "workout" else stress_of(sig["hr"]["avg"], sig["base_hr"])}
     db.execute("insert or replace into scene_v5 values(?,?,?,?,?)", (date, s["a"], s["b"], json.dumps(body, ensure_ascii=False), now))
     others = sum(1 for r in clear if r[4] != "me")
     source = "solo" if others <= max(2, len(clear) // 10) else "chat"
@@ -5032,7 +5101,9 @@ def save_v5(date, s, clear, out, sig):
 def v5_of(body, s, hr, hr_t, nsp):
     """/v1/day 每段的 v5：有大模型写的复盘就带上；压力分没写过的（老数据）用当天心率现算，不调大模型。"""
     out = dict(body or {})
-    if out.get("stress") is None:
+    if s.get("mark_tag") == "workout" or s.get("health") == "workout":
+        out["stress"] = None
+    elif out.get("stress") is None:
         near = [v for _, v in hr[bisect.bisect_left(hr_t, s["a"]):bisect.bisect_left(hr_t, s["b"])]]
         out["stress"] = stress_of(sum(near) / len(near), base_hr()) if near else None
     out["sparks"] = nsp
@@ -5390,7 +5461,7 @@ def day_cells(date):
     a, _ = day_bounds(date)
     x0, n = a + 9 * 3600_000, 13 * 6
     hr = [[] for _ in range(n)]
-    for t, v in db.execute("select t_ms, v from hr where kind='hr' and t_ms>=? and t_ms<?", (x0, x0 + n * CELL)):
+    for t, v in db.execute("select t_ms, v from active_hr where kind='hr' and t_ms>=? and t_ms<?", (x0, x0 + n * CELL)):
         hr[(t - x0) // CELL].append(v)
     moving = [False] * n
     for r in motion_runs(x0, x0 + n * CELL):
@@ -5432,7 +5503,7 @@ def today_pulse(date):
     end = min(now, x1)
     nb = 24
     hr = [[] for _ in range(nb)]
-    for t, v in db.execute("select t_ms, v from hr where kind='hr' and t_ms>=? and t_ms<?", (x0, x1)):
+    for t, v in db.execute("select t_ms, v from active_hr where kind='hr' and t_ms>=? and t_ms<?", (x0, x1)):
         hr[(t - x0) // 1800_000].append(v)
     talk = [0] * nb
     for s0, e0 in db.execute("select start_ms, end_ms from utt where start_ms>=? and start_ms<? and (conf is null or conf>=?)", (x0, x1, CONF_HIDE)):
@@ -5461,12 +5532,17 @@ def today_pulse(date):
             continue
         if s.get("health") == "sleep" or s["scene"] in ("睡觉", "午睡"):
             continue
-        hv = [v for (v,) in db.execute("select v from hr where kind='hr' and t_ms>=? and t_ms<?", (s["a"], s["b"]))]
+        readings = db.execute("select t_ms,v from active_hr where kind='hr' and t_ms>=? and t_ms<?", (s["a"], s["b"])).fetchall()
+        hv = [v for _, v in resting_samples(readings, s["a"], s["b"])]
         avg = sum(hv) / len(hv) if hv else None
         rows = db.execute("select who, end_ms-start_ms from utt where start_ms>=? and start_ms<? and (conf is null or conf>=?)", (s["a"], s["b"], CONF_HIDE)).fetchall()
         others = sum(d for w, d in rows if w != "me")
         st = (v5.get(s["a"]) or {}).get("stress")
         st = st if st is not None else stress_of(avg, base)
+        if s.get("health") == "workout" or s.get("mark_tag") == "workout":
+            st = None
+        elif len(hv) != len(readings):
+            st = stress_of(avg, base) if hv else None
         j = (judged.get(s["a"]) or {}).get("body") or {}
         cand.append({"a": s["a"], "b": s["b"], "dur": s["b"] - s["a"], "hr": round(avg) if avg else None, "stress": st, "others": others,
                      "label": j.get("doing") or scene_title(s), "sparks": nsp.get(s["a"], 0), "improve": bool((v5.get(s["a"]) or {}).get("improve"))})
@@ -5588,10 +5664,14 @@ async def on_start(app):
         asyncio.create_task(featurizer(app)),
         asyncio.create_task(analyst(app)),
     }
+    app["health_task"] = asyncio.create_task(health_loop())
     await refresh_me(app["http"])
 
 
 async def on_stop(app):
+    if "health_task" in app:
+        app["health_task"].cancel()
+        await asyncio.gather(app["health_task"], return_exceptions=True)
     if INGEST is not None:
         await INGEST.stop()
     await app["http"].close()
@@ -5732,6 +5812,8 @@ def main():
     app.on_cleanup.append(on_stop)
     app.add_routes([web.post("/v1/chunks", post_chunk), web.get("/v1/day", get_day), web.get("/v1/lines", get_lines), web.get("/v1/digest", get_digest), web.get("/v1/habit", get_habit), web.post("/v1/habits/{id}", post_habit), web.post("/v1/habit_hit", post_habit_hit),
                     web.post("/v1/context", post_context), web.post("/v1/track", post_track), web.get("/v1/track", get_track),
+                    web.get("/v1/molo/health_sync", handle_health_sync),
+                    web.post("/v1/molo/health_sync", handle_health_sync),
                     web.post("/v1/hr", post_hr), web.post("/v1/motion", post_motion), web.get("/v1/hr", get_hr), web.get("/v1/days", get_days), web.get("/v1/status", get_status), web.get("/health", health),
                     web.get("/v1/config", get_config), web.post("/v1/retranscribe", post_retranscribe),
                     web.get("/v1/voice", get_voice), web.post("/v1/voice/enroll", post_voice_enroll),

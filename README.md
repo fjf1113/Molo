@@ -313,6 +313,28 @@ chmod +x review/molo_ctl.sh
 
 ---
 
+
+## 健康同步（v1.3.0）
+
+在 iPhone 的 Health Export 设置中开启 JSON、Workouts、心率、HRV 和睡眠分期，选择「Files / iCloud Drive」下的 `Molo/Health`，解锁后点 Export Now。Mac 读取 iCloud 云盘 `Molo/Health/json`，可在访达给该目录选择「保留下载」。自定义目录时用服务端环境变量 `MOLO_HEALTH_DIR` 指向实际包含 JSON 的目录。不要将健康文件或配对信息放进仓库。
+
+在 Molo「设置 → 健康数据」选择接收方式。首次升级时，已有导出目录的 Mac 默认接收 JSON，其他 Mac 保留快捷指令。之后以 Mac 持久化的选择为准。Mac 启动及运行时每五分钟检查文件。iPhone 不增加后台刷新或轮询。系统关闭后台刷新时，Health Export 的无人值守导出时间无法保证，必要时打开它手动导出。Mac 休眠期间的文件在唤醒后补读。
+
+- **iCloud** 只接收 Health Export v1 JSON。普通、极速、远程和补录直传都会返回 HTTP 409。可停用 iPhone 上的健康直传自动化，保留健身开始和结束打签。
+- **快捷指令** 暂停 JSON 扫描，允许现有健康接口直传。切回 iCloud 后补扫积压文件。**暂停** 会关闭两种健康导入。切换不删除历史记录，也不会修改 iPhone 的个人自动化。
+- 训练按设备本地日期切段。重合至少达到较短一段的 80% 时优先保留已有的健身标签。手动修订或删除的自动标签不会因重复扫描而恢复。只有心率或锻炼分钟数的记录不会生成训练标签。
+- 仅在 Mac 已导入并且手机重新连接后刷新「今日」。导出文件由用户管理，导入器不会删除。失败文件将在下次检查时重试。
+
+在 Mac 的项目根目录也可以使用以下命令，切换立即生效。
+
+```sh
+python3 scripts/health_sync.py status
+python3 scripts/health_sync.py scan
+python3 scripts/health_sync.py shortcut
+python3 scripts/health_sync.py icloud
+python3 scripts/health_sync.py off
+```
+
 <a id="credits"></a>
 
 ## 致谢与许可

@@ -625,6 +625,10 @@ enum DemoV5 {
             o = ["ok": true, "jobs": []]
         case ("GET", "/v1/molo/status"), ("GET", "/v1/status"):
             o = ["ok": true, "pending_chunks": 0, "pending_ms": 0, "processing_chunks": 0, "buffered_chunks": 0, "failed_chunks": 0, "sentences": 20]
+        case ("GET", "/v1/molo/health_sync"):
+            let ms = Int(Date().timeIntervalSince1970 * 1000)
+            o = ["mode": "icloud", "last_scan": ms, "last_export": ms, "last_import": ms,
+                 "files": 3, "latest": ["hr": ms, "sleep": ms - 3600000]]
         case ("GET", "/v1/molo/reminder_prefs"):
             o = ["ok": true, "reminders": [
                 "enabled": true, "default_hour": 7, "default_minute": 30, "first_time": "07:30",
@@ -1475,7 +1479,7 @@ enum DemoV5 {
             "gaps": [["a": at(18, 0), "b": at(18, 30), "min": 30, "why": "吊坠补电（30 分钟）", "open": false]],
             "funnel": ["recorded_ms": 48_960_000, "speech_ms": 8_280_000, "scenes": 6, "sparks": 4, "insights": 3, "noise_pct": 83],
             "rescue": rescue,
-            "server": ["version": "1.2.9", "engine": "accurate", "model": "gpt-6.3-astra + gemini-4-neon", "retain_days": 30, "asr": "Qwen3-ASR"],
+            "server": ["version": "1.3.0", "engine": "accurate", "model": "gpt-6.3-astra + gemini-4-neon", "retain_days": 30, "asr": "Qwen3-ASR"],
         ]
     }
 }

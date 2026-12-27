@@ -1894,6 +1894,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 async def main():
+    ys.HEALTH_SYNC.run("shortcut")
     raw_tok = "hs_test_token_0123456789abcdef"
     tok_h = hashlib.sha256(raw_tok.encode()).hexdigest()
     cur = ys.db.execute(
@@ -2138,6 +2139,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 async def main():
+    ys.HEALTH_SYNC.run("shortcut")
     raw_tok = "hs_col_token_0123456789abcdef"
     tok_h = hashlib.sha256(raw_tok.encode()).hexdigest()
     cur = ys.db.execute(
