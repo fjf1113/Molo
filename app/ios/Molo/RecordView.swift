@@ -6,6 +6,8 @@ import SwiftUI
 /// 一段 = 一句话 + 最多两件值得注意的 + 建议 + 一行依据（点了才看心率、地图、谁说了多少）。地图回放挪进右上角菜单。
 struct RecordView: View {
     @EnvironmentObject var app: AppModel
+    @EnvironmentObject private var link: ServerLink
+    private var requestKey: [String] { [app.dateKey, app.daySession.uuidString, link.active?.id ?? ""] }
     @State private var path: [Int] = []
     @State private var picking = Config.arg("-cal") != nil
     @State private var gap: GapItem?
@@ -36,7 +38,14 @@ struct RecordView: View {
                             .background(V5.amberSoft, in: RoundedRectangle(cornerRadius: 12))
                     }
                     PendingBanner()
-                    if let at = app.dayStale, day != nil { StaleBanner(at: at) { Task { await app.refresh() } } }
+                    if let at = app.dayStale, day != nil {
+                        Label("离线浏览 · 更新于 \(L10n.date(at, zh: "MM-dd HH:mm", en: "MMM d HH:mm"))", systemImage: "icloud.slash")
+                            .font(.system(size: 12, weight: .medium)).foregroundStyle(V5.sub)
+                            .lineLimit(1).minimumScaleFactor(0.85)
+                    } else if day == nil && app.dayError != nil && !combinedMarks.isEmpty {
+                        Label("离线浏览 · 仅显示已保存的标记", systemImage: "icloud.slash")
+                            .font(.footnote).foregroundStyle(V5.sub)
+                    }
                     if let d = day, !scenes.isEmpty {
                         TodayStream(
                             day: d, scenes: scenes, isToday: isToday, lens: $lens, xray: xray,
@@ -54,10 +63,34 @@ struct RecordView: View {
                                 onTapMark: { mk in editingMark = mk },
                                 onDeleteMark: { mk in Task { await deleteMark(mk) } }
                             )
+                        } else {
+                            EmptyDay(loading: day == nil && app.dayError == nil, error: day == nil ? app.dayError : nil, isToday: isToday)
                         }
-                        EmptyDay(loading: day == nil && app.dayError == nil, error: day == nil ? app.dayError : nil, isToday: isToday) { Task { await app.refresh() } }
                     }
-                }.padding(.horizontal, 18).padding(.bottom, 40)
+                }.padding(.horizontal, 18).padding(.bottom, isToday ? 40 : 84)
+            }
+            .id(app.dateKey)
+            .refreshable {
+                if !app.demoDay && link.active == nil { await link.probeAll() }
+                await app.refresh()
+                await loadDayMarks()
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !isToday {
+                    Button { pick(Date()) } label: {
+                        Image(systemName: "calendar")
+                            .overlay(alignment: .bottomTrailing) {
+                                Image(systemName: "arrow.uturn.backward.circle.fill")
+                                    .font(.system(size: 13)).background(V5.card, in: Circle()).offset(x: 5, y: 4)
+                            }
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(V5.accent).frame(width: 48, height: 48)
+                            .background(.regularMaterial, in: Circle())
+                            .shadow(color: .black.opacity(0.13), radius: 5, y: 2)
+                    }
+                    .accessibilityLabel("回到今天")
+                    .padding(18)
+                }
             }
             .background(V5Background())
             .navigationDestination(for: Int.self) { a in
@@ -67,9 +100,13 @@ struct RecordView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
         }
-        .task(id: app.dateKey) {
-            await loadDayMarks()
-            while !Task.isCancelled { await app.refresh(); try? await Task.sleep(nanoseconds: isToday || day == nil ? 3_000_000_000 : 20_000_000_000) }
+        .task(id: requestKey) { await loadDayMarks() }
+        .task(id: requestKey) {
+            while !Task.isCancelled {
+                await app.refresh()
+                if link.active == nil && !app.demoDay { break }
+                try? await Task.sleep(nanoseconds: isToday || day == nil ? 3_000_000_000 : 20_000_000_000)
+            }
         }
         .sheet(isPresented: $picking) { MonthCalendarSheet(selected: app.date) { pick($0) }.presentationDetents([.fraction(0.64), .large]) }
         .sheet(item: $gap) { g in GapSheet(date: app.dateKey, a: g.a, b: g.b) { Task { await app.refresh() } }.presentationDetents([.medium, .large]) }
@@ -83,7 +120,7 @@ struct RecordView: View {
         }
         .onChange(of: xray) { _, on in UIImpactFeedbackGenerator(style: .light).impactOccurred(); _ = on }
         .onChange(of: markQ.syncNonce) { _, _ in Task { await loadDayMarks(); await app.refresh() } }
-        .onChange(of: app.demoDay) { _, _ in Task { await loadDayMarks() } }
+        .onChange(of: app.daySession) { _, _ in path = []; editingMark = nil; gap = nil }
     }
 
     /// 设备页点了曲线上的一段 / 标记：等这一天的场景到了就打开那一段
@@ -145,24 +182,17 @@ struct RecordView: View {
     }
 
     private func loadDayMarks() async {
-        let reqDate = app.dateKey
-        let startedDemo = DemoV5.on
-        if dayMarks.contains(where: { $0.date != reqDate }) {
-            dayMarks = []
-        }
-        if let resp = try? await MoloAPI.get("/v1/molo/marks?date=\(reqDate)", as: MoloMarksResp.self, timeout: 8),
-           let list = resp.marks {
-            guard app.dateKey == reqDate && DemoV5.on == startedDemo else { return }
-            dayMarks = list
-        } else {
-            guard app.dateKey == reqDate && DemoV5.on == startedDemo else { return }
-            dayMarks = []
-        }
+        let key = requestKey, date = app.dateKey
+        dayMarks = DayArchive.shared.marks(date) ?? []
+        if let marks = await DayArchive.shared.fetchMarks(date), key == requestKey { dayMarks = marks }
     }
 
     func pick(_ d: Date) {
         guard !Calendar.current.isDate(d, inSameDayAs: app.date) else { return }
-        app.date = d; app.day = nil; dayMarks = []; path = []
+        app.date = d
+        app.restoreDay()
+        dayMarks = DayArchive.shared.marks(app.dateKey) ?? []
+        path = []
     }
 }
 
@@ -1143,7 +1173,6 @@ struct StaleBanner: View {
 /// 这一天没有可显示的：在读 / 连不上（手机里也没存过）/ 今天还没录到（吊坠连着吗）/ 那天没记录
 struct EmptyDay: View {
     let loading: Bool, error: String?, isToday: Bool
-    var retry: () -> Void
     @EnvironmentObject var pendant: Pendant
     @EnvironmentObject var app: AppModel
 
@@ -1152,8 +1181,7 @@ struct EmptyDay: View {
             if loading {
                 ProgressView().padding(.top, 60)
             } else if let error {
-                big("wifi.exclamationmark", String(localized: "连不上家里的电脑"), (error.contains("连不上") || error == String(localized: "现在连不上家里") ? "" : error + (L10n.zh ? "。" : ". ")) + String(localized: "吊坠录的声音先存在手机里，连上后自动补上。"))
-                Button("重试", action: retry).buttonStyle(.bordered).padding(.top, 4)
+                big("icloud.slash", "当天暂无缓存", error == "Mac 暂未连接" ? "连接 Mac 后自动更新" : error)
             } else if isToday && pendant.link != .connected {
                 big("antenna.radiowaves.left.and.right.slash", Watchdog.night ? String(localized: "夜里吊坠没戴") : String(localized: "吊坠没连着，今天还没录到"),
                     Watchdog.night ? String(localized: "白天戴上就会开始记。") : (pendant.lastSeen.map { String(localized: "上次连着是\(HomeView.ago($0).trimmingCharacters(in: .whitespaces))。") } ?? "") + String(localized: "连上后说的话会出现在这里。"))

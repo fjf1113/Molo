@@ -7,6 +7,7 @@ import WebKit
 /// 上面：左边衬线 Molo，右边毛玻璃状态胶囊；续航是带刻度的细尺。原来的「吊坠控制」四格收进设备中心（暂停 / 立即同步在它顶上）。
 struct HomeView: View {
     @EnvironmentObject var app: AppModel
+    @EnvironmentObject private var serverLink: ServerLink
     @EnvironmentObject var pendant: Pendant
     @EnvironmentObject var store: ChunkStore
     @EnvironmentObject var context: ContextCollector
@@ -83,10 +84,13 @@ struct HomeView: View {
         } message: {
             Text("显示在设备页左上角，留空则显示 Molo。")
         }
-        .task { await refreshTodayMarksCount(); while !Task.isCancelled { await app.refreshToday(); try? await Task.sleep(nanoseconds: 5_000_000_000) } }
+        .task { while !Task.isCancelled { await app.refreshToday(); try? await Task.sleep(nanoseconds: 5_000_000_000) } }
         .task { while !Task.isCancelled { if app.tab == 0 { await rhythm.load() }; try? await Task.sleep(nanoseconds: 60_000_000_000) } }
         .onAppear { breathe = app.tab == 0 }
         .onChange(of: app.tab) { _, t in breathe = t == 0 }
+        .task(id: [serverLink.active?.id ?? "", app.daySession.uuidString, MoloMeta.dateKey(Date())]) {
+            await refreshTodayMarksCount()
+        }
         .onChange(of: markQ.syncNonce) { _, _ in Task { await refreshTodayMarksCount() } }
     }
 
@@ -380,8 +384,10 @@ struct HomeView: View {
 
     private func refreshTodayMarksCount() async {
         let d = MoloMeta.dateKey(Date())
-        if let r = try? await MoloAPI.get("/v1/molo/marks?date=\(d)", as: MoloMarksResp.self, timeout: 6) {
-            todayServerMarks = r.marks ?? []
+        let session = app.daySession
+        todayServerMarks = DayArchive.shared.marks(d) ?? []
+        if let list = await DayArchive.shared.fetchMarks(d), session == app.daySession {
+            todayServerMarks = list
         }
     }
 

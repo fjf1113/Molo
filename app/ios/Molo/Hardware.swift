@@ -7,8 +7,8 @@ import WatchConnectivity
 enum Hardware: String, CaseIterable, Identifiable {
     case pendant, watch
     var id: String { rawValue }
-    var name: String { self == .pendant ? String(localized: "吊坠 DevKit 1") : "Apple Watch" }
-    var title: String { self == .pendant ? String(localized: "Molo DevKit 1") : String(localized: "Molo Watch") }          // 首页左上的大字
+    var name: String { self == .pendant ? String(localized: "Molo 吊坠") : "Apple Watch" }
+    var title: String { self == .pendant ? "Molo" : String(localized: "Molo Watch") }          // 首页左上的大字
     var icon: String { self == .pendant ? "dot.radiowaves.left.and.right" : "applewatch" }
     var records: Bool { self == .pendant }                                           // 现在能不能录音
     /// 首页显示哪个硬件（设置 → 硬件 里选，或在首页右上角切）。

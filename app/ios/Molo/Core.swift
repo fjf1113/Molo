@@ -227,7 +227,7 @@ struct Line: Decodable, Identifiable {
     var hide: Bool?             // 听不清：几个模型各说各的（多半是远处的人在说话），字不可信，默认不显示
 }
 
-/// 手机里存一份最近拿到的数据（每天的记录、AI 卡片）：连不上家里时先显示它，打开 App 也不用干等。只留最近 30 份。
+/// AI 卡片等接口共享最近 30 份缓存。每日时间轴及标记另存于 DayArchive。
 enum Cache {
     static let dir: URL = {
         let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("molo-cache")
@@ -298,9 +298,8 @@ enum Server {
         return data
     }
     /// 这一天的数据。带上手里那份的 rev：没变过就回 nil（不用重画，也省流量）。
-    static func day(_ date: String, rev: String? = nil) async throws -> DayData? {
-        if DemoV5.on { return Demo.day(for: MoloMeta.date(from: date)) }
-        await ready()
+    static func day(_ date: String, rev: String? = nil) async throws -> (DayData, Data)? {
+        guard !DemoV5.on else { throw CancellationError() }
         let (data, resp) = try await URLSession.shared.data(for: request("/v1/day?date=\(date)&lite=1" + (rev.map { "&rev=\($0)" } ?? "")))
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -310,8 +309,7 @@ enum Server {
         // 「和上次一样」：只有 same 和 rev 两个字段。以前按「不到 200 字节」认，0.14 起 rev 变长了，被当成坏数据报「连不上家里」
         if data.count < 4096, (try? JSONDecoder().decode(Same.self, from: data))?.same == true { return nil }
         let d = try JSONDecoder().decode(DayData.self, from: data)
-        Cache.save("day-" + date, data)
-        return d
+        return (d, data)
     }
     /// 一段时间里的原文，一页一页取（0.16）。回 (这一页, 下一页的游标；没了是 nil)
     static func lines(from a: Int, to b: Int, after: String? = nil, limit: Int = 150) async throws -> ([Line], String?) {
@@ -365,14 +363,26 @@ final class AppModel: ObservableObject {
     @Published var dayError: String?
     @Published var dayStale: Date?          // 连不上家里、显示的是之前存的那份时：那份是什么时候拿到的
     @Published var todayData: DayData?     // 今天的那份（设备页用；记录页翻到别的日子时也在）
-    private var fetchedAt: Date?, cachedAt: Date?
+    private var fetchedAt: Date?
+    private var refreshID = UUID()
+    @Published private(set) var daySession = UUID()
+
+    private func resetDaySession() {
+        refreshID = UUID()
+        daySession = UUID()
+        day = nil
+        todayData = nil
+        dayStale = nil
+        dayError = nil
+        fetchedAt = nil
+    }
     @Published var tab = 0
     /// 0.18：别的页（设备页的曲线、标记）要今日页打开某一段：那一段的开始毫秒
     @Published var openScene: Int?
     /// 0.20：Bark 推送 molo://review/YYYY-MM-DD 直达总结页并定位日期
     @Published var openReviewDate: String?
     /// 时间轴显示编好的演示数据（录屏、截图用）。只在内存里，重开 App 就回到真数据；吊坠照常录、照常传。
-    @Published var demoDay = Config.demo { didSet { DemoV5.on = demoDay } }
+    @Published var demoDay = Config.demo { didSet { DemoV5.on = demoDay; resetDaySession() } }
 
     init() {
         store = ChunkStore()
@@ -411,6 +421,19 @@ final class AppModel: ObservableObject {
             MoloMarkQueue.shared.flush()
             Task { await MoloPersonaStore.shared.refresh() }
         }
+        DayArchive.shared.onMarkChange = { [weak self] id in
+            guard let self else { return }
+            // 日数据与标记分开返回。旧场景立即失效，其余离线内容保留。
+            func filtered(_ original: DayData?) -> DayData? {
+                guard var d = original, d.scenes?.contains(where: { $0.mark_id == id }) == true else { return nil }
+                d.scenes?.removeAll { $0.mark_id == id }
+                d.rev = nil
+                return d
+            }
+            if let updated = filtered(self.day) { self.day = updated }
+            if let updated = filtered(self.todayData) { self.todayData = updated }
+        }
+        ServerLink.shared.onPairingChanged = { [weak self] in self?.resetDaySession() }
         ServerLink.shared.start()
 
         let nc = NotificationCenter.default
@@ -435,32 +458,63 @@ final class AppModel: ObservableObject {
     }
     var dateKey: String { Self.key(date) }
     static func key(_ d: Date) -> String { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: d) }
+    func restoreDay() {
+        let key = dateKey
+        guard day?.date != key else { return }
+        let cached = DayArchive.shared.day(key)
+        day = cached?.0
+        fetchedAt = cached?.1
+        dayStale = ServerLink.shared.active == nil ? cached?.1 : nil
+        dayError = nil
+        if key == Self.key(Date()) { todayData = day }
+    }
+
     func refresh() async {
-        if demoDay { if day?.date != dateKey || day?.rev != nil { day = Demo.day(for: date); todayData = day }; if dayError != nil { dayError = nil }; if dayStale != nil { dayStale = nil }; return }        // 演示：用编好的一天，不连家里
-        let key = dateKey, isToday = key == Self.key(Date())
-        if day?.date != key, let c = Cache.load("day-" + key, as: DayData.self) {        // 先显示手机里存的那份，同时去问家里（不用干等）
-            day = c.0; cachedAt = c.1; fetchedAt = nil
-            if isToday { todayData = c.0 }
+        guard !Task.isCancelled else { return }
+        let key = dateKey
+        if demoDay {
+            if day?.date != key || day?.rev != nil { day = Demo.day(for: date); todayData = day }
+            return
+        }
+        let requestID = UUID()
+        refreshID = requestID
+        restoreDay()
+        guard ServerLink.shared.active != nil else {
+            showOffline("Mac 暂未连接")
+            return
         }
         do {
-            if let d = try await Server.day(key, rev: day?.date == key ? day?.rev : nil), d.date == dateKey {
-                day = d
-                if isToday { todayData = d }
+            let result = try await DayArchive.shared.fetchDay(key, rev: day?.rev)
+            guard !Task.isCancelled, requestID == refreshID, key == dateKey else { return }
+            if let result {
+                day = result
+                if key == Self.key(Date()) { todayData = result }
             }
-            if dayError != nil { dayError = nil }                  // 没变就不赋值：每赋一次（哪怕一样），看着 AppModel 的页面都要重画
+            if dayError != nil { dayError = nil }
             if dayStale != nil { dayStale = nil }
             fetchedAt = Date()
+            DayArchive.shared.warmIfNeeded(excluding: key)
+        } catch is CancellationError {
+            return
         } catch {
-            log("读 \(key) 没读到：\(error)")
-            if dayError != error.localizedDescription { dayError = error.localizedDescription }
-            if day?.date == key, dayStale == nil { dayStale = fetchedAt ?? cachedAt ?? Date() }      // 连不上：告诉你显示的是什么时候的
+            guard !Task.isCancelled, requestID == refreshID, key == dateKey else { return }
+            showOffline(error.localizedDescription)
         }
     }
+
+    private func showOffline(_ reason: String) {
+        if dayError != reason { dayError = reason }
+        if day != nil, dayStale == nil { dayStale = fetchedAt ?? Date() }
+    }
+
     /// 设备页用：今天的那份。记录页正看今天时就是同一份，不另外问。
     func refreshToday() async {
         let k = Self.key(Date())
         if k == dateKey || demoDay { await refresh(); return }
-        if let d = try? await Server.day(k, rev: todayData?.date == k ? todayData?.rev : nil) { todayData = d }
-        else if todayData?.date != k, let c = Cache.load("day-" + k, as: DayData.self) { todayData = c.0 }
+        if todayData?.date != k { todayData = DayArchive.shared.day(k)?.0 }
+        guard ServerLink.shared.active != nil else { return }
+        let session = daySession
+        if let d = try? await DayArchive.shared.fetchDay(k, rev: todayData?.rev),
+           session == daySession, k == Self.key(Date()) { todayData = d }
     }
 }

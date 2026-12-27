@@ -17,26 +17,36 @@ final class ObsModel: ObservableObject {
 struct ObservabilityCard: View {
     @ObservedObject var m: ObsModel
     @EnvironmentObject var link: ServerLink
-    @ObservedObject private var watch = WatchLink.shared
+    @EnvironmentObject private var pendant: Pendant
     var open: () -> Void
     var body: some View {
         let d = m.data
         let pool = d?.rescue.count ?? 0
-        let ok = link.summary.1 == 0 || DemoV5.on
+        let ok = link.active != nil || DemoV5.on
+        let running = DemoV5.on || (pendant.link == .connected && !pendant.paused && link.summary.1 == 0)
+        let status: String = {
+            if DemoV5.on { return "12 ms" }
+            if pendant.paused { return "已暂停" }
+            if pendant.link != .connected { return "吊坠未连接" }
+            if !link.paired { return "尚未配对 Mac" }
+            if !ok { return "正在本地记录" }
+            return link.summary.0
+        }()
         return Button(action: open) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
-                    Image("PendantHero").resizable().scaledToFit().frame(width: 44, height: 44)
+                    Image("MoloLogo").resizable().scaledToFit().frame(width: 44, height: 44).accessibilityHidden(true)
                         .background(LinearGradient(colors: [V5.accentSoft, V5.cardSoft], startPoint: .top, endPoint: .bottom), in: RoundedRectangle(cornerRadius: 12))
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(ok ? "Molo 全链路正常" : "家里的电脑连不上").font(.system(size: 16, weight: .bold)).foregroundStyle(V5.ink)
+                        Text(ok ? (running ? "Molo 运行正常" : "Mac 已连接") : "Mac 暂未连接").font(.system(size: 16, weight: .bold)).foregroundStyle(V5.ink)
                         HStack(spacing: 5) {
-                            Circle().fill(ok ? V5.green : V5.amber).frame(width: 6, height: 6)
-                            Text((watch.state == .paired ? "DevKit 1 · Watch · " : "DevKit 1 · ") + (DemoV5.on ? "12 ms" : link.summary.0)).lineLimit(1)
+                            Circle().fill(running ? V5.green : V5.amber).frame(width: 6, height: 6)
+                            Text("Molo · \(status)").lineLimit(1)
                         }.font(.system(size: 12)).foregroundStyle(V5.sub)
                     }
                     Spacer(minLength: 4)
-                    Text("◎ 观测台 ›").font(.system(size: 11.5, weight: .bold)).foregroundStyle(V5.xray).padding(.horizontal, 9).padding(.vertical, 5).background(V5.xraySoft, in: Capsule())
+                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                        .foregroundStyle(V5.faint).accessibilityLabel("打开观测台")
                 }
                 HStack(spacing: 0) {
                     cell(d.map { "\($0.coverage.pend)%" } ?? "—", String(localized: "今日采集覆盖"), V5.ink)

@@ -156,7 +156,7 @@ struct SettingsView: View {
 struct SourcesView: View {
     struct Item { let group: String, key: String, icon: String, color: Color, title: String, sub: String; var new = false }
     static let items: [Item] = [
-        Item(group: "吊坠 DevKit 1", key: "audio", icon: "mic.fill", color: .tint, title: String(localized: "声音"), sub: String(localized: "一直在录，转成文字、认出是谁说的")),
+        Item(group: "Molo 吊坠", key: "audio", icon: "mic.fill", color: .tint, title: String(localized: "声音"), sub: String(localized: "一直在录，转成文字、认出是谁说的")),
         Item(group: "手机", key: "loc", icon: "location.fill", color: .green, title: String(localized: "位置和路线"), sub: String(localized: "走过的路、在哪停留；停下时省电")),
         Item(group: "手机", key: "motion", icon: "figure.walk", color: .green, title: String(localized: "移动方式"), sub: String(localized: "静止、走路、驾乘、骑车")),
         Item(group: "手机", key: "wifi", icon: "wifi", color: .green, title: String(localized: "Wi-Fi 名字"), sub: String(localized: "分清家、公司、咖啡店，室内比定位准"), new: true),
@@ -179,7 +179,7 @@ struct SourcesView: View {
     var body: some View {
         List {
             Section {} footer: { Text("打开的会记下来，传回你家里的电脑，用来切场景、算压力、写总结。标「新」的是这一版加的。").font(.system(size: 14)) }
-            ForEach(["吊坠 DevKit 1", "手机", "Apple Watch"], id: \.self) { g in
+            ForEach(["Molo 吊坠", "手机", "Apple Watch"], id: \.self) { g in
                 Section(Self.groupName(g)) {
                     ForEach(Self.items.filter { $0.group == g }, id: \.key) { x in
                         row(x)
@@ -198,7 +198,7 @@ struct SourcesView: View {
     /// 分组名：items 里的 group 是固定的中文，只在显示时翻译
     static func groupName(_ g: String) -> String {
         switch g {
-        case "吊坠 DevKit 1": return String(localized: "吊坠 DevKit 1")
+        case "Molo 吊坠": return String(localized: "Molo 吊坠")
         case "手机": return String(localized: "手机")
         default: return g
         }

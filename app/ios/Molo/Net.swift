@@ -117,6 +117,7 @@ final class ServerLink: ObservableObject {
     private var lastProbe = Date.distantPast
     private var probeGen: UInt64 = 0
     private var settingsGen: UInt64 = 0
+    var onPairingChanged: (() -> Void)?
     var onChange: (() -> Void)?               // 连上了：让上传队列再试一次
 
     private static func isLAN(_ url: String) -> Bool {
@@ -320,10 +321,14 @@ final class ServerLink: ObservableObject {
     func setToken(_ t: String) -> Bool {
         let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
         let changed = trimmed != Config.token
+        let marks = MoloMarkQueue.shared
         guard Config.saveToken(trimmed) else { return false }
         if changed {
             settingsGen &+= 1
+            DayArchive.shared.reset()
+            onPairingChanged?()
             MoloReviewCache.clearAll()
+            marks.loadPairing()
             MoloReminderPrefsStore.shared.reset()
             UserDefaults.standard.removeObject(forKey: "cachedRetainDays")
             UserDefaults.standard.removeObject(forKey: "cachedEngine")
@@ -348,12 +353,16 @@ final class ServerLink: ObservableObject {
         let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         guard (resp as? HTTPURLResponse)?.statusCode == 200, let token = o["token"] as? String else { return o["error"] as? String ?? String(localized: "配对没成功") }
         let oldToken = Config.token
+        let marks = MoloMarkQueue.shared
         guard Config.saveToken(token) else {
             return String(localized: "保存配对钥匙失败，请解锁手机后重试")
         }
         if token != oldToken {
             settingsGen &+= 1
+            DayArchive.shared.reset()
+            onPairingChanged?()
             MoloReviewCache.clearAll()
+            marks.loadPairing()
             MoloReminderPrefsStore.shared.reset()
             UserDefaults.standard.removeObject(forKey: "cachedRetainDays")
             UserDefaults.standard.removeObject(forKey: "cachedEngine")

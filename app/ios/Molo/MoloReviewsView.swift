@@ -365,7 +365,8 @@ final class MoloReviewsVM: ObservableObject {
 
     func playbookAction(_ card: MoloPlaybookCard, action: String, edits: [String: Any]? = nil) async {
         guard DemoV5.on || ServerLink.shared.active != nil else {
-            toast = "当前处于离线模式，回家连 Wi-Fi 后再修改经验库"
+            isOffline = true
+            toast = nil
             return
         }
         let (ck, ik) = idemKey("pb", card.card_id, action, card.version)
@@ -414,7 +415,8 @@ final class MoloReviewsVM: ObservableObject {
 
     func distillPlaybook(category: String) async {
         guard DemoV5.on || ServerLink.shared.active != nil else {
-            toast = "当前处于离线模式，回家连 Wi-Fi 后再精炼经验库"
+            isOffline = true
+            toast = nil
             return
         }
         let catZh = category == "work" ? "工作经验" : (category == "social" ? "社交秘诀" : "亲密关系")
@@ -626,13 +628,9 @@ struct MoloReviewsView: View {
         } else if vm.isOffline {
             HStack(spacing: 8) {
                 Image(systemName: "icloud.slash").font(.system(size: 12, weight: .semibold)).foregroundStyle(V5.amber)
-                let tsText: String = {
-                    guard let d = vm.offlineSyncedAt else { return "暂无本地缓存" }
-                    let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm"
-                    return "更新于 \(f.string(from: d))"
-                }()
-                Text("离线模式 · \(tsText)（已缓存 \(vm.cachedDayCount) 天复盘，回家连 Wi-Fi 自动刷新）")
+                Text(topTab == 2 ? "离线浏览 · 连接 Mac 后可编辑" : "离线浏览 · 已缓存 \(vm.cachedDayCount) 天复盘")
                     .font(.system(size: 12, weight: .medium)).foregroundStyle(V5.sub)
+                    .lineLimit(1).minimumScaleFactor(0.85)
             }
             .padding(10).frame(maxWidth: .infinity, alignment: .leading)
             .background(V5.amberSoft, in: RoundedRectangle(cornerRadius: 12))
@@ -1047,7 +1045,11 @@ struct MoloReviewsView: View {
             }
             HStack(spacing: 8) {
                 if canDistill {
-                    Text("将同类经验去重归并为 1–2 句核心准则")
+                    ViewThatFits(in: .horizontal) {
+                        Text("去重提炼 1–2 句").fixedSize()
+                        Text("去重提炼").fixedSize()
+                        Text("精炼")
+                    }
                         .font(.system(size: 12))
                         .foregroundStyle(V5.sub)
                         .lineLimit(1)

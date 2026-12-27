@@ -3893,12 +3893,12 @@
         }
       }
     },
-    "吊坠 DevKit 1": {
+    "Molo 吊坠": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pendant DevKit 1"
+            "value": "Molo Pendant"
           }
         }
       }
