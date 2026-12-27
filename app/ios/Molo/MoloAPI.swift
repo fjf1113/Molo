@@ -1405,7 +1405,7 @@ final class MoloMarkQueue: ObservableObject {
 final class MoloPersonaStore: ObservableObject {
     static let shared = MoloPersonaStore()
     private static let path = "/v1/molo/speakers"
-    @Published private(set) var personas = MoloAPI.cached(path, as: MoloSpeakersResp.self)?.personas ?? []
+    @Published private(set) var personas = MoloAPI.cached(MoloPersonaStore.path, as: MoloSpeakersResp.self)?.personas ?? []
     @Published private(set) var supportsAliases = false
     @Published private(set) var session = UUID()
     private var requestID = UUID()

@@ -84,7 +84,13 @@ struct HomeView: View {
         } message: {
             Text("显示在设备页左上角，留空则显示 Molo。")
         }
-        .task { while !Task.isCancelled { await app.refreshToday(); try? await Task.sleep(nanoseconds: 5_000_000_000) } }
+        // 两个标签页可能同时存活，只有选中的页面轮询，避免慢请求相互作废。
+        .task(id: app.tab) {
+            while !Task.isCancelled && app.tab == 0 {
+                await app.refreshToday()
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
         .task { while !Task.isCancelled { if app.tab == 0 { await rhythm.load() }; try? await Task.sleep(nanoseconds: 60_000_000_000) } }
         .onAppear { breathe = app.tab == 0 }
         .onChange(of: app.tab) { _, t in breathe = t == 0 }

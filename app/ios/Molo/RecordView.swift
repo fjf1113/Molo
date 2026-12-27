@@ -101,8 +101,8 @@ struct RecordView: View {
             .toolbar(.hidden, for: .navigationBar)
         }
         .task(id: requestKey) { await loadDayMarks() }
-        .task(id: requestKey) {
-            while !Task.isCancelled {
+        .task(id: requestKey + [String(app.tab)]) {
+            while !Task.isCancelled && app.tab == 1 {
                 await app.refresh()
                 if link.active == nil && !app.demoDay { break }
                 try? await Task.sleep(nanoseconds: isToday || day == nil ? 3_000_000_000 : 20_000_000_000)
