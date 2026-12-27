@@ -18,6 +18,7 @@ import json
 import os
 import sqlite3
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -335,6 +336,7 @@ create table if not exists speaker_personas (
     display_name text not null,
     relation text not null default 'other',
     persona_note text not null default '',
+    aliases_json text not null default '[]',
     voice_enrolled integer not null default 0,
     created_ms integer not null default 0,
     updated_ms integer not null default 0
@@ -404,6 +406,38 @@ def _pid_alive(pid: Optional[int]) -> bool:
         return False
 
 
+def speaker_name_key(name: str) -> str:
+    return unicodedata.normalize("NFKC", name.strip()).casefold()
+
+
+def normalize_speaker_aliases(display_name: str, aliases: list[str]) -> list[str]:
+    """去掉同一画像内的重复称呼，保留用户输入的顺序、字形和大小写。"""
+    if not isinstance(aliases, list):
+        raise ValueError("别名须为字符串列表")
+    seen = {speaker_name_key(display_name)}
+    result = []
+    for raw in aliases:
+        if not isinstance(raw, str) or any(unicodedata.category(c) in {"Cc", "Cs", "Zl", "Zp"} for c in raw):
+            raise ValueError("别名须为单行文本")
+        name = raw.strip()
+        key = speaker_name_key(name)
+        if not key or key in seen:
+            continue
+        if len(name) > 40 or any(c in name for c in ",，、;；"):
+            raise ValueError("请将别名分开填写，每个不超过 40 个字符")
+        if len(result) >= 12:
+            raise ValueError("每人最多可添加 12 个别名")
+        seen.add(key)
+        result.append(name)
+    return result
+
+
+def _speaker_record(row: sqlite3.Row) -> dict[str, Any]:
+    record = dict(row)
+    record["aliases"] = json.loads(record.pop("aliases_json"))
+    return record
+
+
 class MoloStateStore:
     """Short-transaction SQLite WAL authoritative store for Phase 1B."""
 
@@ -426,6 +460,15 @@ class MoloStateStore:
         conn = self._connect()
         try:
             conn.executescript(SCHEMA_SQL)
+            # 并发启动时另一个进程可能已补列。仅在确认列存在后忽略竞争错误。
+            def has_aliases():
+                return any(r["name"] == "aliases_json" for r in conn.execute("pragma table_info(speaker_personas)"))
+            if not has_aliases():
+                try:
+                    conn.execute("alter table speaker_personas add column aliases_json text not null default '[]'")
+                except sqlite3.OperationalError:
+                    if not has_aliases():
+                        raise
             # Safe additive migrations for DBs created before v2.11 final fixes
             migrations = (
                 ("stage_runs", "covered_hashes_json text not null default '{}'"),
@@ -1595,7 +1638,7 @@ class MoloStateStore:
             rows = conn.execute(
                 "select * from speaker_personas order by case when speaker_id='me' then 0 else 1 end, updated_ms desc"
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [_speaker_record(r) for r in rows]
 
     def upsert_speaker_persona(
         self,
@@ -1605,26 +1648,38 @@ class MoloStateStore:
         relation: str,
         persona_note: str,
         voice_enrolled: Optional[bool] = None,
+        aliases: Optional[list[str]] = None,
+        enroll_only: bool = False,
     ) -> dict[str, Any]:
         ts = now_ms()
         with self.write_tx() as conn:
-            existing = conn.execute("select voice_enrolled from speaker_personas where speaker_id=?", (speaker_id,)).fetchone()
+            existing = conn.execute("select * from speaker_personas where speaker_id=?", (speaker_id,)).fetchone()
+            if existing and enroll_only:
+                # 声纹录入请求可能带着旧版客户端缓存的姓名和备注，不能覆盖已保存的画像。
+                display_name = existing["display_name"]
+                relation = existing["relation"]
+                persona_note = existing["persona_note"]
+                aliases = None
+            if aliases is None:
+                aliases = json.loads(existing["aliases_json"]) if existing else []
+            clean = normalize_speaker_aliases(display_name, aliases)
             ve = (1 if voice_enrolled else 0) if voice_enrolled is not None else (int(existing["voice_enrolled"]) if existing else 0)
             conn.execute(
                 """
-                insert into speaker_personas(speaker_id, display_name, relation, persona_note, voice_enrolled, created_ms, updated_ms)
-                values(?, ?, ?, ?, ?, ?, ?)
+                insert into speaker_personas(speaker_id, display_name, relation, persona_note, aliases_json, voice_enrolled, created_ms, updated_ms)
+                values(?, ?, ?, ?, ?, ?, ?, ?)
                 on conflict(speaker_id) do update set
                     display_name=excluded.display_name,
                     relation=excluded.relation,
                     persona_note=excluded.persona_note,
+                    aliases_json=excluded.aliases_json,
                     voice_enrolled=excluded.voice_enrolled,
                     updated_ms=excluded.updated_ms
                 """,
-                (speaker_id, display_name, relation, persona_note, ve, ts, ts),
+                (speaker_id, display_name, relation, persona_note, json.dumps(clean, ensure_ascii=False), ve, ts, ts),
             )
             row = conn.execute("select * from speaker_personas where speaker_id=?", (speaker_id,)).fetchone()
-            return dict(row)
+            return _speaker_record(row)
 
     def delete_speaker_persona(self, speaker_id: str) -> bool:
         with self.write_tx() as conn:

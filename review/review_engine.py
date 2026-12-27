@@ -2951,7 +2951,7 @@ def run_stage_pipeline(
     # Phase 1C FIX #6: Load context marks & personas BEFORE fingerprint & empty check so excluded (entertainment) spans
     # are consistently filtered from stage_fp, empty-stage check, LLM input, coverage ledger, and Gemini!
     speaker_personas = store.list_speaker_personas()
-    speaker_name_map = {str(p["speaker_id"]): str(p["display_name"]) for p in speaker_personas if p.get("display_name")}
+    speaker_name_map = molo_llm.speaker_labels(speaker_personas)
     marks_fp = molo_llm.sha256_short(
         json.dumps(
             [[m["mark_id"], m["start_ms"], m.get("end_ms"), m["tag"], m.get("location", ""), m["title"], m["note"], m["exclude_from_review"]] for m in day_marks],
@@ -4258,7 +4258,7 @@ def backfill_scene_cards_for_day(
     speaker_personas = store.list_speaker_personas()
     ex_ranges = _excluded_spans(day_data, day_marks)
     all_utts = normalize_day_utterances(date_str, day_data, track_points, [], cfg, work_cutoff_ms=None)
-    names = {p["speaker_id"]: p["display_name"] for p in speaker_personas}
+    names = molo_llm.speaker_labels(speaker_personas)
     clean_utts = [
         {**u, "who_name": names.get(u.get("who"))}
         for u in all_utts if _reviewable(u) and not _overlaps_exclusion(u, ex_ranges)

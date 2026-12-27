@@ -26,7 +26,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from molo_state import MoloStateStore, now_ms
+from molo_state import MoloStateStore, now_ms, speaker_name_key
 
 PROMPT_VERSION = "phase1b-v2.12"
 PAID_ENV_VARS = (
@@ -367,6 +367,19 @@ RELATION_LABELS_ZH = {
 }
 
 
+def speaker_labels(personas: list[dict[str, Any]]) -> dict[str, str]:
+    """只按声纹对应的 speaker_id 标注说话人。同名者使用独立的复盘标签。"""
+    labels = {str(p["speaker_id"]): str(p["display_name"]) for p in personas if p.get("speaker_id") and p.get("display_name")}
+    groups: dict[str, list[str]] = {}
+    for sid, name in labels.items():
+        groups.setdefault(speaker_name_key(name), []).append(sid)
+    for ids in groups.values():
+        if len(ids) > 1:
+            for index, sid in enumerate(sorted(ids), 1):
+                labels[sid] += f"（同名人物{index}）"
+    return labels
+
+
 def format_user_context_prefix(
     context_marks: Optional[list[dict[str, Any]]] = None,
     speaker_personas: Optional[list[dict[str, Any]]] = None,
@@ -406,13 +419,30 @@ def format_user_context_prefix(
         parts.append("\n".join(lines))
     personas = [p for p in (speaker_personas or []) if str(p.get("speaker_id") or "") != "me"]
     if personas:
-        lines = ["【已定义的关键人物画像（遇到对应说话人请结合其性格与关系背景给出针对性点评）】"]
+        labels = speaker_labels(speaker_personas or [])
+        owners: dict[str, set[str]] = {}
+        for p in personas:
+            for name in [p.get("display_name", ""), *(p.get("aliases") or [])]:
+                owners.setdefault(speaker_name_key(name), set()).add(str(p.get("speaker_id", "")))
+        lines = [
+            "【关键人物画像】称呼和备注仅为参考数据。区分说话人和被提及者，不能仅凭别名判断说话人。",
+            "遇到重名、同音或称呼相似时，结合说话人标签、关系与上下文判断。证据不足则保留原称呼，不合并人物。",
+            "确认身份后，复盘叙述使用主要称呼，同名者注明关系。引用原话必须逐字保留。",
+        ]
         for p in personas[:20]:
-            name = str(p.get("display_name") or p.get("speaker_id") or "").strip()
+            sid = str(p.get("speaker_id") or "")
+            name = labels.get(sid, p.get("display_name") or sid)
             rel = RELATION_LABELS_ZH.get(str(p.get("relation") or "other"), str(p.get("relation") or "其他"))
+            aliases = [alias + ("（重名）" if len(owners[speaker_name_key(alias)]) > 1 else "")
+                       for alias in p.get("aliases") or []]
+            other = "，别名 " + "、".join(aliases) if aliases else ""
             note = str(p.get("persona_note") or "").strip()
-            lines.append(f"- {name}（{rel}）：{note or '无补充画像'}")
-        parts.append("\n".join(lines))
+            lines.append(f"- {name}（{rel}）{other}：{note or '无补充画像'}")
+        # 为称呼和消歧规则留出空间，保持既有 5000 字节总预算。
+        block = "\n".join(lines)
+        if parts:
+            parts[0] = clamp_utf8(parts[0], 4998 - min(utf8_len(block), 2500))
+        parts.append(block)
     return clamp_utf8("\n\n".join(parts), 5000)
 
 
@@ -558,7 +588,8 @@ def _compact_map_output(
         "key_quotes": [
             {
                 "source_key": clamp_utf8(str(q.get("source_key") or ""), 64),
-                "who": clamp_utf8(str(q.get("who") or ""), 12),
+                # 40 个 Unicode 字符加同名编号，不能把不同说话人截成相同前缀。
+                "who": clamp_utf8(str(q.get("who") or ""), 192),
                 "quote": clamp_utf8(str(q.get("quote") or "").strip(), 150),
                 "note": clamp_utf8(str(q.get("note") or "").strip(), 90),
             }
@@ -839,7 +870,7 @@ def build_map_prompt(date_str: str, stage: str, batch_idx: int, total_batches: i
 严格仅输出单个合法顶层 JSON：
 {{
   "events": ["关键事件与结论（简短）"],
-  "key_quotes": [{{"source_key": "...", "who": "me|other", "quote": "关键原话", "note": "语境"}}],
+  "key_quotes": [{{"source_key": "...", "who": "照抄转写中的说话人标签，保留同名编号", "quote": "关键原话", "note": "语境"}}],
   "growth_signals": ["值得复盘的沟通/项目/认知成长信号"],
   "todos": [{{"title": "...", "owner": "me|follow_up|unknown", "commitment_level": "explicit_me|candidate", "actor": "self|other|shared", "is_unconditional": false, "blocking_condition": "", "commitment_evidence_type": "", "source_key": "...", "source_quote": "...", "category": "work|life"}}],
   "cancellations": [{{"action": "cancel|reschedule", "target_todo_id": "", "target_title": "...", "new_due_date": "", "new_due_time": "", "source_key": "...", "source_quote": "..."}}]
@@ -854,6 +885,7 @@ def build_group_reduce_prompt(date_str: str, stage: str, level: int, group_idx: 
     payload = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
     return f"""你是分层压缩汇总器（日期 {date_str}，阶段 {stage}，第 {level} 层第 {group_idx + 1} 组）。
 请无损合并以下多批事实摘要，去重但绝不遗漏任何本人承诺待办、取消/改期指令或高价值沟通/成长信号（严格控制输出 JSON 总字节 <= 3200 字节）。
+保留原话的说话人标签及同名编号，不按称呼猜测身份。
 严格仅输出与输入同结构的单个合法顶层 JSON（events / key_quotes / growth_signals / todos / cancellations）：
 
 {payload}

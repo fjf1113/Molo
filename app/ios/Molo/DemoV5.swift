@@ -71,6 +71,7 @@ enum DemoV5 {
             [
                 "speaker_id": "demo_boss",
                 "display_name": "周明",
+                "aliases": ["周总", "明哥"],
                 "relation": "direct_boss",
                 "persona_note": "产品研发总监，偏好「结论先行 + 风险边界 + 备选方案」，讨厌空泛承诺。",
                 "voice_enrolled": true,
@@ -647,9 +648,23 @@ enum DemoV5 {
             lock.lock()
             let list = personasStore
             lock.unlock()
-            o = ["ok": true, "personas": list]
+            o = ["ok": true, "supports_aliases": true, "personas": list]
         case ("POST", "/v1/molo/speakers"):
-            o = ["ok": true, "message": "演示模式：人物画像已更新（仅内存演示）"]
+            lock.lock()
+            let sid = json["speaker_id"] as? String ?? "demo_" + UUID().uuidString
+            let index = personasStore.firstIndex { $0["speaker_id"] as? String == sid }
+            var person = index.map { personasStore[$0] } ?? ["speaker_id": sid]
+            for field in ["display_name", "aliases", "relation", "persona_note"] {
+                if let value = json[field] { person[field] = value }
+            }
+            if let index { personasStore[index] = person } else { personasStore.append(person) }
+            lock.unlock()
+            o = ["ok": true, "persona": person]
+        case ("POST", "/v1/molo/speakers/delete"):
+            lock.lock()
+            personasStore.removeAll { ($0["speaker_id"] as? String) == (json["speaker_id"] as? String) }
+            lock.unlock()
+            o = ["ok": true]
         case ("GET", "/v1/molo/playbooks"):
             o = moloPlaybooksResp()
         case ("POST", "/v1/molo/playbooks/action"):
@@ -1460,7 +1475,7 @@ enum DemoV5 {
             "gaps": [["a": at(18, 0), "b": at(18, 30), "min": 30, "why": "吊坠补电（30 分钟）", "open": false]],
             "funnel": ["recorded_ms": 48_960_000, "speech_ms": 8_280_000, "scenes": 6, "sparks": 4, "insights": 3, "noise_pct": 83],
             "rescue": rescue,
-            "server": ["version": "1.2.8", "engine": "accurate", "model": "gpt-6.3-astra + gemini-4-neon", "retain_days": 30, "asr": "Qwen3-ASR"],
+            "server": ["version": "1.2.9", "engine": "accurate", "model": "gpt-6.3-astra + gemini-4-neon", "retain_days": 30, "asr": "Qwen3-ASR"],
         ]
     }
 }

@@ -980,20 +980,25 @@ def _sync_list_speakers() -> dict[str, Any]:
     molo_state, _ = _load_scripts()
     _, state_dir, _ = _resolve_paths_and_cfg()
     store = molo_state.MoloStateStore(state_dir)
-    return {"ok": True, "personas": store.list_speaker_personas()}
+    return {"ok": True, "supports_aliases": True, "personas": store.list_speaker_personas()}
 
 
 def _sync_upsert_speaker(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     molo_state, _ = _load_scripts()
     _, state_dir, _ = _resolve_paths_and_cfg()
     store = molo_state.MoloStateStore(state_dir)
-    rec = store.upsert_speaker_persona(
-        speaker_id=payload["speaker_id"],
-        display_name=payload["display_name"],
-        relation=payload["relation"],
-        persona_note=payload["persona_note"],
-        voice_enrolled=payload.get("voice_enrolled"),
-    )
+    try:
+        rec = store.upsert_speaker_persona(
+            speaker_id=payload["speaker_id"],
+            display_name=payload["display_name"],
+            relation=payload["relation"],
+            persona_note=payload["persona_note"],
+            voice_enrolled=payload.get("voice_enrolled"),
+            enroll_only=payload.get("voice_enrolled") is True,
+            aliases=payload.get("aliases"),
+        )
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
     return 200, {"ok": True, "persona": rec}
 
 
@@ -1024,6 +1029,7 @@ async def handle_list_speakers(req: web.Request, asr_speakers: Optional[list[dic
                     "display_name": "我" if name == "me" else name,
                     "relation": "self" if name == "me" else "other",
                     "persona_note": "",
+                    "aliases": [],
                     "voice_enrolled": True,
                     "voice_samples": int(info.get("samples", 0)),
                     "voice_seconds": float(info.get("seconds", 0.0)),
@@ -1051,6 +1057,11 @@ async def handle_upsert_speaker(req: web.Request) -> web.Response:
         "relation": relation,
         "persona_note": str(o.get("persona_note") or "").strip()[:600],
     }
+    # 老客户端省略 aliases 时保留原值，显式传 [] 才清空。
+    if "aliases" in o:
+        if not isinstance(o["aliases"], list):
+            return web.json_response({"error": "别名须为字符串列表"}, status=400)
+        payload["aliases"] = o["aliases"]
     status, body = await _run_bounded("write", _sync_upsert_speaker, payload, timeout_sec=15.0)
     return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 

@@ -113,13 +113,26 @@ struct MoloSpeakerPersona: Codable, Identifiable, Equatable {
     let display_name: String
     let relation: String
     let persona_note: String?
+    let aliases: [String]
     let voice_enrolled: Bool?
     let voice_samples: Int?
     let voice_seconds: Double?
     var id: String { speaker_id }
 
+    static func nameKey(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCompatibilityMapping.folding(options: .caseInsensitive, locale: nil)
+    }
+
+    static func parseAliases(_ text: String, primary: String) -> [String] {
+        var seen = Set([nameKey(primary)])
+        return text.components(separatedBy: CharacterSet(charactersIn: "、，,；;").union(.newlines))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert(nameKey($0)).inserted }
+    }
+
     enum CodingKeys: String, CodingKey {
-        case speaker_id, display_name, relation, persona_note, voice_enrolled, voice_samples, voice_seconds
+        case speaker_id, display_name, relation, persona_note, aliases, voice_enrolled, voice_samples, voice_seconds
     }
 
     init(from decoder: Decoder) throws {
@@ -128,6 +141,7 @@ struct MoloSpeakerPersona: Codable, Identifiable, Equatable {
         display_name = try c.decode(String.self, forKey: .display_name)
         relation = (try? c.decode(String.self, forKey: .relation)) ?? "other"
         persona_note = try? c.decodeIfPresent(String.self, forKey: .persona_note)
+        aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
         if let b = try? c.decodeIfPresent(Bool.self, forKey: .voice_enrolled) {
             voice_enrolled = b
         } else if let i = try? c.decodeIfPresent(Int.self, forKey: .voice_enrolled) {
@@ -212,6 +226,7 @@ struct MoloMarksResp: Codable {
 }
 
 struct MoloSpeakersResp: Codable {
+    let supports_aliases: Bool?
     let ok: Bool?
     let personas: [MoloSpeakerPersona]?
 }
@@ -593,6 +608,7 @@ enum MoloAPI {
             || path.hasPrefix("/v1/molo/playbooks")
             || path.hasPrefix("/v1/molo/periodic")
             || path.hasPrefix("/v1/molo/reminder_prefs")
+            || path == "/v1/molo/speakers"
     }
 
     private static func cacheKey(_ path: String) -> String {
@@ -617,7 +633,7 @@ enum MoloAPI {
         return Cache.load(cacheKey(path), as: T.self)
     }
 
-    static func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval = 15, allowDemo: Bool = true) async throws -> T {
+    static func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval = 15, allowDemo: Bool = true, cacheResponse: Bool = true) async throws -> T {
         if DemoV5.on {
             guard allowDemo, let d = DemoV5.response(path, method: "GET") else {
                 throw Server.Failure(errorDescription: "演示模式不连接真实服务")
@@ -638,7 +654,7 @@ enum MoloAPI {
         }
         // 先严格解码校验成功再落盘，且校验发起时的配对会话与缓存代次未变，避免换绑前在途请求回写旧账户数据
         let decoded = try JSONDecoder().decode(T.self, from: data)
-        if !DemoV5.on && !startToken.isEmpty && Config.token == startToken && MoloReviewCache.epoch == startEpoch {
+        if cacheResponse && !DemoV5.on && !startToken.isEmpty && Config.token == startToken && MoloReviewCache.epoch == startEpoch {
             if isReviewCachePath(path) {
                 MoloReviewCache.save(path, data: data)
             } else if !path.hasPrefix("/v1/molo/marks?") {
@@ -1388,15 +1404,50 @@ final class MoloMarkQueue: ObservableObject {
 @MainActor
 final class MoloPersonaStore: ObservableObject {
     static let shared = MoloPersonaStore()
-    @Published var personas: [MoloSpeakerPersona] = MoloAPI.cached("/v1/molo/speakers", as: MoloSpeakersResp.self)?.personas ?? []
+    private static let path = "/v1/molo/speakers"
+    @Published private(set) var personas = MoloAPI.cached(path, as: MoloSpeakersResp.self)?.personas ?? []
+    @Published private(set) var supportsAliases = false
+    @Published private(set) var session = UUID()
+    private var requestID = UUID()
+
+    // 切换演示或换绑时立即丢弃旧画像。换绑回调发生在旧磁盘缓存清理之前。
+    func reset() {
+        session = UUID()
+        requestID = UUID()
+        let demo = DemoV5.on ? MoloAPI.cached(Self.path, as: MoloSpeakersResp.self) : nil
+        supportsAliases = demo?.supports_aliases == true
+        personas = demo?.personas ?? []
+    }
 
     func refresh() async {
-        if let r = try? await MoloAPI.get("/v1/molo/speakers", as: MoloSpeakersResp.self, timeout: 10),
-           let list = r.personas {
-            personas = list
-        } else if !DemoV5.on {
-            personas = MoloAPI.cached("/v1/molo/speakers", as: MoloSpeakersResp.self)?.personas ?? []
+        let id = UUID(), epoch = MoloReviewCache.epoch, demo = DemoV5.on
+        let token = Config.token
+        requestID = id
+        let response = try? await MoloAPI.get(Self.path, as: MoloSpeakersResp.self, timeout: 10, cacheResponse: false)
+        guard id == requestID, epoch == MoloReviewCache.epoch, demo == DemoV5.on, token == Config.token else { return }
+        // 仅最新一次刷新可以同时替换界面和离线副本。
+        if !demo, !token.isEmpty, let response, let data = try? JSONEncoder().encode(response) {
+            MoloReviewCache.save(Self.path, data: data)
         }
+        supportsAliases = response?.supports_aliases == true
+        let result = response ?? MoloAPI.cached(Self.path, as: MoloSpeakersResp.self)
+        personas = result?.personas ?? []
+    }
+
+    func submit(_ action: String, json: [String: Any], session expected: UUID) async throws -> MoloSimpleResp {
+        guard session == expected else { throw CancellationError() }
+        let path = Self.path + action
+        // 演示操作只在当前主线程会话内处理，绝不跨异步等待发送给真实 Mac。
+        if DemoV5.on {
+            guard let data = DemoV5.response(path, method: "POST", json: json) else {
+                throw Server.Failure(errorDescription: "演示模式暂不支持此操作")
+            }
+            return try JSONDecoder().decode(MoloSimpleResp.self, from: data)
+        }
+        let response = try await MoloAPI.post(path, json: json, as: MoloSimpleResp.self,
+                                              allowDemo: false, markEpoch: MoloReviewCache.epoch)
+        guard session == expected else { throw CancellationError() }
+        return response
     }
 
     func displayName(for speakerId: String?) -> String? {

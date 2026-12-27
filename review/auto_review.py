@@ -814,7 +814,7 @@ def evaluate_and_run(
                     if len(filtered_u) != len(cov):
                         continue
                     personas = store.list_speaker_personas()
-                    sp_map = {str(p["speaker_id"]): str(p["display_name"]) for p in personas if p.get("display_name")}
+                    sp_map = molo_llm.speaker_labels(personas)
                     for u in filtered_u:
                         if u.get("who") in sp_map:
                             u["who_name"] = sp_map[u["who"]]

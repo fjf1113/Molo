@@ -625,15 +625,45 @@ struct MoloPersonasView: View {
     @ObservedObject private var store = MoloPersonaStore.shared
     @State private var editingSpeakerId: String? = nil
     @State private var name: String = ""
+    @State private var aliasText = ""
+    @State private var originalAliases: [String] = []
     @State private var relation: String = "partner"
     @State private var note: String = ""
     @State private var saving = false
     @State private var toast: String?
 
+    private var aliases: [String] { MoloSpeakerPersona.parseAliases(aliasText, primary: name) }
+
+    private var sharedNames: [String] {
+        let otherNames = store.otherPersonas.filter { $0.speaker_id != editingSpeakerId }
+            .flatMap { [$0.display_name] + $0.aliases }
+        let taken = Set(otherNames.map(MoloSpeakerPersona.nameKey))
+        return ([name] + aliases).filter { taken.contains(MoloSpeakerPersona.nameKey($0)) }
+    }
+
+    private func resetForm() {
+        editingSpeakerId = nil
+        name = ""
+        aliasText = ""
+        originalAliases = []
+        relation = "partner"
+        note = ""
+    }
+
     var body: some View {
         List {
             Section(editingSpeakerId == nil ? "新增人物画像" : "更新人物画像（点击取消返回新增）") {
-                TextField("称呼（如：苏晚、周明、林航）", text: $name)
+                TextField("主要称呼（如：周明）", text: $name)
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("其他称呼（选填）", text: $aliasText, axis: .vertical)
+                        .lineLimit(1...4).autocorrectionDisabled()
+                    Text("用顿号或逗号分隔，例如「周工、明哥」。共用同一份声纹。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !sharedNames.isEmpty {
+                        Text("「\(sharedNames.joined(separator: "、"))」也用于其他人。可保留重名，复盘时会结合语境判断。")
+                            .font(.caption).foregroundStyle(V5.amber)
+                    }
+                }
                 Picker("关系", selection: $relation) {
                     ForEach(MoloMeta.speakerRelations, id: \.0) { item in
                         Text(item.1).tag(item.0)
@@ -647,11 +677,11 @@ struct MoloPersonasView: View {
                     if editingSpeakerId != nil {
                         Spacer()
                         Button("取消编辑") {
-                            editingSpeakerId = nil; name = ""; relation = "partner"; note = ""
+                            resetForm()
                         }.foregroundStyle(.secondary)
                     }
-                }
-            }
+                }.buttonStyle(.borderless)
+            }.disabled(saving)
             if let t = toast {
                 Section { Text(t).font(.footnote).foregroundStyle(V5.accent) }
             }
@@ -664,7 +694,10 @@ struct MoloPersonasView: View {
                     Button {
                         if p.speaker_id != "me" {
                             editingSpeakerId = p.speaker_id
+                            toast = nil
                             name = p.display_name
+                            originalAliases = p.aliases
+                            aliasText = p.aliases.joined(separator: "、")
                             relation = p.relation
                             note = p.persona_note ?? ""
                         }
@@ -684,6 +717,10 @@ struct MoloPersonasView: View {
                                     Text("待录声纹").font(.caption).foregroundStyle(V5.faint)
                                 }
                             }
+                            if !p.aliases.isEmpty {
+                                Text("别名 · \(p.aliases.joined(separator: "、"))")
+                                    .font(.subheadline).foregroundStyle(V5.sub)
+                            }
                             if let n = p.persona_note, !n.isEmpty {
                                 Text(n).font(.footnote).foregroundStyle(.secondary)
                             }
@@ -697,10 +734,11 @@ struct MoloPersonasView: View {
                         }
                     }
                 }
-            }
+            }.disabled(saving)
         }
         .navigationTitle("人物画像与声纹")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: store.session) { _, _ in resetForm(); toast = nil }
         .refreshable { await store.refresh() }
         .task { await store.refresh() }
     }
@@ -708,6 +746,13 @@ struct MoloPersonasView: View {
     private func savePersona() {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let names = aliases
+        guard names.count <= 12 && ([trimmed] + names).allSatisfy({ $0.unicodeScalars.count <= 40 }) else {
+            toast = "最多可填 12 个别名，每个称呼不超过 40 个字符。"
+            return
+        }
+        let changed = names != originalAliases
+        let session = store.session
         saving = true
         let targetId = editingSpeakerId
         Task {
@@ -719,23 +764,38 @@ struct MoloPersonasView: View {
                     "persona_note": note.trimmingCharacters(in: .whitespacesAndNewlines),
                 ]
                 if let sid = targetId, !sid.isEmpty { body["speaker_id"] = sid }
-                _ = try await MoloAPI.post("/v1/molo/speakers", json: body, as: MoloSimpleResp.self)
-                editingSpeakerId = nil; name = ""; note = ""
+                if changed {
+                    if !store.supportsAliases { await store.refresh() }
+                    guard store.session == session else { return }
+                    guard store.supportsAliases else {
+                        toast = "保存别名需要连接已更新到 v1.2.9 或更高版本的 Mac。"
+                        return
+                    }
+                    body["aliases"] = names
+                }
+                _ = try await store.submit("", json: body, session: session)
+                resetForm()
                 toast = "已保存「\(trimmed)」画像，可在「今日」原话中点击「别人」录入声纹。"
                 await store.refresh()
             } catch {
+                guard store.session == session else { return }
                 toast = "保存失败：\(error.localizedDescription)"
             }
         }
     }
 
     private func deletePersona(_ sid: String) {
+        let session = store.session
+        saving = true
         Task {
+            defer { saving = false }
             do {
-                _ = try await MoloAPI.post("/v1/molo/speakers/delete", json: ["speaker_id": sid], as: MoloSimpleResp.self)
+                _ = try await store.submit("/delete", json: ["speaker_id": sid], session: session)
+                if editingSpeakerId == sid { resetForm() }
                 toast = "已删除人物与声纹"
                 await store.refresh()
             } catch {
+                guard store.session == session else { return }
                 toast = "删除失败：\(error.localizedDescription)"
             }
         }
@@ -772,6 +832,9 @@ struct MoloSpeakerClaimSheet: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(p.display_name).foregroundStyle(.primary).fontWeight(.semibold)
+                                    if !p.aliases.isEmpty {
+                                        Text(p.aliases.joined(separator: "、")).font(.caption).foregroundStyle(.secondary)
+                                    }
                                     Text(MoloMeta.relationLabel(p.relation)).font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
@@ -787,6 +850,7 @@ struct MoloSpeakerClaimSheet: View {
                     Section { Text(msg).font(.footnote).foregroundStyle(.orange) }
                 }
             }
+            .onChange(of: store.session) { _, _ in dismiss() }
             .navigationTitle("这是谁说的？")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -797,25 +861,28 @@ struct MoloSpeakerClaimSheet: View {
     }
 
     private func enroll(_ p: MoloSpeakerPersona) {
+        let session = store.session
         busy = true
         message = nil
         Task {
             defer { busy = false }
             do {
-                let r = try await MoloAPI.post("/v1/molo/speakers/enroll", json: [
+                let r = try await store.submit("/enroll", json: [
                     "speaker_id": p.speaker_id,
                     "ids": [lineId],
                     "display_name": p.display_name,
                     "relation": p.relation,
                     "persona_note": p.persona_note ?? "",
-                ], as: MoloSimpleResp.self)
+                ], session: session)
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 message = "已录入「\(p.display_name)」声纹（累计 \(String(format: "%.1f", r.seconds ?? 0))s），正在重标近 7 天对话！"
                 await store.refresh()
+                guard store.session == session else { return }
                 onEnrolled(p.speaker_id)
                 try? await Task.sleep(nanoseconds: 900_000_000)
                 dismiss()
             } catch {
+                guard store.session == session else { return }
                 message = "录入失败：\(error.localizedDescription)（单句需 ≥2 秒清晰原声）"
             }
         }

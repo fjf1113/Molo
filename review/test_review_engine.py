@@ -1594,7 +1594,7 @@ class Phase1CTests(unittest.TestCase):
             )
             store.upsert_speaker_persona(
                 speaker_id="boss_zhou", display_name="周明", relation="exec_boss",
-                persona_note="看重结论先行与数据资产估值", voice_enrolled=True,
+                persona_note="看重结论先行与数据资产估值", voice_enrolled=True, aliases=["周总", "明哥"],
             )
 
             seen_prompts = []
@@ -1654,6 +1654,8 @@ class Phase1CTests(unittest.TestCase):
             self.assertIn("Q4 硬件续航方案评审", seen_prompts[0])
             self.assertIn("周明", seen_prompts[0])
             self.assertIn("看重结论先行", seen_prompts[0])
+            self.assertIn("别名 周总、明哥", seen_prompts[0])
+            self.assertIn("周总我们先看结论", seen_prompts[0])
             self.assertNotIn("搞笑短视频背景台词不应进复盘", seen_prompts[0])
 
             # 2. Playbook full CRUD: edit + delete on active work card

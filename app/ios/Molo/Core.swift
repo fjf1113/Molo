@@ -368,6 +368,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var daySession = UUID()
 
     private func resetDaySession() {
+        MoloPersonaStore.shared.reset()
         refreshID = UUID()
         daySession = UUID()
         day = nil
@@ -382,7 +383,14 @@ final class AppModel: ObservableObject {
     /// 0.20：Bark 推送 molo://review/YYYY-MM-DD 直达总结页并定位日期
     @Published var openReviewDate: String?
     /// 时间轴显示编好的演示数据（录屏、截图用）。只在内存里，重开 App 就回到真数据；吊坠照常录、照常传。
-    @Published var demoDay = Config.demo { didSet { DemoV5.on = demoDay; resetDaySession() } }
+    @Published var demoDay = Config.demo {
+        didSet {
+            guard oldValue != demoDay else { return }
+            DemoV5.on = demoDay
+            resetDaySession()
+            if !demoDay { Task { await MoloPersonaStore.shared.refresh() } }
+        }
+    }
 
     init() {
         store = ChunkStore()

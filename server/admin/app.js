@@ -1893,6 +1893,9 @@
       const personas = speakersData.personas || [];
       const ed = reviewEditingSpeaker;
       const nameInp = h('input', { class: 'molo-inp', value: ed ? (ed.display_name || '') : '', placeholder: '称呼（如：苏晚、周明、林航）' });
+      const initialAliases = (ed?.aliases || []).join('、');
+      const aliasInp = h('input', { class: 'molo-inp', value: initialAliases, placeholder: '其他称呼，用顿号或逗号分隔，例如周工、明哥' });
+      const aliasError = h('div', { class: 'err', role: 'alert' });
       const idInp = h('input', { class: 'molo-inp', value: ed ? (ed.speaker_id || '') : '', disabled: !!ed, placeholder: '英文ID（选填，如 partner / boss_zhou）' });
       const relSel = h('select', { class: 'molo-inp' }, SPEAKER_RELS.map(([k, l]) => h('option', { value: k, selected: ed ? ed.relation === k : false }, l)));
       const noteInp = h('textarea', { class: 'molo-inp', rows: 2, placeholder: '人物画像：性格特点、沟通偏好、关系背景（如：看重结论先行与数据价值 / 下班累了先共情别讲道理）' }, ed ? (ed.persona_note || '') : '');
@@ -1907,6 +1910,9 @@
             body: {
               speaker_id: ed ? ed.speaker_id : idInp.value.trim(),
               display_name: nameInp.value.trim(),
+              ...(aliasInp.value !== initialAliases ? {
+                aliases: aliasInp.value.split(/[、，,；;]/).map(x => x.trim()).filter(Boolean),
+              } : {}),
               relation: relSel.value,
               persona_note: noteInp.value.trim(),
             },
@@ -1914,17 +1920,23 @@
           reviewEditingSpeaker = null;
           window.__moloPersonasLoaded = false;
           reviewToast = `已保存「${nameInp.value.trim()}」的人物画像，复盘时将自动带入参考！`;
-        } catch (e) { reviewToast = '保存失败：' + e.message; }
+        } catch (e) {
+          aliasError.textContent = '保存失败：' + e.message;
+          addBtn.disabled = false;
+          return;
+        }
         reviewsView(reviewSelectedDate);
       };
       return h('div', {},
         h('div', { class: 'card molo-stage' },
           h('h3', {}, ed ? `正在编辑人物：${ed.display_name}` : '新增 / 更新关键人物画像'),
           h('div', { class: 'molo-form-grid' },
-            h('label', {}, '称呼', nameInp),
+            h('label', {}, '主要称呼', nameInp),
             h('label', {}, '关系', relSel),
             h('label', {}, 'ID（选填）', idInp)),
+          h('div', { class: 'molo-form-row' }, h('label', {}, '其他称呼（选填，最多 12 个）', aliasInp)),
           h('div', { class: 'molo-form-row' }, noteInp),
+          aliasError,
           h('div', { class: 'molo-btn-row' }, addBtn, cancelEditBtn)),
         h('div', { class: 'card molo-stage' },
           h('h3', {}, `已配置的人物与声纹库（${personas.length}）`),
@@ -1948,6 +1960,7 @@
                       h('span', { class: 'molo-pill ' + (p.voice_enrolled ? 'good' : '') }, p.voice_enrolled ? `声纹已录 (${Number(p.voice_seconds || 0).toFixed(1)}s)` : '仅画像（待录声纹）'),
                       h('span', { class: 'muted' }, `${SPEAKER_REL_MAP[p.relation] || p.relation} · id: ${p.speaker_id}`)),
                     h('div', { class: 'molo-todo-title' }, p.display_name),
+                    p.aliases?.length ? h('div', { class: 'muted' }, '别名 · ' + p.aliases.join('、')) : null,
                     p.persona_note ? h('div', { class: 'muted molo-quote' }, p.persona_note) : null),
                   h('div', { class: 'molo-todo-acts' }, editBtn, delBtn));
               }))
