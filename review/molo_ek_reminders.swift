@@ -133,7 +133,7 @@ func attachReminderAlarms(_ rem: EKReminder, dueDate: Date?, earlyOffsetMin: Int
 
 let args = CommandLine.arguments
 if args.count < 2 {
-    fail("usage: molo_ek_reminders <probe|create|revoke|reschedule> ...")
+    fail("usage: molo_ek_reminders <probe|lookup|create|revoke|reschedule> ...")
 }
 
 let cmd = args[1]
@@ -146,6 +146,16 @@ switch cmd {
 case "probe":
     let names = store.calendars(for: .reminder).map { "\($0.source.title)/\($0.title)" }
     print("OK:\(names.joined(separator: ","))")
+
+// A phone receipt is evidence of an existing operation. Never create a list or a reminder here.
+case "lookup":
+    guard args.count == 6 else { fail("lookup_bad_args") }
+    guard let cal = findOrCreateCalendar(store, listName: args[2], acctId: args[4], acctName: args[5],
+                                         createIfMissing: false) else { fail("calendar_not_found") }
+    let hits = fetchAllReminders(store, in: cal).filter { ($0.notes ?? "").contains(args[3]) }
+    if hits.count > 1 { print("DUPLICATE") }
+    else if let item = hits.first { print("FOUND:\(item.calendarItemIdentifier)") }
+    else { print("MISSING") }
 
 case "create":
     guard args.count >= 13 else { fail("create_bad_args") }
@@ -219,6 +229,26 @@ case "revoke":
         if target.isCompleted {
             print("CONFLICT_EDITED:completed")
             exit(0)
+        }
+        if args.count >= 12 {
+            let expectedNotes = args[10]
+            guard (expectedNotes.isEmpty || expectedNotes == target.notes),
+                  !target.hasRecurrenceRules, target.priority == 0,
+                  target.url == nil, (target.location ?? "").isEmpty else {
+                print("CONFLICT_EDITED:details")
+                exit(0)
+            }
+            if let early = Int(args[11]) {
+                let alarms = target.alarms ?? []
+                let due = target.dueDateComponents?.date
+                let hasDue = alarms.contains { ($0.absoluteDate != nil && $0.absoluteDate == due) ||
+                    ($0.absoluteDate == nil && $0.relativeOffset == 0) }
+                let hasEarly = alarms.contains { $0.absoluteDate == nil && $0.relativeOffset == -Double(early * 60) }
+                if !hasDue || alarms.count != (early > 0 ? 2 : 1) || (early > 0 && !hasEarly) {
+                    print("CONFLICT_EDITED:alarms")
+                    exit(0)
+                }
+            }
         }
         let curTitle = target.title ?? ""
         let curDue = formatDue(target.dueDateComponents)

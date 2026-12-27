@@ -80,6 +80,9 @@ struct MoloStageRun: Codable {
 }
 
 struct MoloTodoItem: Codable, Identifiable {
+    let phone_plan: PhoneReminderPlan?
+    let op_token: String?
+    let pending_op: String?
     let todo_id: String
     let date: String?
     let category: String?
@@ -683,6 +686,7 @@ enum MoloAPI {
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, resp) = try await URLSession.shared.data(for: r)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 409, T.self == PhoneReply.self { throw PhoneReceiptConflict() }
         guard (200...299).contains(code) else {
             let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             let msg = o?["error"] as? String ?? "请求失败（\(code)）"

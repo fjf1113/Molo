@@ -278,6 +278,14 @@ cp review/config.example.json ~/.molo/review/config.json
 swiftc -O review/molo_ek_reminders.swift -o ~/.molo/bin/molo_ek_reminders
 ```
 
+#### 从旧版升级手机提醒事项（v1.3.1）
+
+部署时要一并更新 Mac 服务、上面的 `molo_ek_reminders` 工具和 iPhone App。旧工具没有只读的 `lookup` 命令，回执会停在待核对状态。两端使用同一 iCloud 账号，确认手机的苹果提醒事项已同步可写的 Molo 列表。先联网打开一次新版复盘，缓存候选的唯一标识、日期、时区和提前提醒时间。旧缓存要刷新后才支持离线操作。
+
+在「总结 → 每日 → 待办」点「加入提醒」。首次操作需要授权。手机保存成功即生效，Mac 关机不影响已保存的提醒。重连后手机只补传操作回执，Mac 定时复盘任务按备注标识查找本机记录。iCloud 延迟时保持待核对，保留备注中的 `[molo:…]`。手动改过、已完成或存在相同标识的多条提醒需要人工核对。两端互不可见时，避免在网页和手机同时加入同一条待办。
+
+本地回归可运行 `app/ios/Tests/run-reminders.sh` 和 `PYTHONPATH=review:server .venv/bin/python -m unittest test_phone_reminders`。两者都使用模拟数据，不操作真实提醒事项。
+
 ### 2. 启动服务与手机扫码配对
 
 ```bash

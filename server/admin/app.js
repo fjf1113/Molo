@@ -1596,9 +1596,12 @@
 
     const renderTodosCard = todos => {
       const arr = todos || [];
-      if (!arr.length) return h('div', { class: 'card molo-stage' }, h('h3', {}, '次日 07:30 提醒与候选待办'), h('p', { class: 'muted' }, '今日暂无提取到的待办事项'));
+      if (!arr.length) return h('div', { class: 'card molo-stage' }, h('h3', {}, '次日提醒与候选待办'), h('p', { class: 'muted' }, '今日暂无提取到的待办事项'));
       const statusLabel = {
-        synced: '已入 07:30 提醒',
+        synced: '已加入提醒',
+        phone_added: '手机已加入 · 等待 iCloud',
+        phone_revoked: '手机已撤销 · 等待 iCloud',
+        phone_conflict: '请核对苹果提醒事项',
         candidate: '待确认候选',
         syncing: '同步中',
         revoked: '已撤销',
@@ -1611,11 +1614,11 @@
         needs_recheck_source_changed: '来源原话已变化，请核对',
       };
       return h('div', { class: 'card molo-stage' },
-        h('h3', {}, `次日 07:30 提醒与候选待办（共 ${arr.length} 条）`),
+        h('h3', {}, `次日提醒与候选待办（共 ${arr.length} 条）`),
         ...arr.map(td => {
           const actions = [];
           if (td.status === 'candidate' || td.status === 'revoked' || td.status === 'failed') {
-            const b = h('button', { class: 'btn molo-act' }, '加入 07:30 提醒');
+            const b = h('button', { class: 'btn molo-act' }, '加入提醒');
             b.onclick = () => doTodoAction(td, 'promote', b);
             actions.push(b);
           } else if (td.status === 'synced' || td.status === 'needs_recheck_source_changed') {
@@ -1623,7 +1626,7 @@
             b.onclick = () => doTodoAction(td, 'revoke', b);
             actions.push(b);
           }
-          const bad = td.status.startsWith('conflict_') || td.status === 'needs_recheck_source_changed' || td.status === 'failed';
+          const bad = td.status === 'phone_conflict' || td.status.startsWith('conflict_') || td.status === 'needs_recheck_source_changed' || td.status === 'failed';
           return h('div', { class: 'molo-todo' + (bad ? ' conflict' : '') },
             h('div', { class: 'molo-todo-main' },
               h('div', { class: 'molo-todo-top' },

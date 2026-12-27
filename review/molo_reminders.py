@@ -496,6 +496,8 @@ def apple_revoke_reminder(
     expected_due: str,
     cfg: dict[str, Any],
     force_manual: bool = False,
+    expected_notes: str = "",
+    expected_early: Optional[int] = None,
     exec_fn: Optional[Callable[[list[str], int], tuple[int, str, str]]] = None,
 ) -> dict[str, Any]:
     """Exact ID-only revocation with duplicate-tag check AND user-edit protection (P0-05, P0-09)."""
@@ -529,6 +531,7 @@ def apple_revoke_reminder(
         "    if (count of foundList) is 0 then return \"NOT_FOUND\"\n"
         "    if (count of foundList) > 1 then return \"CONFLICT_DUP_ID\"\n"
         "    set r to item 1 of foundList\n"
+        "    if completed of r then return \"CONFLICT_EDITED:completed\"\n"
         "    set rBody to (body of r) as text\n"
         "    if rBody does not contain tagStr then return \"CONFLICT_TAG\"\n"
         "    set curTitle to (name of r) as text\n"
@@ -562,6 +565,7 @@ def apple_revoke_reminder(
             ek_bin, "revoke",
             list_name, apple_reminder_id, tag, expected_title, expected_due,
             "1" if force_manual else "0", acct_id, acct_name,
+            expected_notes, str(expected_early) if expected_early is not None else "",
         ]
     else:
         argv = [
@@ -914,6 +918,130 @@ def _bump_daily_outbox_in_tx(store: MoloStateStore, conn: Any, date_str: str) ->
         store.bump_outbox_in_tx(conn, f"mirror:{rel}", "mirror", date_str=date_str, rel_path=rel)
 
 
+def reminder_notes(row: dict[str, Any]) -> str:
+    return f"来源原话（{row['date']} / {row['category']}）：{row['source_quote']}\n[molo:{row['dedup_key']}]"
+
+
+def phone_plan(row: dict[str, Any], cfg: dict[str, Any], rescheduled: bool = False) -> Optional[dict[str, Any]]:
+    """Freeze the Mac's calendar/holiday rules when caching a daily review."""
+    status = row["status"]
+    if (row.get("created_by") != "molo" or row.get("pending_op")
+            or status not in ("candidate", "revoked", "failed", "synced")
+            or not re.fullmatch(r"[0-9a-f]{16}", row.get("dedup_key") or "")):
+        return None
+    rc = cfg.get("reminders") or {}
+    # A Mac-only account identifier is not a portable iPhone account selector.
+    if str(rc.get("account_id") or "").strip() and not str(rc.get("account_name") or "").strip():
+        return None
+    if not rc.get("use_eventkit", True):
+        return None
+    try:
+        day = dt.date.fromisoformat(row["due_date"])
+    except (ValueError, TypeError):
+        return None
+    sched = resolve_reminder_schedule(cfg, day)
+    if not sched["enabled"] and status != "synced":
+        return None
+    time = row["due_time"] if rescheduled else sched["apple_due_time"]
+    due = f"{day} {time}"
+    if status == "synced":
+        due = row.get("last_synced_due") or f"{day} {row['due_time']}"
+    early = sched["early_offset_min"] if due.endswith(" " + sched["apple_due_time"]) else 0
+    if status == "synced" and row.get("last_synced_early_minutes") is not None:
+        early = row["last_synced_early_minutes"]
+    return {
+        "key": row["dedup_key"], "list": rc.get("list_name") or "Molo",
+        "account": str(rc.get("account_name") or "").strip(),
+        "due": due, "zone_minutes": round(float(cfg.get("timezone_offset_hours", 8)) * 60),
+        "early_minutes": early,
+        "notes": reminder_notes(row),
+    }
+
+
+def receive_phone_receipt(store: MoloStateStore, data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Record an already committed EventKit action. Never enqueue create/revoke."""
+    tid, op, token = data["todo_id"], data["action"], data["idempotency_key"]
+    due, key, previous = data.get("due"), data.get("dedup_key"), data.get("previous", "")
+    early = data.get("early_minutes", 0)
+    if type(early) is not int or not 0 <= early <= 1440:
+        return 400, {"error": "invalid_alarm"}
+    if (op not in ("phone_added", "phone_revoked") or not isinstance(due, str)
+            or not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{16}", key)
+            or not isinstance(previous, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{0,80}", previous)):
+        return 400, {"error": "invalid_receipt"}
+    try:
+        parsed = dt.datetime.strptime(due, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return 400, {"error": "invalid_due"}
+    if parsed.strftime("%Y-%m-%d %H:%M") != due:
+        return 400, {"error": "invalid_due"}
+    with store.write_tx() as conn:
+        row = conn.execute("select * from todos where todo_id=?", (tid,)).fetchone()
+        if not row or row["created_by"] != "molo" or key != row["dedup_key"] or due[:10] != row["due_date"]:
+            return 409, {"error": "提醒与复盘不匹配，请核对原生提醒事项"}
+        # Keep the receipt identity through reconciliation. A late ACK cannot replay the OS action.
+        receipt = f"{op}:{token}"
+        if row["op_token"] == receipt and row["last_synced_due"] == due:
+            return 200, {"ok": True, "version": row["version"], "status": row["status"]}
+        version = data["version"]
+        candidate = row["status"] in ("candidate", "revoked", "failed")
+        allowed = (row["version"] == version and not row["pending_op"] and
+                   (candidate if op == "phone_added" else row["status"] == "synced" or (candidate and bool(previous))))
+        # Removed on phone before the add receipt was acknowledged, including a lost HTTP response.
+        if (op == "phone_revoked" and previous and row["op_token"] == "phone_added:" + previous
+                and row["status"] in ("phone_added", "synced") and row["version"] in (version + 1, version + 2)
+                and row["last_synced_due"] == due):
+            allowed = True
+        if not allowed:
+            return 409, {"error": "待办已变更，请核对原生提醒事项"}
+        conn.execute(
+            "update todos set status=?,pending_op=?,op_token=?,manual_locked=1,api_op_token='',"
+            "last_synced_due=?,last_synced_early_minutes=?,last_synced_title=title,due_time=?,apple_reminder_id=null,"
+            "conflict_reason=null,version=version+1,updated_ms=? where todo_id=?",
+            (op, op, receipt, due, early, due[11:], now_ms(), tid))
+        _bump_daily_outbox_in_tx(store, conn, row["date"])
+        return 200, {"ok": True, "version": row["version"] + 1, "status": op}
+
+
+def reconcile_phone(store, row, cfg, exec_fn=None):
+    """Only query the Mac's own EventKit ID. Absence after an add is not permission to create."""
+    rc = cfg.get("reminders") or {}
+    tool = _eventkit_bin_path(cfg) if exec_fn is None else "mock"
+    if not tool:
+        return None
+    argv = [tool, "lookup", str(rc.get("list_name") or "Molo"), f"[molo:{row['dedup_key']}]",
+            str(rc.get("account_id") or ""), str(rc.get("account_name") or "")]
+    try:
+        if exec_fn:
+            code, out, _ = exec_fn(argv, 30)
+        else:
+            result = subprocess.run(argv, text=True, capture_output=True, timeout=30)
+            code, out = result.returncode, result.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if code:
+        return None
+    output = out.strip()
+    apple_id, reason = None, None
+    if output == "DUPLICATE":
+        status, reason = "phone_conflict", "发现多条相同标识的提醒，请在苹果提醒事项中核对"
+    elif row["pending_op"] == "phone_added" and output.startswith("FOUND:") and output[6:]:
+        status, apple_id = "synced", output[6:]
+    elif row["pending_op"] == "phone_revoked" and output == "MISSING":
+        status = "revoked"
+    else:
+        return None
+    with store.write_tx() as conn:
+        updated = conn.execute(
+            "update todos set status=?,pending_op=null,apple_reminder_id=?,conflict_reason=?,"
+            "version=version+1,updated_ms=? where todo_id=? and version=? and pending_op=? and op_token=?",
+            (status, apple_id, reason, now_ms(), row["todo_id"], row["version"], row["pending_op"], row["op_token"]))
+        if updated.rowcount != 1:
+            return None
+        _bump_daily_outbox_in_tx(store, conn, row["date"])
+    return {"todo_id": row["todo_id"], "date": row["date"], "status": status}
+
+
 def sync_pending_apple_ops(
     store: MoloStateStore,
     cfg: dict[str, Any],
@@ -937,7 +1065,7 @@ def sync_pending_apple_ops(
         pending_ids = [
             (r["todo_id"], r["pending_op"])
             for r in conn.execute(
-                "select todo_id, pending_op from todos where pending_op in ('create', 'revoke', 'reschedule') order by updated_ms asc"
+                "select todo_id, pending_op from todos where pending_op in ('create', 'revoke', 'reschedule', 'phone_added', 'phone_revoked') order by updated_ms asc"
             ).fetchall()
         ]
 
@@ -952,6 +1080,12 @@ def sync_pending_apple_ops(
             continue
         row = dict(fresh_r)
         op = row.get("pending_op")
+        if op in ("phone_added", "phone_revoked"):
+            if not dry_run:
+                confirmed = reconcile_phone(store, row, cfg, exec_fn)
+                if confirmed:
+                    results.append(confirmed)
+            continue
         if op not in ("create", "revoke", "reschedule"):
             continue
         row_date = str(row.get("date") or "")
@@ -1053,7 +1187,7 @@ def sync_pending_apple_ops(
                     continue
                 cnt = int(
                     conn.execute(
-                        "select count(*) from todos where due_date=? and status in ('synced','syncing') and todo_id!=?",
+                        "select count(*) from todos where due_date=? and status in ('synced','syncing','phone_added') and todo_id!=?",
                         (eff_due_date, tid),
                     ).fetchone()[0]
                     or 0
@@ -1103,10 +1237,10 @@ def sync_pending_apple_ops(
             if res["status"] in ("created", "adopted"):
                 with store.write_tx() as conn:
                     cur = conn.execute(
-                        "update todos set status='synced', apple_reminder_id=?, last_synced_title=?, last_synced_due=?, "
+                        "update todos set status='synced', apple_reminder_id=?, last_synced_title=?, last_synced_due=?, last_synced_early_minutes=?, "
                         "pending_op=null, op_token=null, op_claimed_ms=0, conflict_reason=null, version=version+1, updated_ms=? "
                         "where todo_id=? and version=? and op_token=? and pending_op='create' and status='syncing'",
-                        (res["apple_reminder_id"], snap["title"], due_str, ts2, tid, claimed_ver, token),
+                        (res["apple_reminder_id"], snap["title"], due_str, early_min, ts2, tid, claimed_ver, token),
                     )
                     if (cur.rowcount or 0) != 1:
                         # P0-05 FIX: Log to apple_reconcile_log & NEVER clobber a newer worker's pending_op / op_token!
@@ -1193,7 +1327,9 @@ def sync_pending_apple_ops(
                     expected_title=str(snap.get("last_synced_title") or snap["title"]),
                     expected_due=str(snap.get("last_synced_due") or ""),
                     cfg=cfg,
-                    force_manual=bool(int(snap.get("manual_locked") or 0)),
+                    force_manual=False,  # manual_locked protects against AI edits, never overrides Apple edits.
+                    expected_notes=reminder_notes(snap),
+                    expected_early=snap.get("last_synced_early_minutes"),
                     exec_fn=exec_fn,
                 )
 
@@ -1330,11 +1466,11 @@ def sync_pending_apple_ops(
                 new_due_full = f"{new_d_str} {nhh:02d}:{nmm:02d}"
                 with store.write_tx() as conn:
                     cur = conn.execute(
-                        "update todos set status='synced', due_date=?, due_time=?, last_synced_due=?, "
+                        "update todos set status='synced', due_date=?, due_time=?, last_synced_due=?, last_synced_early_minutes=?, "
                         "reschedule_due_date=null, reschedule_due_time=null, pending_op=null, op_token=null, "
                         "op_claimed_ms=0, conflict_reason=null, version=version+1, updated_ms=? "
                         "where todo_id=? and version=? and op_token=? and pending_op='reschedule' and status='syncing'",
-                        (new_d_str, f"{nhh:02d}:{nmm:02d}", new_due_full, ts2, tid, claimed_ver, token),
+                        (new_d_str, f"{nhh:02d}:{nmm:02d}", new_due_full, early_min, ts2, tid, claimed_ver, token),
                     )
                     if (cur.rowcount or 0) != 1:
                         # P0-05 FIX: Log to apple_reconcile_log; NEVER clear a newer worker's op_token or pending_op!

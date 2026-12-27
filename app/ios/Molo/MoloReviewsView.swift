@@ -157,6 +157,7 @@ final class MoloReviewsVM: ObservableObject {
     }
 
     func loadDetail(for dateStr: String) async {
+        let epoch = MoloReviewCache.epoch
         let startedDemo = DemoV5.on
         selectedDate = dateStr
         let path = "/v1/molo/review?date=\(dateStr)"
@@ -179,16 +180,16 @@ final class MoloReviewsVM: ObservableObject {
             }
         }
         if let resp = try? await MoloAPI.get(path, as: MoloReviewDetailResp.self, timeout: 12) {
-            guard !Task.isCancelled && selectedDate == dateStr && DemoV5.on == startedDemo else { return }
+            guard epoch == MoloReviewCache.epoch && !Task.isCancelled && selectedDate == dateStr && DemoV5.on == startedDemo else { return }
             isOffline = false
             detail = resp
             dayMarks = resp.context_marks ?? []
             cachedDayCount = MoloReviewCache.cachedDailyDates().count
         } else {
-            guard !Task.isCancelled && selectedDate == dateStr && DemoV5.on == startedDemo else { return }
+            guard epoch == MoloReviewCache.epoch && !Task.isCancelled && selectedDate == dateStr && DemoV5.on == startedDemo else { return }
             if detail?.date != dateStr { detail = nil; dayMarks = [] }
             if let mk = try? await MoloAPI.get("/v1/molo/marks?date=\(dateStr)", as: MoloMarksResp.self, timeout: 8) {
-                guard !Task.isCancelled && selectedDate == dateStr && DemoV5.on == startedDemo else { return }
+                guard epoch == MoloReviewCache.epoch && !Task.isCancelled && selectedDate == dateStr && DemoV5.on == startedDemo else { return }
                 isOffline = false
                 dayMarks = mk.marks ?? []
             }
@@ -342,8 +343,20 @@ final class MoloReviewsVM: ObservableObject {
     }
 
     func todoAction(_ td: MoloTodoItem, action: String) async {
+        let phone = PhoneReminders.shared
+        if !DemoV5.on && (td.phone_plan != nil || phone.receipt(for: td) != nil) {
+            let epoch = MoloReviewCache.epoch
+            do {
+                let message = try await phone.perform(td, remove: action == "revoke")
+                guard epoch == MoloReviewCache.epoch, !DemoV5.on else { return }
+                toast = message
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            } catch is CancellationError { return }
+            catch { toast = error.localizedDescription }
+            return
+        }
         guard DemoV5.on || ServerLink.shared.active != nil else {
-            toast = "当前处于离线模式，回家连 Wi-Fi 后再操作提醒事项"
+            toast = "此待办缺少离线提醒信息，请先连 Mac 更新复盘"
             return
         }
         let (ck, ik) = idemKey("todo", td.todo_id, action, td.version)
@@ -474,6 +487,7 @@ final class MoloReviewsVM: ObservableObject {
 struct MoloReviewsView: View {
     @EnvironmentObject var app: AppModel
     @StateObject private var vm = MoloReviewsVM()
+    @ObservedObject private var phone = PhoneReminders.shared
     @ObservedObject private var markQ = MoloMarkQueue.shared
     @ObservedObject private var remPrefs = MoloReminderPrefsStore.shared
     @ObservedObject private var serverLink = ServerLink.shared
@@ -557,6 +571,9 @@ struct MoloReviewsView: View {
             topTab = 0; dailyType = 0
             Task { await vm.loadOverview(selectDate: d) }
         }
+        .onChange(of: phone.revision) { _, _ in
+            if !app.demoDay { Task { await vm.loadDetail(for: vm.selectedDate) } }
+        }
         .onChange(of: markQ.syncNonce) { _, _ in
             Task { await vm.loadDetail(for: vm.selectedDate) }
         }
@@ -567,7 +584,7 @@ struct MoloReviewsView: View {
                 if topTab == 1 { await vm.loadPeriodic(type: periodicType) }
             }
         }
-        .onChange(of: app.demoDay) { _, _ in
+        .onChange(of: app.daySession) { _, _ in
             let todayKey = MoloMeta.dateKey(Date())
             vm.resetForModeChange(selectDate: todayKey)
             Task {
@@ -1266,17 +1283,57 @@ struct MoloTodoRowView: View {
     let td: MoloTodoItem
     var onAction: (String) -> Void
 
+    @ObservedObject private var phone = PhoneReminders.shared
+
+    init(td: MoloTodoItem, onAction: @escaping (String) -> Void) {
+        self.td = td
+        self.onAction = onAction
+    }
+
+    private var receipt: PhoneReceipt? { phone.receipt(for: td) }
+    private var busy: Bool { phone.busy.contains(td.todo_id) }
+    private var label: String {
+        if busy { return "正在处理…" }
+        if let r = receipt {
+            switch r.phase {
+            case .prepared: return "操作待核对"
+            case .pending: return r.removed ? "已撤销 · 待同步" : "已加入 · 待同步"
+            case .confirmed: return r.removed ? "已撤销" : "已入提醒"
+            case .conflict: return "请核对苹果提醒事项"
+            }
+        }
+        switch td.status {
+        case "phone_added": return "已加入 · 待核对"
+        case "phone_revoked": return "已撤销 · 待核对"
+        case "phone_conflict", "conflict_manual_edit", "needs_recheck_source_changed": return "请核对提醒"
+        case "synced": return "已入提醒"
+        case "revoked": return "已撤销"
+        default: return td.pending_op != nil ? "Mac 处理中" : "待确认候选"
+        }
+    }
+
+    private var action: String? {
+        if let r = receipt {
+            if r.phase == .prepared { return r.removed ? "revoke" : "promote" }
+            if r.phase == .conflict || r.removed { return nil }
+            return "revoke"
+        }
+        guard td.pending_op == nil else { return nil }
+        if ["candidate", "revoked", "failed"].contains(td.status) { return "promote" }
+        return td.status == "synced" ? "revoke" : nil
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    let synced = td.status == "synced"
-                    Text(synced ? "已入提醒" : td.status == "revoked" ? "已撤销" : "待确认候选")
+                    let synced = label.hasPrefix("已入") || label.hasPrefix("已加入")
+                    Text(label)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(synced ? V5.green : V5.accent)
                         .padding(.horizontal, 7).padding(.vertical, 2)
                         .background(synced ? V5.greenSoft : V5.accentSoft, in: Capsule())
-                    Text("\(td.due_date ?? "") \(td.due_time ?? "07:30")")
+                    Text(receipt?.plan.due ?? td.phone_plan?.due ?? "\(td.due_date ?? "") \(td.due_time ?? "07:30")")
                         .font(.system(size: 11.5).monospacedDigit()).foregroundStyle(V5.sub)
                 }
                 Text(td.title).font(.system(size: 14.5, weight: .semibold)).foregroundStyle(V5.ink)
@@ -1288,18 +1345,14 @@ struct MoloTodoRowView: View {
                 }
             }
             Spacer(minLength: 6)
-            if td.status == "candidate" || td.status == "revoked" || td.status == "failed" {
-                Button("加入提醒") { onAction("promote") }
+            if let action {
+                let button = receipt?.phase == .prepared ? "重试" : (action == "promote" ? "加入提醒" : "撤销")
+                Button(button) { onAction(action) }
                     .font(.system(size: 12, weight: .semibold))
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(V5.accent, in: Capsule()).foregroundStyle(.white)
-                    .buttonStyle(.plain)
-            } else if td.status == "synced" || td.status == "needs_recheck_source_changed" {
-                Button("撤销") { onAction("revoke") }
-                    .font(.system(size: 12, weight: .semibold))
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(V5.cardSoft, in: Capsule()).foregroundStyle(V5.sub)
-                    .buttonStyle(.plain)
+                    .background(action == "promote" ? V5.accent : V5.cardSoft, in: Capsule())
+                    .foregroundStyle(action == "promote" ? Color.white : V5.sub)
+                    .buttonStyle(.plain).disabled(busy)
             }
         }
         .padding(.vertical, 4)

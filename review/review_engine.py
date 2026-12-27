@@ -2170,6 +2170,9 @@ def render_daily_markdown_v2(
     if todos:
         badge_map = {
             "synced": "已入提醒",
+            "phone_added": "手机已加入，待核对",
+            "phone_revoked": "手机已撤销，待核对",
+            "phone_conflict": "请核对苹果提醒事项",
             "candidate": "待确认候选",
             "revoked": "已撤销",
             "needs_recheck_source_changed": "来源变更请核对",
@@ -2542,6 +2545,8 @@ def load_review_for_api(
         dp = conn.execute("select * from day_plans where date=?", (date_str,)).fetchone()
         s_rows = conn.execute("select * from stage_runs where date=?", (date_str,)).fetchall()
         t_rows = conn.execute("select * from todos where date=? order by updated_ms asc", (date_str,)).fetchall()
+        moves = conn.execute("select target_todo_id,target_title_norm from todo_cancel_events "
+                             "where date=? and action='reschedule' and needs_manual_confirm=0", (date_str,)).fetchall()
         pb_rows = conn.execute("select * from playbook_cards where date=? order by created_ms desc", (date_str,)).fetchall()
 
     if dp is None and not s_rows:
@@ -2596,7 +2601,9 @@ def load_review_for_api(
         "schema_version": SCHEMA_VERSION,
         "day_plan": dict(dp) if dp else {"date": date_str, "cutoff_frozen": 0},
         "stages": stages,
-        "todos": [dict(r) for r in t_rows],
+        "todos": [dict(r, phone_plan=molo_reminders.phone_plan(dict(r), cfg, any(
+            m[0] == r["todo_id"] or (m[1] and m[1] == molo_reminders.normalize_text(r["title"])) for m in moves
+        ))) for r in t_rows],
         "playbook_cards": [dict(r) for r in pb_rows],
         "context_marks": store.list_context_marks(date_str),
         "speaker_personas": store.list_speaker_personas(),

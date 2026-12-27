@@ -427,6 +427,7 @@ final class AppModel: ObservableObject {
             context.flush()
             store.reportClientStatusNow()
             MoloMarkQueue.shared.flush()
+            Task { await PhoneReminders.shared.flush() }
             Task { await MoloPersonaStore.shared.refresh() }
         }
         DayArchive.shared.onMarkChange = { [weak self] id in
@@ -441,7 +442,10 @@ final class AppModel: ObservableObject {
             if let updated = filtered(self.day) { self.day = updated }
             if let updated = filtered(self.todayData) { self.todayData = updated }
         }
-        ServerLink.shared.onPairingChanged = { [weak self] in self?.resetDaySession() }
+        ServerLink.shared.onPairingChanged = { [weak self] in
+            PhoneReminders.shared.reload()
+            self?.resetDaySession()
+        }
         ServerLink.shared.start()
 
         let nc = NotificationCenter.default

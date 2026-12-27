@@ -374,7 +374,7 @@ def _sync_list_reviews(limit: int = 30) -> dict[str, Any]:
                 dates_map[d]["synced_todos"] += int(row["c"])
             elif st == "candidate":
                 dates_map[d]["candidate_todos"] += int(row["c"])
-            elif st.startswith("conflict_") or st == "needs_recheck_source_changed":
+            elif st.startswith("conflict_") or st in ("phone_conflict", "needs_recheck_source_changed"):
                 dates_map[d]["conflict_todos"] += int(row["c"])
 
         inbox_total = int(
@@ -693,6 +693,17 @@ async def handle_playbook_action(req: web.Request) -> web.Response:
     return web.json_response(body, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
 
+def _sync_phone_receipt(data):
+    molo_state, engine = _load_scripts()
+    cfg, state_dir, _ = _resolve_paths_and_cfg()
+    rc = cfg.get("reminders") or {}
+    account = str(rc.get("account_name") or "").strip()
+    if (data.get("account") != account or data.get("list") != (rc.get("list_name") or "Molo")
+            or (rc.get("account_id") and not account)):
+        return 409, {"error": "提醒列表或账户已变化，请核对"}
+    return engine.molo_reminders.receive_phone_receipt(molo_state.MoloStateStore(state_dir), data)
+
+
 async def handle_todo_action(req: web.Request) -> web.Response:
     try:
         o = await req.json()
@@ -707,7 +718,7 @@ async def handle_todo_action(req: web.Request) -> web.Response:
     raw_ver = o.get("version")
     if (
         not ID_RE.match(todo_id)
-        or action not in ("promote", "revoke")
+        or action not in ("promote", "revoke", "phone_added", "phone_revoked")
         or not IDEM_RE.match(idem_key)
         or isinstance(raw_ver, bool)
         or not isinstance(raw_ver, int)
@@ -715,7 +726,11 @@ async def handle_todo_action(req: web.Request) -> web.Response:
     ):
         return web.json_response({"error": "invalid_params"}, status=400)
 
-    status, body = await _run_bounded("write", _sync_todo_action, todo_id, action, raw_ver, idem_key, timeout_sec=45.0)
+    if action.startswith("phone_"):
+        data = dict(o, todo_id=todo_id, action=action, idempotency_key=idem_key)
+        status, body = await _run_bounded("write", _sync_phone_receipt, data, timeout_sec=10.0)
+    else:
+        status, body = await _run_bounded("write", _sync_todo_action, todo_id, action, raw_ver, idem_key, timeout_sec=45.0)
     return web.json_response(body, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
 

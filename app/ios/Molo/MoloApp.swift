@@ -38,6 +38,12 @@ struct RootView: View {
             SummaryV5View().tabItem { Label("总结", systemImage: "sparkles") }.tag(2)
             SettingsView().tabItem { Label("设置", systemImage: "gearshape") }.tag(3)
         }
+        .task(id: app.daySession) {
+            while !Task.isCancelled && !app.demoDay {
+                await PhoneReminders.shared.flush()
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+            }
+        }
         .onAppear {
             if !ProcessInfo.processInfo.arguments.contains("-shot") {      // 截图时不弹权限。一个接一个问：通知 → 健康（新加的几样）→ 日历
                 Task { await Notifier.shared.askAsync(); await app.context.askNew() }

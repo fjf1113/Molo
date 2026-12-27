@@ -29,8 +29,8 @@ targets:
       path: Molo/Info.plist
       properties:
         CFBundleDisplayName: Molo
-        CFBundleShortVersionString: "1.3.0"
-        CFBundleVersion: "130"
+        CFBundleShortVersionString: "1.3.1"
+        CFBundleVersion: "131"
         UILaunchScreen: {}
         CFBundleURLTypes:
           - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
@@ -41,6 +41,7 @@ targets:
         NSLocationAlwaysAndWhenInUseUsageDescription: 锁屏时也接着记路线，只传给你家里的电脑。
         NSHealthShareUsageDescription: 读取心率、睡眠、锻炼、环境噪音、手腕温度、日照和血氧，和当时说的话对上，只传给你家里的电脑。
         NSMotionUsageDescription: 记下你是在走路、驾乘（开车或坐车）还是骑车，用来把一天分成场景，只传给你家里的电脑。
+        NSRemindersFullAccessUsageDescription: 将你确认的待办写入苹果提醒事项，核对重复记录，并仅撤销未经修改的 Molo 提醒。
         NSCalendarsFullAccessUsageDescription: 读日历上的日程（连标题），会议、约会直接成一段，只传给你家里的电脑。
         NSBluetoothAlwaysUsageDescription: 用来连接吊坠，接收它发来的声音。
         NSLocalNetworkUsageDescription: 用来把声音传给家里的电脑。
