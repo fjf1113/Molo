@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import molo_dates
 from molo_state import MoloStateStore, now_ms
 
 OP_LEASE_MS = 90_000
@@ -85,7 +86,16 @@ def parse_closed_whitelist_command(
             rest = rest[len(tm):].strip()
             break
     if not matched_time:
-        return None
+        # Extend only the date/time slot; keep the closed trigger/action/object checks.
+        date = molo_dates.DAY.match(rest)
+        if not date:
+            return None
+        matched_time = date[0]
+        rest = rest[date.end():].strip()
+    clock = molo_dates.CLOCK.match(rest)
+    if clock:
+        matched_time += clock[0]
+        rest = rest[clock.end():].strip()
     matched_act = None
     for act in sorted(ACTION_SET, key=len, reverse=True):
         if rest.startswith(act):
@@ -122,8 +132,8 @@ TITLE_CONTRADICTION_RE = re.compile(r"(不要|别|不用|不必|改为|改成|�
 
 def build_deterministic_todo_title(actual_text: str, act_w: str, obj_w: str) -> str:
     """P0-04: Build deterministic canonical title strictly from verified closed-set (act_w, obj_w) + time cue."""
-    prefix = "明天" if any(t in (actual_text or "") for t in ("明天", "明早", "明日", "次日")) else ""
-    return f"{prefix}{act_w}{obj_w}"
+    # A relative day in the title goes stale when the reminder fires or moves.
+    return f"{act_w}{obj_w}"
 
 
 def evaluate_commitment_gate(
@@ -608,6 +618,8 @@ def apple_reschedule_reminder(
     new_hour: int,
     new_minute: int,
     cfg: dict[str, Any],
+    expected_notes: str = "",
+    expected_early: Optional[int] = None,
     early_offset_min: int = 0,
     exec_fn: Optional[Callable[[list[str], int], tuple[int, str, str]]] = None,
 ) -> dict[str, Any]:
@@ -683,9 +695,8 @@ def apple_reschedule_reminder(
             list_name, apple_reminder_id, tag, expected_title, expected_due,
             str(new_due_date.year), str(new_due_date.month), str(new_due_date.day),
             str(new_hour), str(new_minute), acct_id, acct_name,
+            str(early_min), expected_notes, str(expected_early) if expected_early is not None else "",
         ]
-        if early_min > 0:
-            argv.append(str(early_min))
     else:
         if early_min > 0 and exec_fn is None:
             return {"status": "error", "error": "eventkit_required_for_early_reminder"}
@@ -769,9 +780,9 @@ def _reverify_auto_create_against_ledger(
         all_events = [
             dict(r)
             for r in conn.execute(
-                "select * from todo_cancel_events where date=? and needs_manual_confirm=0 "
+                "select * from todo_cancel_events where (date=? or target_todo_id=?) and needs_manual_confirm=0 "
                 "order by coalesce(nullif(source_start_ms, 0), source_time_ms) asc, created_ms asc",
-                (date_str,),
+                (date_str, row["todo_id"]),
             ).fetchall()
         ]
 
@@ -800,7 +811,7 @@ def _reverify_auto_create_against_ledger(
             continue
         ev_tn = str(ce.get("target_title_norm") or "")
         ev_tid = str(ce.get("target_todo_id") or "")
-        if not ((ev_tid and ev_tid == row.get("todo_id")) or (ev_tn and ev_tn == norm_title)):
+        if not (ev_tid == row.get("todo_id") if ev_tid else ev_tn and ev_tn == norm_title):
             continue
         ev_act = str(ce.get("action") or "").strip().lower()
         if ev_act == "cancel":
@@ -942,11 +953,11 @@ def phone_plan(row: dict[str, Any], cfg: dict[str, Any], rescheduled: bool = Fal
     sched = resolve_reminder_schedule(cfg, day)
     if not sched["enabled"] and status != "synced":
         return None
-    time = row["due_time"] if rescheduled else sched["apple_due_time"]
+    time = row["due_time"] if rescheduled or row.get("due_kind") == "clock" else sched["apple_due_time"]
     due = f"{day} {time}"
     if status == "synced":
         due = row.get("last_synced_due") or f"{day} {row['due_time']}"
-    early = sched["early_offset_min"] if due.endswith(" " + sched["apple_due_time"]) else 0
+    early = sched["early_offset_min"] if row.get("due_kind") != "clock" and due.endswith(" " + sched["apple_due_time"]) else 0
     if status == "synced" and row.get("last_synced_early_minutes") is not None:
         early = row["last_synced_early_minutes"]
     return {
@@ -1156,7 +1167,7 @@ def sync_pending_apple_ops(
                     results.append({"todo_id": tid, "date": row_date, "status": "skipped_weekend_off"})
                     continue
 
-            if skip_past and due_dt <= now:
+            if (skip_past or row.get("due_kind")) and due_dt <= now:
                 with store.write_tx() as conn:
                     cur = conn.execute(
                         "update todos set status='skipped_past', pending_op=null, version=version+1, updated_ms=? "
@@ -1221,7 +1232,7 @@ def sync_pending_apple_ops(
             assert snap is not None
             sched = resolve_reminder_schedule(cfg, target_date=due_d)
             due_hhmm = f"{hh:02d}:{mm:02d}"
-            early_min = sched["early_offset_min"] if (sched["second_enabled"] and due_hhmm == sched["apple_due_time"]) else 0
+            early_min = sched["early_offset_min"] if (snap.get("due_kind") != "clock" and sched["second_enabled"] and due_hhmm == sched["apple_due_time"]) else 0
             due_str = f"{snap['due_date']} {due_hhmm}"
             body = f"来源原话（{snap.get('date', '')} / {snap.get('category', '')}）：{snap.get('source_quote', '')}"
             if dry_run:
@@ -1418,17 +1429,25 @@ def sync_pending_apple_ops(
                         _bump_daily_outbox_in_tx(store, conn, row_date)
                     results.append({"todo_id": tid, "date": row_date, "status": "skipped_invalid_reschedule"})
                     continue
+                if cur_r["status"] == "syncing" and int(cur_r["op_claimed_ms"] or 0) >= lease_cutoff:
+                    continue
                 try:
                     new_d = dt.date.fromisoformat(new_d_str)
                     nhh, nmm = (int(x) for x in new_t_str.split(":"))
-                except ValueError:
+                    valid = dt.datetime.combine(new_d, dt.time(nhh, nmm), tz) > now
+                except (ValueError, TypeError):
+                    valid = False
+                if not valid:
+                    # A crashed EventKit write may have committed. Never replay it or claim certainty.
+                    uncertain = cur_r["status"] == "syncing"
                     conn.execute(
-                        "update todos set pending_op=null, conflict_reason='invalid_reschedule_datetime', "
-                        "version=version+1, updated_ms=? where todo_id=? and version=? and status!='syncing'",
-                        (ts, tid, int(cur_r["version"])),
-                    )
-                    continue
-                if cur_r["status"] == "syncing" and int(cur_r["op_claimed_ms"] or 0) >= lease_cutoff:
+                        "update todos set status=?, pending_op=null, op_token=null, op_claimed_ms=0, "
+                        "reschedule_due_date=null, reschedule_due_time=null, reschedule_kind='', conflict_reason=?, "
+                        "version=version+1, updated_ms=? where todo_id=? and version=?",
+                        ("conflict_manual_edit" if uncertain else cur_r["status"],
+                         "改期结果不确定，请核对苹果提醒事项" if uncertain else "改期时间已过或无效，保留原提醒",
+                         ts, tid, int(cur_r["version"])))
+                    _bump_daily_outbox_in_tx(store, conn, row_date)
                     continue
                 prev_status = str(cur_r["status"])
                 cur = conn.execute(
@@ -1444,7 +1463,7 @@ def sync_pending_apple_ops(
             assert snap is not None and new_d is not None
             sched = resolve_reminder_schedule(cfg, target_date=new_d)
             new_hhmm = f"{nhh:02d}:{nmm:02d}"
-            early_min = sched["early_offset_min"] if (sched["second_enabled"] and new_hhmm == sched["apple_due_time"]) else 0
+            early_min = sched["early_offset_min"] if (snap.get("reschedule_kind") != "clock" and sched["second_enabled"] and new_hhmm == sched["apple_due_time"]) else 0
             if dry_run:
                 res = {"status": "rescheduled"}
             else:
@@ -1453,6 +1472,8 @@ def sync_pending_apple_ops(
                     dedup_key=snap["dedup_key"],
                     expected_title=str(snap.get("last_synced_title") or snap["title"]),
                     expected_due=str(snap.get("last_synced_due") or ""),
+                    expected_notes=reminder_notes(snap),
+                    expected_early=snap.get("last_synced_early_minutes"),
                     new_due_date=new_d,
                     new_hour=nhh,
                     new_minute=nmm,
@@ -1467,7 +1488,7 @@ def sync_pending_apple_ops(
                 with store.write_tx() as conn:
                     cur = conn.execute(
                         "update todos set status='synced', due_date=?, due_time=?, last_synced_due=?, last_synced_early_minutes=?, "
-                        "reschedule_due_date=null, reschedule_due_time=null, pending_op=null, op_token=null, "
+                        "due_kind=reschedule_kind, reschedule_kind='', reschedule_due_date=null, reschedule_due_time=null, pending_op=null, op_token=null, "
                         "op_claimed_ms=0, conflict_reason=null, version=version+1, updated_ms=? "
                         "where todo_id=? and version=? and op_token=? and pending_op='reschedule' and status='syncing'",
                         (new_d_str, f"{nhh:02d}:{nmm:02d}", new_due_full, early_min, ts2, tid, claimed_ver, token),

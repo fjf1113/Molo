@@ -131,6 +131,26 @@ func attachReminderAlarms(_ rem: EKReminder, dueDate: Date?, earlyOffsetMin: Int
     }
 }
 
+func checkDetails(_ target: EKReminder, expectedNotes: String, expectedEarly: String) {
+    guard (expectedNotes.isEmpty || expectedNotes == target.notes),
+          !target.hasRecurrenceRules, target.priority == 0,
+          target.url == nil, (target.location ?? "").isEmpty else {
+        print("CONFLICT_EDITED:details")
+        exit(0)
+    }
+    if let early = Int(expectedEarly) {
+        let alarms = target.alarms ?? []
+        let due = target.dueDateComponents?.date
+        let hasDue = alarms.contains { ($0.absoluteDate != nil && $0.absoluteDate == due) ||
+            ($0.absoluteDate == nil && $0.relativeOffset == 0) }
+        let hasEarly = alarms.contains { $0.absoluteDate == nil && $0.relativeOffset == -Double(early * 60) }
+        if !hasDue || alarms.count != (early > 0 ? 2 : 1) || (early > 0 && !hasEarly) {
+            print("CONFLICT_EDITED:alarms")
+            exit(0)
+        }
+    }
+}
+
 let args = CommandLine.arguments
 if args.count < 2 {
     fail("usage: molo_ek_reminders <probe|lookup|create|revoke|reschedule> ...")
@@ -231,24 +251,7 @@ case "revoke":
             exit(0)
         }
         if args.count >= 12 {
-            let expectedNotes = args[10]
-            guard (expectedNotes.isEmpty || expectedNotes == target.notes),
-                  !target.hasRecurrenceRules, target.priority == 0,
-                  target.url == nil, (target.location ?? "").isEmpty else {
-                print("CONFLICT_EDITED:details")
-                exit(0)
-            }
-            if let early = Int(args[11]) {
-                let alarms = target.alarms ?? []
-                let due = target.dueDateComponents?.date
-                let hasDue = alarms.contains { ($0.absoluteDate != nil && $0.absoluteDate == due) ||
-                    ($0.absoluteDate == nil && $0.relativeOffset == 0) }
-                let hasEarly = alarms.contains { $0.absoluteDate == nil && $0.relativeOffset == -Double(early * 60) }
-                if !hasDue || alarms.count != (early > 0 ? 2 : 1) || (early > 0 && !hasEarly) {
-                    print("CONFLICT_EDITED:alarms")
-                    exit(0)
-                }
-            }
+            checkDetails(target, expectedNotes: args[10], expectedEarly: args[11])
         }
         let curTitle = target.title ?? ""
         let curDue = formatDue(target.dueDateComponents)
@@ -303,6 +306,9 @@ case "reschedule":
     if target.isCompleted {
         print("CONFLICT_EDITED:completed")
         exit(0)
+    }
+    if args.count >= 17 {
+        checkDetails(target, expectedNotes: args[15], expectedEarly: args[16])
     }
     let curTitle = target.title ?? ""
     let curDue = formatDue(target.dueDateComponents)

@@ -1263,16 +1263,16 @@
       return { cacheKey: k, idemKey: pendingIdemKeys.get(k) };
     };
 
-    const doTodoAction = async (td, action, btn) => {
+    const doTodoAction = async (td, action, btn, chosen_due = '') => {
       btn.disabled = true;
-      const { cacheKey, idemKey } = getOrCreateIdem('todo', td.todo_id, action, td.version);
+      const { cacheKey, idemKey } = getOrCreateIdem('todo', td.todo_id, action + chosen_due, td.version);
       try {
         const res = await api('/v1/molo/todos/action', {
           method: 'POST',
-          body: { todo_id: td.todo_id, action, version: td.version, idempotency_key: idemKey },
+          body: { todo_id: td.todo_id, action, chosen_due, version: td.version, idempotency_key: idemKey },
         });
         pendingIdemKeys.delete(cacheKey);
-        reviewToast = res.message || (action === 'promote' ? '已秒速写入明早 07:30 iCloud 提醒' : '已撤销提醒');
+        reviewToast = res.message || (action === 'promote' ? '已加入 iCloud 提醒' : '已撤销提醒');
       } catch (e) {
         if (e && e.status && e.status >= 400 && e.status < 500) pendingIdemKeys.delete(cacheKey);
         reviewToast = '操作失败：' + e.message;
@@ -1596,7 +1596,7 @@
 
     const renderTodosCard = todos => {
       const arr = todos || [];
-      if (!arr.length) return h('div', { class: 'card molo-stage' }, h('h3', {}, '次日提醒与候选待办'), h('p', { class: 'muted' }, '今日暂无提取到的待办事项'));
+      if (!arr.length) return h('div', { class: 'card molo-stage' }, h('h3', {}, '待办事项'), h('p', { class: 'muted' }, '今日暂无提取到的待办事项'));
       const statusLabel = {
         synced: '已加入提醒',
         phone_added: '手机已加入 · 等待 iCloud',
@@ -1614,12 +1614,20 @@
         needs_recheck_source_changed: '来源原话已变化，请核对',
       };
       return h('div', { class: 'card molo-stage' },
-        h('h3', {}, `次日提醒与候选待办（共 ${arr.length} 条）`),
+        h('h3', {}, `待办事项（共 ${arr.length} 条）`),
         ...arr.map(td => {
           const actions = [];
           if (td.status === 'candidate' || td.status === 'revoked' || td.status === 'failed') {
             const b = h('button', { class: 'btn molo-act' }, '加入提醒');
-            b.onclick = () => doTodoAction(td, 'promote', b);
+            if (td.due_kind === 'unknown') {
+              const field = h('input', { type: 'datetime-local', required: true, title: '按 Mac 时间选择提醒日期与时间' });
+              actions.push(field);
+              b.onclick = () => {
+                if (field.reportValidity() && field.value) doTodoAction(td, 'promote', b, field.value.replace('T', ' '));
+              };
+            } else {
+              b.onclick = () => doTodoAction(td, 'promote', b);
+            }
             actions.push(b);
           } else if (td.status === 'synced' || td.status === 'needs_recheck_source_changed') {
             const b = h('button', { class: 'btn molo-act ghost' }, '撤销提醒');
@@ -1631,7 +1639,7 @@
             h('div', { class: 'molo-todo-main' },
               h('div', { class: 'molo-todo-top' },
                 h('span', { class: 'molo-pill ' + (td.status === 'synced' ? 'good' : bad ? 'warn' : '') }, statusLabel[td.status] || td.status),
-                h('span', { class: 'muted' }, `${td.due_date || ''} ${td.due_time || '07:30'} · ${td.category === 'work' ? '工作' : '生活'}`)),
+                h('span', { class: 'muted' }, `${td.phone_plan?.due || (td.due_date ? [td.due_date, td.due_time].join(' ') : '待选日期')} · ${td.category === 'work' ? '工作' : '生活'}`)),
               h('div', { class: 'molo-todo-title' }, td.title),
               td.source_quote ? h('div', { class: 'muted molo-quote' }, `原话：「${td.source_quote}」`) : null,
               td.conflict_reason ? h('div', { class: 'molo-warn' }, `提示：${td.conflict_reason}`) : null),

@@ -40,6 +40,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import molo_llm  # noqa: E402
+import molo_dates  # noqa: E402
 import molo_reminders  # noqa: E402
 from molo_state import MoloStateStore, now_ms  # noqa: E402
 
@@ -1144,7 +1145,7 @@ def freeze_day_plan_and_stage(
 
 
 CANCEL_INTENT_RE = re.compile(r"(取消|不用了|不用|别提醒|删掉|删除|不做了|算了|作废|撤销|不提交|不发了|不开了|撤回)")
-RESCHEDULE_INTENT_RE = re.compile(r"(改到|改期|推迟|延后|挪到|换成|调整到|改为|顺延)")
+RESCHEDULE_INTENT_RE = re.compile(r"(改到|改成|改期|推迟|延后|挪到|换成|调整到|改为|顺延)")
 DESTRUCTIVE_BLOCK_RE = re.compile(r"(如果|要是|万一|假设|假如|别取消|不要取消|没有取消|不是取消|要不要|吗[？?]?$|[？?])")
 _TARGET_STRIP_RE = re.compile(r"(明天|明早|明日|次日|今天|今晚|后天|下周|提醒|记得|待办|安排|一下|我去|我要|我得|帮忙|给我)")
 
@@ -1164,12 +1165,24 @@ def _utterance_references_target(norm_actual: str, target_title: str) -> bool:
     return bool(len(tail) >= 2 and tail in norm_actual)
 
 
+def _spoken_due(text, ref, cfg, title="", quote=""):
+    day, clock = molo_dates.resolve(text, ref, title, quote)
+    if not day:
+        return "", "", "unknown"
+    if clock:
+        return day, clock, "clock"
+    sched = molo_reminders.resolve_reminder_schedule(cfg, dt.date.fromisoformat(day))
+    return day, sched["apple_due_time"], "default"
+
+
 def _reconcile_cancel_events_in_tx(
     conn,
     date_str: str,
     actions: list[dict[str, Any]],
     utts_by_key: dict[str, dict[str, Any]],
     ts: int,
+    cfg=None,
+    store=None,
 ) -> int:
     """P0-06 STRICT: 按真实发生时间排序、绑定真实目标对象、拒绝缺失/非法 action 与无效日期，防误删与倒序覆盖！"""
     processed = 0
@@ -1214,30 +1227,67 @@ def _reconcile_cancel_events_in_tx(
         target_id = str(act.get("target_todo_id") or "").strip()
         target_title = str(act.get("target_title") or "").strip()
         target_norm = molo_reminders.normalize_text(target_title)
-        new_due_d = str(act.get("new_due_date") or "").strip()
-        new_due_t = str(act.get("new_due_time") or "07:30").strip() or "07:30"
-
-        # P1-NEW-02 FIX: Validate reschedule date/time at event ingestion so invalid dates like 2099-02-30 NEVER poison DB!
-        valid_resched_dt = True
-        if kind == "reschedule":
-            valid_resched_dt = bool(DATE_ISO_RE.match(new_due_d) and HHMM_RE.match(new_due_t))
-            if valid_resched_dt:
-                try:
-                    dt.date.fromisoformat(new_due_d)
-                    rh, rm = (int(x) for x in new_due_t.split(":"))
-                    if not (0 <= rh <= 23 and 0 <= rm <= 59):
-                        valid_resched_dt = False
-                except ValueError:
-                    valid_resched_dt = False
-            if not valid_resched_dt:
+        new_due_d, new_due_t, new_kind = "", "", ""
+        if kind == "reschedule" and intent_ok:
+            # Only the spoken destination may change a reminder.
+            parts = re.split(r"[，,。;；!?！？]", actual_txt)
+            index = next(i for i, c in enumerate(parts) if RESCHEDULE_INTENT_RE.search(c))
+            move_clause = parts[index]
+            tail = RESCHEDULE_INTENT_RE.split(move_clause)[-1].strip()
+            # A pause between the new day and a standalone clock is common in ASR.
+            if index + 1 < len(parts):
+                suffix = molo_dates.clean(parts[index + 1]).rstrip("吧。")
+                if molo_dates.CLOCK.fullmatch(suffix):
+                    tail += "，" + suffix
+            if len(RESCHEDULE_INTENT_RE.findall(actual_txt)) == 1:
+                new_due_d, new_due_t, new_kind = _spoken_due(tail, dt.date.fromisoformat(date_str), cfg or {})
+                if not molo_dates.DAY.search(molo_dates.clean(tail)):
+                    # A time-only change keeps the identified item's existing date.
+                    old = conn.execute(
+                        "select case when pending_op='reschedule' then reschedule_due_date else due_date end as due_date "
+                        "from todos where todo_id=?", (target_id,)
+                    ).fetchone()
+                    new_due_d = old["due_date"] if old and new_kind == "clock" else ""
+            if not new_due_d or new_due_d < date_str or re.search(
+                r"不要|不用|别改|别挪|别推|先不|暂不|不改|不想|没说|举例|比如|考虑|可能|也许|要不要", actual_txt
+            ):
                 intent_ok = False
-                new_due_d = ""
 
         ev_id = "cev-" + hashlib.sha256(f"{date_str}|{kind}|{target_id}|{target_norm}|{skey}".encode("utf-8")).hexdigest()[:12]
 
+        if conn.execute("select 1 from todo_cancel_events where event_id=?", (ev_id,)).fetchone():
+            continue
         matched_row = None
         needs_manual = 0 if intent_ok else 1
-        if intent_ok:
+        if intent_ok and kind == "reschedule":
+            # Require one explicitly spoken action, not a model ID or a shared noun alone.
+            pool = conn.execute(
+                "select * from todos where date<=? and created_by='molo' "
+                "and status in ('synced','candidate','phone_added','syncing') "
+                "and (date=? or due_date>=?) and source_time_ms<?",
+                (date_str, date_str, date_str, src_t),
+            ).fetchall()
+            hits = []
+            for row in pool:
+                key = molo_dates.action_key(row["title"])
+                if len(key) >= 2 and key in molo_dates.action_key(move_clause):
+                    hits.append(row)
+            if len(hits) == 1 and (not target_id or hits[0]["todo_id"] == target_id):
+                row = hits[0]
+                later = conn.execute(
+                    "select 1 from todo_cancel_events where target_todo_id=? and needs_manual_confirm=0 "
+                    "and source_start_ms>=?", (row["todo_id"], src_t)
+                ).fetchone()
+                if (row["manual_locked"] or later or row["status"] not in ("candidate", "synced")
+                        or row["pending_op"] not in (None, "create", "reschedule")
+                        or (row["date"] != date_str and not target_id)):
+                    needs_manual = 1
+                else:
+                    matched_row = dict(row)
+                    target_norm = molo_reminders.normalize_text(row["title"])
+            elif target_id or hits or len(target_norm) < 2 or target_norm not in norm_act:
+                needs_manual = 1
+        elif intent_ok:
             if target_id:
                 r = conn.execute(
                     "select * from todos where todo_id=? and date=? and created_by='molo' and manual_locked=0 and status!='syncing'",
@@ -1287,32 +1337,34 @@ def _reconcile_cancel_events_in_tx(
                     )
                     applied = 1
                 processed += 1
-            elif kind == "reschedule" and valid_resched_dt:
+            elif kind == "reschedule" and new_due_d:
                 if matched_row["status"] == "synced" and matched_row.get("apple_reminder_id"):
                     conn.execute(
-                        "update todos set pending_op='reschedule', reschedule_due_date=?, reschedule_due_time=?, "
+                        "update todos set pending_op='reschedule', reschedule_kind=?, reschedule_due_date=?, reschedule_due_time=?, "
                         "version=version+1, updated_ms=? where todo_id=?",
-                        (new_due_d, new_due_t, ts, matched_row["todo_id"]),
+                        (new_kind, new_due_d, new_due_t, ts, matched_row["todo_id"]),
                     )
                     applied = 1
                     processed += 1
                 elif matched_row["status"] == "candidate":
                     conn.execute(
-                        "update todos set due_date=?, due_time=?, version=version+1, updated_ms=? where todo_id=?",
-                        (new_due_d, new_due_t, ts, matched_row["todo_id"]),
+                        "update todos set due_kind=?, due_date=?, due_time=?, conflict_reason=null, version=version+1, updated_ms=? where todo_id=?",
+                        (new_kind, new_due_d, new_due_t, ts, matched_row["todo_id"]),
                     )
                     applied = 1
                     processed += 1
 
+        if applied and store and matched_row["date"] != date_str:
+            molo_reminders._bump_daily_outbox_in_tx(store, conn, matched_row["date"])
         conn.execute(
             "insert or ignore into todo_cancel_events("
             "event_id, date, target_todo_id, target_dedup_key, target_title_norm, new_due_date, new_due_time, "
-            "action, source_key, source_time_ms, source_start_ms, source_quote, applied, needs_manual_confirm, created_ms"
-            ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "new_due_kind, action, source_key, source_time_ms, source_start_ms, source_quote, applied, needs_manual_confirm, created_ms"
+            ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 ev_id, date_str, matched_row["todo_id"] if matched_row else target_id,
                 matched_row["dedup_key"] if matched_row else "", target_norm,
-                new_due_d, new_due_t, kind, skey, src_t, src_t, src_q, applied, needs_manual, ts,
+                new_due_d, new_due_t, new_kind, kind, skey, src_t, src_t, src_q, applied, needs_manual, ts,
             ),
         )
     return processed
@@ -1691,10 +1743,6 @@ def _commit_primary_stage_result(
 ) -> dict[str, Any]:
     ts = now_ms()
     target_date = dt.date.fromisoformat(date_str)
-    tomorrow_date = target_date + dt.timedelta(days=1)
-    tomorrow_str = tomorrow_date.isoformat()
-    sched = molo_reminders.resolve_reminder_schedule(cfg, target_date=tomorrow_date)
-    due_time = sched["apple_due_time"]
 
     # 原始模型场景字段只用于验证。日报、二次复盘和 API 不另存未经验证的副本。
     primary_data = dict(primary_data)
@@ -1812,7 +1860,10 @@ def _commit_primary_stage_result(
                     )
 
         # 1. Reconcile reminder_actions FIRST (strict source & intent & reschedule support)
-        _reconcile_cancel_events_in_tx(conn, date_str, primary_data.get("reminder_actions") or [], writable_by_key, ts)
+        actions = primary_data.get("reminder_actions") or []
+        if source_origin != "codex_primary":
+            actions = [a for a in actions if isinstance(a, dict) and a.get("action") == "cancel"]
+        _reconcile_cancel_events_in_tx(conn, date_str, actions, writable_by_key, ts, cfg, store)
 
         # 2. Load verified chronological cancel/reschedule events (ONLY needs_manual_confirm=0!)
         all_verified_events = [
@@ -1865,29 +1916,53 @@ def _commit_primary_stage_result(
                     title = molo_reminders.build_deterministic_todo_title(actual_text, act_w, obj_w)
 
             # P0-06 FIX: Apply chronological verified (needs_manual_confirm=0) out-of-order reschedule events!
-            eff_due_date = tomorrow_str
-            eff_due_time = due_time
+            schedule_text = actual_text
+            destination = molo_dates.clean(RESCHEDULE_INTENT_RE.split(actual_text)[-1])
+            if RESCHEDULE_INTENT_RE.search(actual_text) and (
+                any(isinstance(a, dict) and a.get("source_key") == skey and a.get("action") == "reschedule"
+                    for a in actions) or molo_dates.DAY.search(destination) or molo_dates.CLOCK.search(destination)
+            ):
+                # A separate clause can contain a different new task. Never replay the move itself.
+                key = molo_dates.action_key(title)
+                clauses = re.split(r"[，,。;；!?！？]", actual_text)
+                hits = [c for c in clauses if len(key) >= 2 and key in molo_dates.action_key(c)]
+                if len(hits) != 1 or RESCHEDULE_INTENT_RE.search(hits[0]):
+                    continue
+                schedule_text = hits[0]
+                commit_lvl = "candidate"
+            eff_due_date, eff_due_time, due_kind = _spoken_due(schedule_text, target_date, cfg, title, squote)
             norm_t = molo_reminders.normalize_text(title)
             for ev in all_verified_events:
                 ev_t = int(ev.get("source_start_ms") or ev.get("source_time_ms") or 0)
                 if ev_t <= src_time:
                     continue
-                if str(ev.get("target_title_norm") or "") != norm_t:
+                if ev.get("target_todo_id") or str(ev.get("target_title_norm") or "") != norm_t:
                     continue
                 ev_act = str(ev.get("action") or "").strip().lower()
                 if ev_act == "cancel":
-                    eff_due_date, eff_due_time = tomorrow_str, due_time
+                    break
                 elif ev_act == "reschedule" and ev.get("new_due_date"):
                     cand_d = str(ev["new_due_date"]).strip()
-                    cand_t = str(ev.get("new_due_time") or due_time).strip()
+                    cand_t = str(ev.get("new_due_time") or "").strip()
                     try:
                         dt.date.fromisoformat(cand_d)
                         ch, cm = (int(x) for x in cand_t.split(":"))
                         if 0 <= ch <= 23 and 0 <= cm <= 59:
                             eff_due_date, eff_due_time = cand_d, f"{ch:02d}:{cm:02d}"
+                            due_kind = ev.get("new_due_kind") or "clock"
                     except (ValueError, TypeError):
                         pass
 
+            if due_kind == "unknown":
+                commit_lvl, gate_rsn = "candidate", "date_needs_confirmation"
+            # Retain the original Apple tag on replay after an upgrade or reschedule.
+            key = molo_dates.action_key(title)
+            if skey and key and any(
+                molo_dates.action_key(r["title"]) == key
+                for r in conn.execute("select title from todos where date=? and source_key=? and status!='stale'",
+                                      (date_str, skey))
+            ):
+                continue
             dkey = molo_reminders.compute_todo_dedup_key(eff_due_date, owner, title, skey)
             existing = conn.execute("select todo_id from todos where dedup_key=?", (dkey,)).fetchone()
             if existing is not None:
@@ -1910,12 +1985,12 @@ def _commit_primary_stage_result(
                 "insert into todos("
                 "todo_id, date, stage, category, owner, commitment_level, source_origin, source_key, "
                 "source_content_hash, gate_evidence_json, source_time_ms, source_quote, actual_text, "
-                "title, due_date, due_time, status, version, created_by, dedup_key, manual_locked, pending_op, updated_ms"
-                ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'candidate',1,'molo',?,0,?,?)",
+                "title, due_date, due_time, due_kind, status, version, created_by, dedup_key, manual_locked, pending_op, updated_ms"
+                ") values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'candidate',1,'molo',?,0,?,?)",
                 (
                     todo_id, date_str, stage, cat, owner, commit_lvl, source_origin, skey,
                     src_hash, ev_json, src_time, squote, actual_text,
-                    title, eff_due_date, eff_due_time, dkey, pending_op, ts,
+                    title, eff_due_date, eff_due_time, due_kind, dkey, pending_op, ts,
                 ),
             )
             new_todos += 1
@@ -2166,7 +2241,7 @@ def render_daily_markdown_v2(
         lines.append("")
         lines.extend(_render_second_opinion_md(cd.get("second_opinion")))
 
-    lines.append(f"## 次日 {rem_time} 待办与候选清单")
+    lines.append(f"## 待办事项")
     if todos:
         badge_map = {
             "synced": "已入提醒",
@@ -2183,7 +2258,7 @@ def render_daily_markdown_v2(
         for td in todos:
             mark = "x" if td["status"] == "revoked" else " "
             badge = badge_map.get(td["status"], td["status"])
-            lines.append(f"- [{mark}] [{badge}] **{td['title']}** — _{td.get('due_date', '')} {td.get('due_time', rem_time)} | 原话：「{td.get('source_quote', '')}」_")
+            lines.append(f"- [{mark}] [{badge}] **{td['title']}** — _{td.get('due_date') or '待选日期'} {td.get('due_time') or ''} | 原话：「{td.get('source_quote', '')}」_")
     else:
         lines.append("- （无提取待办）")
     lines.append("")
@@ -2602,7 +2677,7 @@ def load_review_for_api(
         "day_plan": dict(dp) if dp else {"date": date_str, "cutoff_frozen": 0},
         "stages": stages,
         "todos": [dict(r, phone_plan=molo_reminders.phone_plan(dict(r), cfg, any(
-            m[0] == r["todo_id"] or (m[1] and m[1] == molo_reminders.normalize_text(r["title"])) for m in moves
+            m[0] == r["todo_id"] or (not m[0] and m[1] and m[1] == molo_reminders.normalize_text(r["title"])) for m in moves
         ))) for r in t_rows],
         "playbook_cards": [dict(r) for r in pb_rows],
         "context_marks": store.list_context_marks(date_str),
@@ -2718,9 +2793,13 @@ def apply_todo_action(
     idem_key: str,
     apple_exec_fn: Optional[Callable[[list[str], int], tuple[int, str, str]]] = None,
     now_dt: Optional[dt.datetime] = None,
+    chosen_due: str = "",
 ) -> tuple[int, dict[str, Any]]:
     endpoint = "todo_action"
-    req_hash = molo_llm.sha256_short(f"{endpoint}|{todo_id}|{action}|{expected_version}", 20)
+    payload = f"{endpoint}|{todo_id}|{action}|{expected_version}"
+    if chosen_due:
+        payload += "|" + chosen_due
+    req_hash = molo_llm.sha256_short(payload, 20)
     ts = now_ms()
     todo_date = ""
     op_ref = f"apiop-{uuid.uuid4().hex[:10]}"
@@ -2759,24 +2838,36 @@ def apply_todo_action(
                 if cur_st not in ("candidate", "revoked", "failed"):
                     conn.execute("delete from api_idempotency where idem_key=?", (idem_key,))
                     return 409, {"error": "cannot_promote_status", "status": cur_st}
+                due_day, due_kind = row["due_date"], row["due_kind"]
+                if due_kind == "unknown" or chosen_due:
+                    try:
+                        tz = dt.timezone(dt.timedelta(hours=float(cfg.get("timezone_offset_hours", 8))))
+                        selected = dt.datetime.strptime(chosen_due, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+                        if (selected.strftime("%Y-%m-%d %H:%M") != chosen_due or due_kind != "unknown"
+                                or selected <= (now_dt or dt.datetime.now(tz)).astimezone(tz)):
+                            raise ValueError
+                    except (ValueError, TypeError):
+                        conn.execute("delete from api_idempotency where idem_key=?", (idem_key,))
+                        return 400, {"error": "请选择未来的提醒日期和时间"}
+                    due_day, due_kind = chosen_due[:10], "clock"
                 try:
-                    due_d_obj = dt.date.fromisoformat(str(row["due_date"] or ""))
+                    due_d_obj = dt.date.fromisoformat(str(due_day or ""))
                 except ValueError:
                     due_d_obj = None
                 sched = molo_reminders.resolve_reminder_schedule(cfg, target_date=due_d_obj)
-                cur_due_time = str(row["due_time"] or "").strip()
+                cur_due_time = chosen_due[11:] if chosen_due else str(row["due_time"] or "").strip()
                 norm_t = molo_reminders.normalize_text(str(row["title"] or ""))
                 has_resched_ev = conn.execute(
                     "select 1 from todo_cancel_events where date=? and action='reschedule' and needs_manual_confirm=0 "
-                    "and (target_todo_id=? or (target_title_norm!='' and target_title_norm=?)) limit 1",
+                    "and (target_todo_id=? or (coalesce(target_todo_id,'')='' and target_title_norm!='' and target_title_norm=?)) limit 1",
                     (todo_date, todo_id, norm_t),
                 ).fetchone() is not None
                 # 仅当存在已验证的明确改期事件时保留改期时间；其余候选一律套用用户当前提醒配置（避免改完周末时间后旧候选过期）
-                next_due_time = cur_due_time if (has_resched_ev and cur_due_time) else sched["apple_due_time"]
+                next_due_time = cur_due_time if ((has_resched_ev or due_kind == "clock") and cur_due_time) else sched["apple_due_time"]
                 conn.execute(
                     "update todos set pending_op='create', api_op_token=?, manual_locked=1, commitment_level='explicit_me', "
-                    "owner='me', due_time=?, conflict_reason=null, version=version+1, updated_ms=? where todo_id=? and version=?",
-                    (op_ref, next_due_time, ts, todo_id, expected_version),
+                    "owner='me', due_date=?, due_kind=?, due_time=?, conflict_reason=null, version=version+1, updated_ms=? where todo_id=? and version=?",
+                    (op_ref, due_day, due_kind, next_due_time, ts, todo_id, expected_version),
                 )
                 store.record_todo_op_result_in_tx(
                     conn, op_ref, todo_id, action, state="pending", status_code=202,
@@ -2855,7 +2946,7 @@ def apply_todo_action(
     c_reason = str(todo_obj.get("conflict_reason") or "")
     pending_still = bool(todo_obj.get("pending_op"))
     if action == "promote" and st_now == "synced":
-        sc, ok, msg = 200, True, "已加入次日 07:30 提醒"
+        sc, ok, msg = 200, True, "已加入提醒"
     elif action == "revoke" and st_now == "revoked":
         sc, ok, msg = 200, True, "已撤销提醒"
     elif st_now in ("conflict_manual_edit", "conflict_duplicate_tags", "needs_recheck_source_changed", "stale"):
@@ -3153,8 +3244,9 @@ def run_stage_pipeline(
             {"todo_id": r["todo_id"], "title": r["title"], "status": r["status"], "due_date": r["due_date"]}
             for r in conn.execute(
                 "select todo_id, title, status, due_date, source_key, source_time_ms from todos "
-                "where date=? and status in ('synced','candidate')",
-                (date_str,),
+                "where (date=? or (date<? and due_date>=? and manual_locked=0)) "
+                "and status in ('synced','candidate') order by date=? desc, due_date, todo_id limit 60",
+                (date_str, date_str, date_str, date_str),
             ).fetchall()
             if r["source_key"] not in blocked_keys
             and not any(a <= r["source_time_ms"] < b for a, b in excluded_spans)

@@ -342,7 +342,7 @@ final class MoloReviewsVM: ObservableObject {
         }
     }
 
-    func todoAction(_ td: MoloTodoItem, action: String) async {
+    func todoAction(_ td: MoloTodoItem, action: String, chosenDue: String = "") async {
         let phone = PhoneReminders.shared
         if !DemoV5.on && (td.phone_plan != nil || phone.receipt(for: td) != nil) {
             let epoch = MoloReviewCache.epoch
@@ -364,16 +364,17 @@ final class MoloReviewsVM: ObservableObject {
             toast = "此待办缺少离线提醒信息，请先连 Mac 更新复盘"
             return
         }
-        let (ck, ik) = idemKey("todo", td.todo_id, action, td.version)
+        let (ck, ik) = idemKey("todo", td.todo_id, action + chosenDue, td.version)
         do {
             let r = try await MoloAPI.post("/v1/molo/todos/action", json: [
                 "todo_id": td.todo_id,
                 "action": action,
+                "chosen_due": chosenDue,
                 "version": td.version,
                 "idempotency_key": ik,
             ], as: MoloSimpleResp.self, timeout: 30)
             idemCache.removeValue(forKey: ck)
-            toast = r.message ?? (action == "promote" ? "已加入次日 iCloud 提醒" : "已撤销提醒")
+            toast = r.message ?? (action == "promote" ? "已加入 iCloud 提醒" : "已撤销提醒")
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             await loadDetail(for: selectedDate)
         } catch {
@@ -826,15 +827,15 @@ struct MoloReviewsView: View {
     private var todosCard: some View {
         let items = vm.detail?.todos ?? []
         return VStack(alignment: .leading, spacing: 10) {
-            Text("次日提醒与候选待办（\(remPrefs.summaryLabel) · \(items.count)）")
+            Text("待办事项（\(items.count)）")
                 .font(.system(size: 16, weight: .bold)).foregroundStyle(V5.ink)
             if items.isEmpty {
                 Text("当天暂无提取到的待办事项").font(.system(size: 13.5)).foregroundStyle(V5.sub)
                     .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
             } else {
                 ForEach(items) { td in
-                    MoloTodoRowView(td: td) { act in
-                        Task { await vm.todoAction(td, action: act) }
+                    MoloTodoRowView(td: td) { act, due in
+                        Task { await vm.todoAction(td, action: act, chosenDue: due) }
                     }
                     if td.id != items.last?.id { Divider().opacity(0.5) }
                 }
@@ -1286,16 +1287,32 @@ struct MoloStageCardView: View {
 
 struct MoloTodoRowView: View {
     let td: MoloTodoItem
-    var onAction: (String) -> Void
-
+    var onAction: (String, String) -> Void
+    @State private var pickingDate = false
+    @State private var chosen = Date().addingTimeInterval(3600)
     @ObservedObject private var phone = PhoneReminders.shared
 
-    init(td: MoloTodoItem, onAction: @escaping (String) -> Void) {
+    init(td: MoloTodoItem, onAction: @escaping (String, String) -> Void) {
         self.td = td
         self.onAction = onAction
     }
 
     private var receipt: PhoneReceipt? { phone.receipt(for: td) }
+    private var needsDate: Bool { receipt == nil && td.due_kind == "unknown" }
+    private var dueLabel: String {
+        if needsDate { return "日期待确认" }
+        let plan = receipt?.plan ?? td.phone_plan
+        let raw = plan?.due ?? "\(td.due_date ?? "") \(td.due_time ?? "")"
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: (plan?.zone_minutes ?? 480) * 60)
+        formatter.dateFormat = "yyyy-MM-dd"
+        let today = formatter.string(from: Date())
+        let tomorrow = formatter.string(from: Date().addingTimeInterval(86400))
+        if raw.hasPrefix(today + " ") { return "今天 " + String(raw.suffix(5)) }
+        if raw.hasPrefix(tomorrow + " ") { return "明天 " + String(raw.suffix(5)) }
+        return raw
+    }
     private var busy: Bool { phone.busy.contains(td.todo_id) }
     private var label: String {
         if busy { return "正在处理…" }
@@ -1308,6 +1325,7 @@ struct MoloTodoRowView: View {
             }
         }
         switch td.status {
+        case "skipped_past": return "已过期"
         case "phone_added": return "已加入 · 待核对"
         case "phone_revoked": return "已撤销 · 待核对"
         case "phone_conflict", "conflict_manual_edit", "needs_recheck_source_changed": return "请核对提醒"
@@ -1339,7 +1357,7 @@ struct MoloTodoRowView: View {
                         .foregroundStyle(synced ? V5.green : V5.accent)
                         .padding(.horizontal, 7).padding(.vertical, 2)
                         .background(synced ? V5.greenSoft : V5.accentSoft, in: Capsule())
-                    Text(receipt?.plan.due ?? td.phone_plan?.due ?? "\(td.due_date ?? "") \(td.due_time ?? "07:30")")
+                    Text(dueLabel)
                         .font(.system(size: 11.5).monospacedDigit()).foregroundStyle(V5.sub)
                 }
                 Text(td.title).font(.system(size: 14.5, weight: .semibold)).foregroundStyle(V5.ink)
@@ -1354,7 +1372,9 @@ struct MoloTodoRowView: View {
             if let action {
                 let button = action == "recheck" ? "核对" :
                     (receipt?.phase == .prepared ? "重试" : (action == "promote" ? "加入提醒" : "撤销"))
-                Button(button) { onAction(action) }
+                Button(needsDate ? "选日期" : button) {
+                    if needsDate { pickingDate = true } else { onAction(action, "") }
+                }
                     .font(.system(size: 12, weight: .semibold))
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(action == "promote" ? V5.accent : V5.cardSoft, in: Capsule())
@@ -1363,6 +1383,27 @@ struct MoloTodoRowView: View {
             }
         }
         .padding(.vertical, 4)
+        .sheet(isPresented: $pickingDate) {
+            NavigationStack {
+                Form {
+                    Text(td.title)
+                    DatePicker("提醒时间", selection: $chosen, in: Date()..., displayedComponents: [.date, .hourAndMinute])
+                    Text("按 Mac 所在时区填写。确认时需连接 Mac。").font(.footnote)
+                    Button("确认并加入提醒") {
+                        let f = DateFormatter()
+                        f.locale = Locale(identifier: "en_US_POSIX")
+                        f.dateFormat = "yyyy-MM-dd HH:mm"
+                        pickingDate = false
+                        onAction("promote", f.string(from: chosen))
+                    }
+                    .disabled(!needsDate || busy || td.status != "candidate")
+                }
+                .navigationTitle("选择提醒日期")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("取消") { pickingDate = false } }
+            }
+            .presentationDetents([.medium, .large])
+        }
     }
 }
 

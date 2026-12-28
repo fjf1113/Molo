@@ -80,6 +80,7 @@ struct MoloStageRun: Codable {
 }
 
 struct MoloTodoItem: Codable, Identifiable {
+    var due_kind: String? = nil
     let phone_plan: PhoneReminderPlan?
     let op_token: String?
     let pending_op: String?

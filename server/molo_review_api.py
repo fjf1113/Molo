@@ -530,7 +530,7 @@ def _sync_playbook_action(
     )
 
 
-def _sync_todo_action(todo_id: str, action: str, version: int, idem_key: str) -> tuple[int, dict[str, Any]]:
+def _sync_todo_action(todo_id: str, action: str, version: int, idem_key: str, chosen_due: str = "") -> tuple[int, dict[str, Any]]:
     molo_state, re_mod = _load_scripts()
     cfg, state_dir, output_dir = _resolve_paths_and_cfg()
     store = molo_state.MoloStateStore(state_dir)
@@ -542,6 +542,7 @@ def _sync_todo_action(todo_id: str, action: str, version: int, idem_key: str) ->
         action=action,
         expected_version=version,
         idem_key=idem_key,
+        chosen_due=chosen_due,
     )
 
 
@@ -730,7 +731,10 @@ async def handle_todo_action(req: web.Request) -> web.Response:
         data = dict(o, todo_id=todo_id, action=action, idempotency_key=idem_key)
         status, body = await _run_bounded("write", _sync_phone_receipt, data, timeout_sec=10.0)
     else:
-        status, body = await _run_bounded("write", _sync_todo_action, todo_id, action, raw_ver, idem_key, timeout_sec=45.0)
+        chosen_due = o.get("chosen_due", "")
+        if not isinstance(chosen_due, str) or len(chosen_due) > 16 or (chosen_due and action != "promote"):
+            return web.json_response({"error": "invalid_due"}, status=400)
+        status, body = await _run_bounded("write", _sync_todo_action, todo_id, action, raw_ver, idem_key, chosen_due, timeout_sec=45.0)
     return web.json_response(body, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
 
