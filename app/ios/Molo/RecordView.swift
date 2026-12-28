@@ -39,12 +39,19 @@ struct RecordView: View {
                     }
                     PendingBanner()
                     if let at = app.dayStale, day != nil {
-                        Label("离线浏览 · 更新于 \(L10n.date(at, zh: "MM-dd HH:mm", en: "MMM d HH:mm"))", systemImage: "icloud.slash")
-                            .font(.system(size: 12, weight: .medium)).foregroundStyle(V5.sub)
-                            .lineLimit(1).minimumScaleFactor(0.85)
+                        if link.active == nil {
+                            Label("离线浏览 · 更新于 \(L10n.date(at, zh: "MM-dd HH:mm", en: "MMM d HH:mm"))", systemImage: "icloud.slash")
+                                .font(.system(size: 12, weight: .medium)).foregroundStyle(V5.sub)
+                                .lineLimit(1).minimumScaleFactor(0.85)
+                        } else {
+                            Label("刷新失败 · 暂显 \(L10n.date(at, zh: "MM-dd HH:mm", en: "MMM d HH:mm")) 缓存", systemImage: "exclamationmark.triangle")
+                                .font(.system(size: 12, weight: .medium)).foregroundStyle(V5.amber)
+                                .lineLimit(1).minimumScaleFactor(0.85)
+                        }
                     } else if day == nil && app.dayError != nil && !combinedMarks.isEmpty {
-                        Label("离线浏览 · 仅显示已保存的标记", systemImage: "icloud.slash")
-                            .font(.footnote).foregroundStyle(V5.sub)
+                        Label(link.active == nil ? "离线浏览 · 仅显示已保存的标记" : "刷新失败 · 仅显示已保存的标记",
+                              systemImage: link.active == nil ? "icloud.slash" : "exclamationmark.triangle")
+                            .font(.footnote).foregroundStyle(link.active == nil ? V5.sub : V5.amber)
                     }
                     if let d = day, !scenes.isEmpty {
                         TodayStream(
@@ -597,7 +604,25 @@ struct SceneDetail: Decodable {
         let move: [String: Int]; let km: Double; let places: [[String]]; let route: [[Double]]
         // 0.14：手表的睡眠 / 锻炼 / 噪音 / 日照 / 血氧 / 手腕温度，手机的 Wi-Fi / 连着什么，日历（没有就没有这个字段）
         struct Sleep: Decodable { let from: String; let to: String; let asleep_min: Int; let stages: [String: Int]; let wake_n: Int? }
-        struct Work: Decodable { let name: String; let from: String; let to: String; let min: Int; let kcal: Int?; let km: Double? }
+        struct Work: Decodable {
+            let name: String; let from: String; let to: String; let min: Int; let kcal: Int?; let km: Double?
+            enum CodingKeys: String, CodingKey { case name, from, to, min, kcal, km }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                name = try c.decode(String.self, forKey: .name)
+                from = try c.decode(String.self, forKey: .from)
+                to = try c.decode(String.self, forKey: .to)
+                min = try c.decode(Int.self, forKey: .min)
+                if let i = try? c.decode(Int.self, forKey: .kcal) {
+                    kcal = i
+                } else if let d = try? c.decode(Double.self, forKey: .kcal), d.isFinite, abs(d) < 1e15 {
+                    kcal = Int(d.rounded(.toNearestOrEven))
+                } else {
+                    kcal = nil
+                }
+                km = try c.decodeIfPresent(Double.self, forKey: .km)
+            }
+        }
         struct Cal: Decodable { let title: String; let from: String; let to: String; let people: Int; let place: String? }
         struct Lvl: Decodable { let avg: Double; let max: Double?; let min: Double? }
         let sleep: [Sleep]?; let workout: [Work]?; let cal: [Cal]?

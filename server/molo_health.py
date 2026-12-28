@@ -135,9 +135,10 @@ def parse(data):
                     activity, "运动" if activity.startswith("Activity ") else activity or "运动"
                 )
                 info = {"name": name, "duration": val, "activity": activity}
-                for k, dest, div in (("energyKcal", "kcal", 1), ("distanceMeters", "km", 1000)):
-                    if w.get(k) is not None:
-                        info[dest] = number(w[k], 0, 1e8) / div
+                if w.get("energyKcal") is not None:
+                    info["kcal"] = round(number(w["energyKcal"], 0, 1e8))
+                if w.get("distanceMeters") is not None:
+                    info["km"] = round(number(w["distanceMeters"], 0, 1e8) / 1000, 3)
                 meta = json.dumps(info, ensure_ascii=False)
             rows.append((kind, uid, stamp, 0, a, b, val, meta, source))
     return stamp, obj["hasMore"], rows

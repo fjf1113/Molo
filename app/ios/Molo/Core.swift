@@ -173,7 +173,32 @@ struct DayData: Decodable {
 struct Lanes: Decodable { var pend: [[Int]]; var watch: [[Int]]; var phone: [[Int]]; var wake: Int; var end: Int }
 struct VsUsual: Decodable { var items: [String] }
 struct SleepRun: Decodable, Equatable { let a: Int; let b: Int; let asleep_min: Int; let stages: [String: Int]; var wake_n: Int? = nil; var guess: Bool? = nil }     // guess：没戴手表，按手机推算的在床上时间（0.17）
-struct WorkRun: Decodable, Equatable { let a: Int; let b: Int; let name: String; var kcal: Int? = nil; var km: Double? = nil }
+struct WorkRun: Decodable, Equatable {
+    let a: Int
+    let b: Int
+    let name: String
+    var kcal: Int? = nil
+    var km: Double? = nil
+
+    enum CodingKeys: String, CodingKey { case a, b, name, kcal, km }
+    init(a: Int, b: Int, name: String, kcal: Int? = nil, km: Double? = nil) {
+        self.a = a; self.b = b; self.name = name; self.kcal = kcal; self.km = km
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        a = try c.decode(Int.self, forKey: .a)
+        b = try c.decode(Int.self, forKey: .b)
+        name = try c.decode(String.self, forKey: .name)
+        if let i = try? c.decode(Int.self, forKey: .kcal) {
+            kcal = i
+        } else if let d = try? c.decode(Double.self, forKey: .kcal), d.isFinite, abs(d) < 1e15 {
+            kcal = Int(d.rounded(.toNearestOrEven))
+        } else {
+            kcal = nil
+        }
+        km = try c.decodeIfPresent(Double.self, forKey: .km)
+    }
+}
 struct DayExtra: Decodable { struct Lvl: Decodable { let avg: Double; var max: Double? = nil }; var sun_min: Int? = nil; var noise: Lvl? = nil }
 /// 一段声音：speech 说话 / mixed 人声里有音乐（多半是视频、电视）/ music 音乐 / quiet 安静 / other 别的声音。
 struct Act: Decodable { let a: Int; let b: Int; let kind: String?; var label: String? = nil }

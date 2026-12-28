@@ -270,6 +270,44 @@ assert run["wake_n"] == 1, run
         subprocess.run([sys.executable, "-c", script, str(self.worker.path), str(A)], cwd=ROOT / "server",
                        env=env, check=True, timeout=30)
 
+    def test_workout_float_kcal_coerced_to_int(self):
+        w = workout(1, 0, 20)
+        w["workout"]["energyKcal"] = 100.33000592279846
+        w["workout"]["distanceMeters"] = 5020.15007446644
+        self.export([w])
+        self.scan()
+        self.db.executescript(
+            """
+            create table if not exists motion(t_ms, end_ms, kind);
+            create table if not exists phone(kind, t_ms, s);
+            create table if not exists cal(a_ms, b_ms, title, place, people, allday, cal);
+            """
+        )
+        # Pre-existing raw-float JSON row directly in health_samples must also coerce cleanly.
+        self.db.execute(
+            "insert into health_samples values('workout', ?, ?, 0, ?, ?, 925.149, ?, 'Watch')",
+            (uuid.UUID(int=99).hex, A, A + 3600000, A + 4500000,
+             json.dumps({"name": "骑行", "duration": 925.149, "kcal": 71.53700000000003, "km": 5.057837})),
+        )
+        self.db.commit()
+        env = dict(os.environ, MOLO_HOME=str(self.folder.parent), MOLO_DATA=str(self.folder.parent / "server"),
+                   MOLO_HEALTH_DIR=str(self.folder), MOLO_REVIEW_CONFIG=str(self.folder.parent / "config.json"))
+        script = """
+import sqlite3, sys
+import molo_server as s
+s.db = sqlite3.connect(sys.argv[1])
+a = int(sys.argv[2])
+wks = s.workouts(a, a + 7200000)
+assert len(wks) == 2, wks
+assert type(wks[0]["kcal"]) is int and wks[0]["kcal"] == 100, wks[0]
+assert type(wks[1]["kcal"]) is int and wks[1]["kcal"] == 72, wks[1]
+assert wks[0]["km"] == 5.02 and wks[1]["km"] == 5.058, wks
+ex = s.extra_signals(a, a + 7200000)
+assert all(type(x["kcal"]) is int for x in ex["workout"]), ex["workout"]
+"""
+        subprocess.run([sys.executable, "-c", script, str(self.worker.path), str(A)], cwd=ROOT / "server",
+                       env=env, check=True, timeout=30)
+
     def test_http_mode_and_roles(self):
         script = """
 import asyncio, json, hashlib

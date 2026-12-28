@@ -89,7 +89,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -2870,7 +2870,11 @@ def workouts(a, b):
             info = parsed if isinstance(parsed, dict) else {}
         except ValueError:
             info = {}
-        out.append({"a": t, "b": e, "imported": src == "health_export", "duration": info.get("duration"), "name": info.get("name") or "锻炼", "kcal": info.get("kcal"), "km": info.get("km")})
+        raw_kcal, raw_km, raw_dur = info.get("kcal"), info.get("km"), info.get("duration")
+        kcal = round(raw_kcal) if isinstance(raw_kcal, (int, float)) and not isinstance(raw_kcal, bool) and math.isfinite(raw_kcal) else None
+        km = round(float(raw_km), 3) if isinstance(raw_km, (int, float)) and not isinstance(raw_km, bool) and math.isfinite(raw_km) else None
+        dur = float(raw_dur) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and math.isfinite(raw_dur) else None
+        out.append({"a": t, "b": e, "imported": src == "health_export", "duration": dur, "name": info.get("name") or "锻炼", "kcal": kcal, "km": km})
     return out
 
 
