@@ -3,7 +3,12 @@ import Foundation
 
 enum Config { static var token = "fake" }
 enum DemoV5 { static var on = false }
-enum MoloReviewCache { static var epoch: UInt64 = 0 }
+enum MoloReviewCache {
+    static var epoch: UInt64 = 0
+    static var files: [String: Data] = [:]
+    static func cachedDailyDates() -> Set<String> { Set(files.keys.map { String($0.suffix(10)) }) }
+    static func loadRaw(_ path: String) -> Data? { files[path] }
+}
 struct MoloReviewDetailResp: Decodable { let todos: [MoloTodoItem]? }
 @MainActor final class ServerLink {
     static let shared = ServerLink()
@@ -14,6 +19,13 @@ struct MoloReviewDetailResp: Decodable { let todos: [MoloTodoItem]? }
     static var response = "{}"
     static var disconnected = false
     static var latest = [MoloTodoItem]()
+    static var upgraded: [String] = []
+    static func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval, allowDemo: Bool, replacing old: Data) async throws -> T {
+        precondition(!allowDemo && MoloReviewCache.files[path] == old)
+        if disconnected { throw URLError(.notConnectedToInternet) }
+        upgraded.append(path)
+        return MoloReviewDetailResp(todos: latest) as! T
+    }
     static func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval, allowDemo: Bool, cacheResponse: Bool) async throws -> T {
         if disconnected { throw URLError(.cannotConnectToHost) }
         return MoloReviewDetailResp(todos: latest) as! T
@@ -46,6 +58,10 @@ struct MoloReviewDetailResp: Decodable { let todos: [MoloTodoItem]? }
         saves += 1
         match = .unchanged
         if interrupted { throw CancellationError() }
+    }
+    var verifiedSurvivor: String?
+    func prepareDuplicateRemoval(_ own: PhoneReceipt, keeping plan: PhoneReminderPlan, title: String) throws -> String? {
+        verifiedSurvivor
     }
     func remove() throws {
         deletes += 1
@@ -204,6 +220,7 @@ struct MoloReviewDetailResp: Decodable { let todos: [MoloTodoItem]? }
         print("PASS late 409 after web revoke, safe read-only recovery, stale cache still blocked")
 
         ServerLink.shared.active = nil
+        native.match = .unchanged // Adopted a pre-existing item; this device did not create it.
         _ = try await verified.perform(item(23), remove: false)
         ServerLink.shared.active = "mac"
         await verified.flush()
@@ -220,5 +237,143 @@ struct MoloReviewDetailResp: Decodable { let todos: [MoloTodoItem]? }
         precondition(open().receipt(for: rescheduled) == nil)
         precondition(counts == (native.saves, native.deletes, MoloAPI.posted.count))
         print("PASS newer synced version requires exact Apple match and performs no writes")
+        Config.token = "race"
+        let race = open()
+        ServerLink.shared.active = nil
+        native.match = .missing
+        let candidate = item(30)
+        _ = try await race.perform(candidate, remove: false)
+        ServerLink.shared.active = "mac"
+        MoloAPI.response = "conflict"
+        await race.flush()
+        let web = item(30, version: 4, status: "synced")
+        MoloAPI.latest = [web]
+        let deletions = native.deletes
+        do { _ = try await race.recheck(web); fatalError() } catch is PhoneReminderError {}
+        precondition(open().receipt(for: web)?.phase == .conflict)
+        do { _ = try await race.perform(web, remove: true); fatalError() } catch is PhoneReminderError {}
+        precondition(native.deletes == deletions)
+        print("PASS a single identical local copy cannot unlock a conflicting web add or allow revoke")
+        native.match = .duplicate
+        do { _ = try await race.perform(web, remove: true); fatalError() } catch is PhoneReminderError {}
+        precondition(race.receipt(for: web)?.phase == .conflict)
+        do { _ = try await race.recheck(web); fatalError() } catch is PhoneReminderError {}
+        native.verifiedSurvivor = "mac-copy"
+        let prompt: PhoneDuplicate
+        do { _ = try await race.recheck(web); fatalError() } catch let pair as PhoneDuplicate { prompt = pair }
+        native.verifiedSurvivor = "other"
+        do { _ = try await race.recheck(web, confirming: prompt); fatalError() } catch is PhoneReminderError {}
+        native.verifiedSurvivor = "mac-copy"
+        native.match = .edited
+        do { _ = try await race.recheck(web, confirming: prompt); fatalError() } catch is PhoneReminderError {}
+        precondition(native.deletes == deletions)
+        native.match = .duplicate
+        _ = try await race.recheck(web, confirming: prompt)
+        precondition(native.deletes == deletions + 1 && open().receipt(for: web) == nil)
+        precondition(open().receipt(for: candidate)?.phase == .conflict)
+        print("PASS simultaneous offline + web adds: explicit confirmation, survivor and edit guards")
+
+        try await testChoosingTime(root)
+        try await testUpgrade()
+    }
+
+    @MainActor static func testUpgrade() async throws {
+        let path = "/v1/molo/review?date=2000-01-0"
+        let rows = [
+            #"{"status":"candidate"}"#,
+            #"{"status":"candidate","phone_plan":null,"due_kind":"unknown"}"#,
+            #"{"status":"skipped_past","phone_plan":null}"#,
+            #"{"status":"candidate","phone_plan":{}}"#,
+            #"{"status":"candidate","phone_plan":null,"phone_choice":null}"#,
+            #"{"status":"candidate","pending_op":"create"}"#,
+            #"{"status":"synced"}"#,
+            #"{"status":"synced","phone_plan":null,"phone_choice":null}"#
+        ]
+        for (index, row) in rows.enumerated() {
+            MoloReviewCache.files[path + String(index)] = Data("{\"todos\":[\(row)]}".utf8)
+        }
+        ServerLink.shared.active = nil
+        await ReminderCacheUpgrade.run()
+        ServerLink.shared.active = "mac"
+        DemoV5.on = true
+        await ReminderCacheUpgrade.run()
+        DemoV5.on = false
+        MoloAPI.disconnected = true
+        await ReminderCacheUpgrade.run()
+        precondition(MoloAPI.upgraded.isEmpty)
+        MoloAPI.disconnected = false
+        await ReminderCacheUpgrade.run()
+        await ReminderCacheUpgrade.run()
+        precondition(MoloAPI.upgraded == ["6", "2", "1", "0"].map { path + $0 })
+        print("PASS old cache upgrade on reconnect, demo, connection failure, pending and disabled plans")
+    }
+
+    @MainActor static func testChoosingTime(_ root: URL) async throws {
+        for kind in ["clock", "unknown", "skipped_past"] {
+            let fake = FakeStore()
+            func open() -> PhoneReminders {
+                PhoneReminders(folder: root.appendingPathComponent(kind), makeStore: { fake })
+            }
+            let id = "0123456789abcdef"
+            let day = kind == "unknown" ? "" : "2000-01-02"
+            let plan = PhoneReminderPlan(key: id, list: "Molo", account: "iCloud",
+                due: kind == "clock" ? day + " 08:00" : "", notes: "[molo:\(id)]",
+                zone_minutes: 480, early_minutes: kind == "clock" ? 30 : 0)
+            let todo = MoloTodoItem(due_kind: kind == "unknown" ? kind : "clock",
+                phone_choice: kind == "clock" ? nil : plan, phone_plan: kind == "clock" ? plan : nil,
+                op_token: nil, pending_op: nil, todo_id: id, date: "2000-01-01", category: nil, title: "交报告",
+                due_date: day, due_time: nil, status: kind == "skipped_past" ? kind : "candidate",
+                version: 1, source_quote: nil, conflict_reason: nil)
+            let chosen = "2099-02-03 11:30"
+            let app = open()
+            ServerLink.shared.active = nil
+            precondition(todo.needsPhoneDate)
+            for invalid in ["", "2000-01-01 10:00", "2099-02-31 10:00"] {
+                do { _ = try await app.perform(todo, remove: false, chosenDue: invalid); fatalError() } catch {}
+            }
+            for state in [ReminderMatch.edited, .completed, .duplicate] {
+                fake.match = state
+                do { _ = try await app.perform(todo, remove: false, chosenDue: chosen); fatalError() } catch {}
+            }
+            precondition(fake.saves == 0 && app.entries.isEmpty)
+            fake.match = .missing
+            if kind == "unknown" {
+                fake.reject = true
+                do { _ = try await app.perform(todo, remove: false, chosenDue: chosen); fatalError() } catch {}
+                fake.reject = false
+                // Simulate the selected time expiring on disk after a rejected save.
+                let dir = root.appendingPathComponent(kind)
+                let file = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil).first!
+                let journal = try String(contentsOf: file, encoding: .utf8)
+                try journal.replacingOccurrences(of: chosen, with: "2001-02-03 11:30").write(to: file, atomically: true, encoding: .utf8)
+                app.reload()
+                do { _ = try await app.perform(todo, remove: false); fatalError() } catch {}
+                precondition(app.receipt(for: todo)?.phase == .prepared)
+                ServerLink.shared.active = "mac"
+                MoloAPI.latest = [todo]
+                do { _ = try await app.perform(todo, remove: false); fatalError() } catch {}
+                precondition(open().receipt(for: todo) == nil && todo.needsPhoneDate && fake.saves == 0)
+                ServerLink.shared.active = nil
+                print("PASS rejected, expired save releases date picker after verified absence")
+            }
+            let taps = (0..<20).map { _ in Task { try? await app.perform(todo, remove: false, chosenDue: chosen) } }
+            for tap in taps { _ = await tap.value }
+            let restarted = open()
+            _ = try await restarted.perform(todo, remove: false, chosenDue: chosen)
+            let receipt = restarted.receipt(for: todo)!
+            precondition(fake.saves == 1 && receipt.phase == .pending)
+            precondition(receipt.plan.due == chosen && receipt.plan.early_minutes == 0)
+            precondition(receipt.payload["original_day"] as? String == day)
+            ServerLink.shared.active = "mac"
+            MoloAPI.latest = [todo]
+            MoloAPI.response = "{}"
+            await restarted.flush()
+            precondition(MoloAPI.posted.last!["due"] as? String == chosen)
+            _ = try await restarted.perform(todo, remove: true)
+            let revoke = open().receipt(for: todo)!
+            precondition(revoke.previous == receipt.id && revoke.removed && fake.deletes == 1)
+            precondition(revoke.payload["original_day"] as? String == day)
+            print("PASS \(kind) offline date choice, 20 taps, relaunch, lost ACK and revoke")
+        }
     }
 }

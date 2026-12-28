@@ -25,6 +25,8 @@ final class MoloReviewsVM: ObservableObject {
     @Published var cachedDayCount: Int = MoloReviewCache.cachedDailyDates().count
     @Published var prefetchTargetCount: Int = 0
     @Published var toast: String?
+    @Published var duplicate: PhoneDuplicate?
+    @Published var reminderErrors: [String: String] = [:]
     @Published var errorMsg: String?
 
     private var idemCache: [String: String] = [:]
@@ -56,6 +58,8 @@ final class MoloReviewsVM: ObservableObject {
         prefetchTask = nil
         selectedDate = selectDate
         jobs = []
+        duplicate = nil
+        reminderErrors = [:]
         toast = nil
         errorMsg = nil
         let revResp = MoloAPI.cached("/v1/molo/reviews?limit=30", as: MoloReviewsListResp.self)
@@ -342,26 +346,35 @@ final class MoloReviewsVM: ObservableObject {
         }
     }
 
-    func todoAction(_ td: MoloTodoItem, action: String, chosenDue: String = "") async {
+    func todoAction(_ td: MoloTodoItem, action: String, chosenDue: String = "", confirming choice: PhoneDuplicate? = nil) async {
         let phone = PhoneReminders.shared
-        if !DemoV5.on && (td.phone_plan != nil || phone.receipt(for: td) != nil) {
+        if action == "recheck" && (DemoV5.on || phone.receipt(for: td) == nil) { return }
+        reminderErrors[td.id] = nil
+        if !DemoV5.on && (td.offlinePlan != nil || phone.receipt(for: td) != nil) {
             let epoch = MoloReviewCache.epoch
             do {
                 let message: String
                 if action == "recheck" {
-                    message = try await phone.recheck(td)
+                    message = try await phone.recheck(td, confirming: choice)
                 } else {
-                    message = try await phone.perform(td, remove: action == "revoke")
+                    message = try await phone.perform(td, remove: action == "revoke", chosenDue: chosenDue)
                 }
                 guard epoch == MoloReviewCache.epoch, !DemoV5.on else { return }
                 toast = message
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             } catch is CancellationError { return }
-            catch { toast = error.localizedDescription }
+            catch let pair as PhoneDuplicate {
+                guard epoch == MoloReviewCache.epoch, !DemoV5.on else { return }
+                duplicate = pair
+            }
+            catch {
+                guard epoch == MoloReviewCache.epoch, !DemoV5.on else { return }
+                reminderErrors[td.id] = error.localizedDescription
+            }
             return
         }
         guard DemoV5.on || ServerLink.shared.active != nil else {
-            toast = "此待办缺少离线提醒信息，请先连 Mac 更新复盘"
+            reminderErrors[td.id] = "这条待办还没有离线提醒信息，Molo 连上 Mac 后会检查并更新"
             return
         }
         let (ck, ik) = idemKey("todo", td.todo_id, action + chosenDue, td.version)
@@ -576,6 +589,19 @@ struct MoloReviewsView: View {
             app.openReviewDate = nil
             topTab = 0; dailyType = 0
             Task { await vm.loadOverview(selectDate: d) }
+        }
+        .alert(item: $vm.duplicate) { pair in
+            Alert(title: Text("发现两条相同待办"),
+                  message: Text("「\(pair.item.title)」\n保留 Mac 提醒 \(pair.survivorDue)\n移除手机添加的 \(pair.localDue)"),
+                  primaryButton: .destructive(Text("移除手机重复项")) {
+                      Task { await vm.todoAction(pair.item, action: "recheck", confirming: pair) }
+                  }, secondaryButton: .cancel(Text("保留两条")))
+        }
+        .onReceive(ReminderCacheUpgrade.upgradedDay) { day in
+            guard !app.demoDay, day == vm.selectedDate,
+                  let cached = MoloAPI.cached("/v1/molo/review?date=\(day)", as: MoloReviewDetailResp.self) else { return }
+            vm.detail = cached
+            for td in cached.todos ?? [] where td.offlinePlan != nil { vm.reminderErrors[td.id] = nil }
         }
         .onChange(of: phone.revision) { _, _ in
             if !app.demoDay { Task { await vm.loadDetail(for: vm.selectedDate) } }
@@ -834,7 +860,7 @@ struct MoloReviewsView: View {
                     .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
             } else {
                 ForEach(items) { td in
-                    MoloTodoRowView(td: td) { act, due in
+                    MoloTodoRowView(td: td, reminderError: vm.reminderErrors[td.id]) { act, due in
                         Task { await vm.todoAction(td, action: act, chosenDue: due) }
                     }
                     if td.id != items.last?.id { Divider().opacity(0.5) }
@@ -1287,20 +1313,22 @@ struct MoloStageCardView: View {
 
 struct MoloTodoRowView: View {
     let td: MoloTodoItem
+    let reminderError: String?
     var onAction: (String, String) -> Void
     @State private var pickingDate = false
     @State private var chosen = Date().addingTimeInterval(3600)
     @ObservedObject private var phone = PhoneReminders.shared
 
-    init(td: MoloTodoItem, onAction: @escaping (String, String) -> Void) {
+    init(td: MoloTodoItem, reminderError: String?, onAction: @escaping (String, String) -> Void) {
         self.td = td
+        self.reminderError = reminderError
         self.onAction = onAction
     }
 
     private var receipt: PhoneReceipt? { phone.receipt(for: td) }
-    private var needsDate: Bool { receipt == nil && td.due_kind == "unknown" }
+    private var needsDate: Bool { receipt == nil && td.needsPhoneDate }
     private var dueLabel: String {
-        if needsDate { return "日期待确认" }
+        if needsDate { return td.due_kind == "unknown" ? "日期待确认" : "请重选时间" }
         let plan = receipt?.plan ?? td.phone_plan
         let raw = plan?.due ?? "\(td.due_date ?? "") \(td.due_time ?? "")"
         let formatter = DateFormatter()
@@ -1343,6 +1371,7 @@ struct MoloTodoRowView: View {
             return "revoke"
         }
         guard td.pending_op == nil else { return nil }
+        if td.status == "skipped_past" && td.phone_choice != nil { return "promote" }
         if ["candidate", "revoked", "failed"].contains(td.status) { return "promote" }
         return td.status == "synced" ? "revoke" : nil
     }
@@ -1364,7 +1393,7 @@ struct MoloTodoRowView: View {
                 if let q = td.source_quote, !q.isEmpty {
                     Text("原话：「\(q)」").font(.system(size: 12)).foregroundStyle(V5.sub)
                 }
-                if let err = td.conflict_reason, !err.isEmpty {
+                if let err = reminderError ?? td.conflict_reason, !err.isEmpty {
                     Text("提示：\(err)").font(.system(size: 11.5)).foregroundStyle(V5.amber)
                 }
             }
@@ -1372,8 +1401,11 @@ struct MoloTodoRowView: View {
             if let action {
                 let button = action == "recheck" ? "核对" :
                     (receipt?.phase == .prepared ? "重试" : (action == "promote" ? "加入提醒" : "撤销"))
-                Button(needsDate ? "选日期" : button) {
-                    if needsDate { pickingDate = true } else { onAction(action, "") }
+                Button(needsDate ? "选时间" : button) {
+                    if needsDate {
+                        chosen = Date().addingTimeInterval(3600)
+                        pickingDate = true
+                    } else { onAction(action, "") }
                 }
                     .font(.system(size: 12, weight: .semibold))
                     .padding(.horizontal, 10).padding(.vertical, 6)
@@ -1388,15 +1420,19 @@ struct MoloTodoRowView: View {
                 Form {
                     Text(td.title)
                     DatePicker("提醒时间", selection: $chosen, in: Date()..., displayedComponents: [.date, .hourAndMinute])
-                    Text("按 Mac 所在时区填写。确认时需连接 Mac。").font(.footnote)
+                    Text(td.offlinePlan == nil ? "按 Mac 所在时区填写。确认时需连接 Mac。" :
+                         "按手机当地时间选择。直接加入苹果提醒事项，连上 Mac 后自动核对。").font(.footnote)
                     Button("确认并加入提醒") {
                         let f = DateFormatter()
                         f.locale = Locale(identifier: "en_US_POSIX")
                         f.dateFormat = "yyyy-MM-dd HH:mm"
+                        if let plan = td.offlinePlan, (-840...840).contains(plan.zone_minutes) {
+                            f.timeZone = TimeZone(secondsFromGMT: plan.zone_minutes * 60)
+                        }
                         pickingDate = false
                         onAction("promote", f.string(from: chosen))
                     }
-                    .disabled(!needsDate || busy || td.status != "candidate")
+                    .disabled(!needsDate || busy || action != "promote" || chosen <= Date())
                 }
                 .navigationTitle("选择提醒日期")
                 .navigationBarTitleDisplayMode(.inline)

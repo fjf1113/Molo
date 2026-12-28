@@ -9,6 +9,11 @@ struct PhoneReminderPlan: Codable, Equatable {
     let zone_minutes, early_minutes: Int
     var tag: String { "[molo:\(key)]" }
 
+    func choosing(_ time: String) -> Self {
+        Self(key: key, list: list, account: account, due: time, notes: notes,
+             zone_minutes: zone_minutes, early_minutes: 0)
+    }
+
     func date() throws -> Date {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -25,6 +30,19 @@ struct PhoneReminderPlan: Codable, Equatable {
     }
 }
 
+extension MoloTodoItem {
+    var offlinePlan: PhoneReminderPlan? { phone_plan ?? phone_choice }
+
+    var needsPhoneDate: Bool {
+        guard pending_op == nil else { return false }
+        if phone_choice != nil { return true }
+        guard ["candidate", "failed", "revoked"].contains(status) else { return false }
+        if due_kind == "unknown" { return true }
+        guard let date = try? phone_plan?.date() else { return false }
+        return date <= Date()
+    }
+}
+
 struct PhoneReminderError: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
@@ -37,6 +55,7 @@ enum ReminderMatch: Equatable { case missing, unchanged, edited, completed, dupl
     var localID: String? { get }
     func inspect(_ plan: PhoneReminderPlan, title: String) async throws -> ReminderMatch
     func create(_ plan: PhoneReminderPlan, title: String, date: Date) throws
+    func prepareDuplicateRemoval(_ own: PhoneReceipt, keeping plan: PhoneReminderPlan, title: String) throws -> String?
     func remove() throws
 }
 
@@ -45,6 +64,7 @@ enum ReminderMatch: Equatable { case missing, unchanged, edited, completed, dupl
     private let store = EKEventStore()
     private var list: EKCalendar?
     private var found: EKReminder?
+    private var duplicates: [EKReminder] = []
     var localID: String? { found?.calendarItemIdentifier }
 
     func inspect(_ plan: PhoneReminderPlan, title: String) async throws -> ReminderMatch {
@@ -56,9 +76,11 @@ enum ReminderMatch: Equatable { case missing, unchanged, edited, completed, dupl
             let account = plan.account.isEmpty ? "iCloud" : plan.account
             return calendar.source.title.caseInsensitiveCompare(account) == .orderedSame
         }
-        guard calendars.count == 1, let calendar = calendars.first, calendar.allowsContentModifications else {
-            throw PhoneReminderError("请确认 iCloud 中只有一个可写的「\(plan.list)」提醒列表")
+        guard let calendar = calendars.first else {
+            throw PhoneReminderError("手机未找到「\(plan.list)」列表，请在苹果提醒事项中检查账户和列表同步")
         }
+        guard calendars.count == 1 else { throw PhoneReminderError("有多个「\(plan.list)」列表，请先核对") }
+        guard calendar.allowsContentModifications else { throw PhoneReminderError("「\(plan.list)」列表只读，无法修改") }
         list = calendar
         let predicate = store.predicateForReminders(in: [calendar])
         let reminders: [EKReminder]? = await withCheckedContinuation { continuation in
@@ -67,8 +89,14 @@ enum ReminderMatch: Equatable { case missing, unchanged, edited, completed, dupl
         guard let reminders else { throw PhoneReminderError("暂时无法核对提醒，请稍后重试") }
         // Include completed items and renamed reminders. A matching tag always prevents another insert.
         let hits = reminders.filter { ($0.notes ?? "").contains(plan.tag) }
-        guard hits.count <= 1 else { return .duplicate }
+        guard hits.count <= 1 else { duplicates = hits; return .duplicate }
         guard let item = hits.first else { return .missing }
+        let result = try compare(item, plan: plan, title: title)
+        if result == .unchanged { found = item }
+        return result
+    }
+
+    private func compare(_ item: EKReminder, plan: PhoneReminderPlan, title: String) throws -> ReminderMatch {
         if item.isCompleted { return .completed }
         let due = try plan.date()
         let alarms = item.alarms ?? []
@@ -78,8 +106,19 @@ enum ReminderMatch: Equatable { case missing, unchanged, edited, completed, dupl
               !item.hasRecurrenceRules, item.priority == 0, item.url == nil, (item.location ?? "").isEmpty,
               hasDue, alarms.count == (plan.early_minutes > 0 ? 2 : 1),
               plan.early_minutes == 0 || hasEarly else { return .edited }
-        found = item
         return .unchanged
+    }
+
+    // Only the exact pair can be offered for a user-confirmed cleanup. The survivor must
+    // match the live Mac plan and the other ID must be the one this iPhone actually created.
+    func prepareDuplicateRemoval(_ own: PhoneReceipt, keeping plan: PhoneReminderPlan, title: String) throws -> String? {
+        guard duplicates.count == 2, let id = own.localID, !id.isEmpty,
+              let local = duplicates.first(where: { $0.calendarItemIdentifier == id }),
+              let survivor = duplicates.first(where: { $0.calendarItemIdentifier != id }),
+              try compare(local, plan: own.plan, title: own.title) == .unchanged,
+              try compare(survivor, plan: plan, title: title) == .unchanged else { return nil }
+        found = local
+        return survivor.calendarItemIdentifier
     }
 
     func create(_ plan: PhoneReminderPlan, title: String, date: Date) throws {
@@ -114,14 +153,29 @@ struct PhoneReceipt: Codable {
     var phase: Phase
     var confirmedVersion: Int?
     var localID: String?
+    // Preserve the cached plan for preflight on retry or revoke, even across relaunch.
+    struct Selection: Codable {
+        let source: PhoneReminderPlan
+        let originalDay: String
+    }
+    var selection: Selection? = nil
+    var createdHere: Bool? = nil
     var payload: [String: Any] {
-        ["todo_id": todo, "version": version, "dedup_key": plan.key, "due": plan.due,
+        var data: [String: Any] = ["todo_id": todo, "version": version, "dedup_key": plan.key, "due": plan.due,
          "action": removed ? "phone_revoked" : "phone_added", "idempotency_key": id, "previous": previous ?? "",
          "early_minutes": plan.early_minutes, "list": plan.list, "account": plan.account]
+        if let selection { data["original_day"] = selection.originalDay }
+        return data
     }
 }
 
 struct PhoneReceiptConflict: Error {}
+
+struct PhoneDuplicate: Error, Identifiable {
+    let id: String
+    let item: MoloTodoItem
+    let localDue, survivorID, survivorDue: String
+}
 
 struct PhoneReply: Decodable {
     let ok: Bool
@@ -190,7 +244,8 @@ struct PhoneReply: Decodable {
             latest = try await MoloAPI.get("/v1/molo/review?date=\(day)", as: MoloReviewDetailResp.self,
                                             timeout: 4, allowDemo: false, cacheResponse: false)
         } catch let error as URLError where [.timedOut, .networkConnectionLost, .notConnectedToInternet,
-                                              .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed].contains(error.code) {
+                                              .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                                              .dataNotAllowed, .internationalRoamingOff, .cannotLoadFromNetwork].contains(error.code) {
             return false // The link probe can lag behind a Mac shutdown.
         }
         let changed = PhoneReminderError("待办已更新，请刷新复盘后核对")
@@ -198,8 +253,8 @@ struct PhoneReply: Decodable {
         if let old, let previous = old.removed ? old.previous : old.id,
            fresh.op_token == "phone_added:" + previous, ["phone_added", "synced"].contains(fresh.status),
            fresh.version == old.version + 1 || fresh.version == old.version + 2 { return true }
-        guard fresh.version == (old?.version ?? item.version), fresh.phone_plan == plan,
-              fresh.status == item.status, fresh.pending_op == nil else { throw changed }
+        guard fresh.version == (old?.version ?? item.version), fresh.offlinePlan == plan,
+              fresh.status == item.status, fresh.op_token == item.op_token, fresh.pending_op == nil else { throw changed }
         return true
     }
 
@@ -209,8 +264,8 @@ struct PhoneReply: Decodable {
 
     /// A late receipt can conflict after a subsequent web action. Unlock only a
     /// newer, stable review that agrees with both the live Mac and this phone.
-    /// Retain the block for older cached reviews. Never replay an Apple write.
-    func recheck(_ item: MoloTodoItem) async throws -> String {
+    /// Retain the block for older cached reviews. Cleanup needs a separate confirmation.
+    func recheck(_ item: MoloTodoItem, confirming choice: PhoneDuplicate? = nil) async throws -> String {
         let id = item.todo_id
         guard !busy.contains(id), var record = receipt(for: item), record.phase == .conflict,
               item.version > record.version, item.pending_op == nil, ["synced", "revoked"].contains(item.status),
@@ -228,6 +283,34 @@ struct PhoneReply: Decodable {
         let native = makeStore()
         let match = try await native.inspect(plan, title: item.title)
         guard current(session, epoch), entries[id]?.id == record.id else { throw CancellationError() }
+        if match == .duplicate {
+            guard item.status == "synced", !record.removed, record.createdHere == true,
+                  let survivor = try native.prepareDuplicateRemoval(record, keeping: plan, title: item.title),
+                  !survivor.isEmpty, survivor != record.localID, native.localID == record.localID else {
+                throw PhoneReminderError("发现重复提醒，内容或身份无法确认，请在苹果提醒事项中核对")
+            }
+            guard let choice else {
+                throw PhoneDuplicate(id: record.id, item: item, localDue: record.plan.due,
+                                     survivorID: survivor, survivorDue: plan.due)
+            }
+            guard choice.id == record.id, choice.item.todo_id == id, choice.item.version == item.version,
+                  choice.survivorID == survivor, choice.localDue == record.plan.due, choice.survivorDue == plan.due else {
+                throw PhoneReminderError("提醒已变化，请重新核对")
+            }
+            try native.remove()
+            record.confirmedVersion = item.version
+            record.localID = survivor
+            record.createdHere = false
+            try put(record, for: id)
+            return "已移除手机重复项，保留 Mac 提醒"
+        }
+        guard choice == nil else { throw PhoneReminderError("提醒已变化，请重新核对") }
+        // A single identical local copy does not prove that the web copy has arrived.
+        // Keep a conflicting add locked while iCloud may still be delivering a second item.
+        if item.status == "synced", !record.removed, record.createdHere != false,
+           item.op_token != "phone_added:" + record.id {
+            throw PhoneReminderError("暂时无法确认两端是否为同一条，请等待 iCloud 同步后再核对")
+        }
         guard (item.status == "revoked" && match == .missing) ||
               (item.status == "synced" && match == .unchanged &&
                (record.localID == nil || record.localID == native.localID)) else {
@@ -239,7 +322,7 @@ struct PhoneReply: Decodable {
         return "已核对，待办状态已更新"
     }
 
-    func perform(_ item: MoloTodoItem, remove: Bool) async throws -> String {
+    func perform(_ item: MoloTodoItem, remove: Bool, chosenDue: String = "") async throws -> String {
         let id = item.todo_id
         if token.isEmpty || url == nil { reload() }
         guard !DemoV5.on, !token.isEmpty, token == Config.token, !busy.contains(id) else { throw CancellationError() }
@@ -252,18 +335,43 @@ struct PhoneReply: Decodable {
         if let old, old.phase != .prepared, (!remove || old.removed) {
             return old.removed ? "已撤销，等待核对" : "已加入提醒，无需重复添加"
         }
-        guard let plan = old?.plan ?? item.phone_plan else { throw PhoneReminderError("请先连接 Mac 更新待办") }
-        let checked = try await preflight(item, old: old, plan: plan)
-        guard current(session, epoch) else { throw CancellationError() }
-        let due = try plan.date()
-        let title = old?.title ?? item.title
-        guard old != nil || (remove ? item.status == "synced" : ["candidate", "failed", "revoked"].contains(item.status)) else {
+        guard let source = old?.selection?.source ?? old?.plan ?? item.offlinePlan else {
+            throw PhoneReminderError("请先连接 Mac 更新待办")
+        }
+        let canAdd = ["candidate", "failed", "revoked"].contains(item.status)
+            || (item.status == "skipped_past" && item.phone_choice != nil)
+        guard old != nil || (item.pending_op == nil && (remove ? item.status == "synced" : canAdd)) else {
             throw PhoneReminderError("待办状态已变化，请刷新复盘")
         }
+        var plan = old?.plan ?? source
+        var selection = old?.selection
+        if old == nil && !remove && item.needsPhoneDate {
+            guard !chosenDue.isEmpty else { throw PhoneReminderError("请重新选择未来的提醒时间") }
+            plan = source.choosing(chosenDue)
+            selection = .init(source: source, originalDay: item.due_date ?? "")
+        } else if !chosenDue.isEmpty {
+            throw PhoneReminderError("待办状态已变化，请重新核对时间")
+        }
+        let due = try plan.date()
+        let title = old?.title ?? item.title
+        let checked = try await preflight(item, old: old, plan: source)
+        guard current(session, epoch) else { throw CancellationError() }
         let native = makeStore()
         let match = try await native.inspect(plan, title: title)
         guard current(session, epoch) else { throw CancellationError() }
-        guard match != .duplicate else { throw PhoneReminderError("存在多条同标识提醒，请手动核对") }
+        if match == .duplicate {
+            // A second iCloud copy can arrive after a same-time web add looked reconciled.
+            if old == nil, remove, var earlier = entries[id], earlier.createdHere == true,
+               earlier.phase == .conflict, earlier.confirmedVersion == item.version {
+                earlier.confirmedVersion = nil
+                try put(earlier, for: id)
+                throw PhoneReminderError("发现两条提醒，请点核对后选择保留项")
+            }
+            throw PhoneReminderError("存在多条同标识提醒，请手动核对")
+        }
+        if !remove && selection != nil && (match == .edited || match == .completed) {
+            throw PhoneReminderError("苹果提醒事项中已有不同时间、已修改或已完成的记录，请核对，未重复添加")
+        }
         if !remove && match == .missing && old?.phase == .prepared && !checked {
             throw PhoneReminderError("上次写入结果不确定，请连接 Mac 核对后重试")
         }
@@ -276,16 +384,27 @@ struct PhoneReply: Decodable {
         if remove && match != .unchanged && !(old?.phase == .prepared && old?.removed == true && match == .missing) {
             throw PhoneReminderError(match == .missing ? "手机尚未找到这条提醒，请等待 iCloud 同步" : "提醒已完成或修改，已保留")
         }
-        if !remove && match == .missing && due <= Date() { throw PhoneReminderError("提醒时间已过，请调整时间") }
+        if !remove && match == .missing && due <= Date() {
+            // A failed save can leave a prepared receipt. Release it only after both
+            // the live Mac and EventKit confirm that no write is visible.
+            if let old, old.phase == .prepared, checked, old.version == item.version,
+               item.offlinePlan == source, item.pending_op == nil, canAdd {
+                try put(nil, for: id)
+            }
+            throw PhoneReminderError("提醒时间已过，请重新选择时间")
+        }
         var record = PhoneReceipt(id: UUID().uuidString, todo: id, title: title, plan: plan,
                                   version: old?.version ?? item.version, removed: remove,
                                   previous: old?.removed == true ? old?.previous : old?.id, phase: .prepared,
-                                  localID: native.localID)
+                                  localID: native.localID, selection: selection)
         try put(record, for: id)
         if remove && match == .unchanged {
             try native.remove()
         } else if !remove && match == .missing {
             try native.create(plan, title: title, date: due)
+            record.createdHere = true
+        } else if !remove && old == nil {
+            record.createdHere = false // Matched an existing item before any attempted write.
         }
         record.localID = native.localID
         record.phase = .pending
@@ -312,6 +431,7 @@ struct PhoneReply: Decodable {
                 guard native.canReadWithoutPrompt,
                       let match = try? await native.inspect(record.plan, title: record.title),
                       current(session, epoch), !busy.contains(id), entries[id]?.id == record.id,
+                      record.selection == nil || match == .unchanged || match == .missing,
                       match != .duplicate, (match == .missing) == record.removed else { continue }
                 record.localID = native.localID
                 record.phase = .pending

@@ -95,6 +95,68 @@ class PhoneReminders(unittest.TestCase):
         self.assertEqual(code, 409)
         self.assertEqual(self.row()["pending_op"], "phone_added")
 
+    def test_picked_time_concurrent_replay_and_revoke_after_lost_ack(self):
+        choice = dict(original_day="2099-01-02", due="2099-01-04 15:10")
+        for bad in [dict(original_day=""), dict(version=2), dict(early_minutes=30), dict(original_day=None)]:
+            self.assertGreaterEqual(self.send(**{**choice, **bad})[0], 400)
+        self.assertEqual(self.send(due=choice["due"])[0], 409)
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            replies = list(pool.map(lambda _: self.send(**choice), range(12)))
+        self.assertTrue(all(code == 200 for code, _ in replies))
+        self.assertEqual(self.row()["version"], 2)
+        self.probe("MISSING")
+        self.probe("FOUND:mac-id")
+        self.assertEqual(self.send(**choice)[1]["status"], "synced")
+        row = self.row()
+        self.assertEqual((row["date"], row["due_date"], row["due_time"], row["due_kind"]),
+                         ("2099-01-01", "2099-01-04", "15:10", "clock"))
+        self.assertEqual(rem.phone_plan(row, self.cfg)["early_minutes"], 0)
+        revoke = dict(choice, action="phone_revoked", previous="phone-001", idempotency_key="phone-002")
+        self.assertEqual(self.send(**dict(revoke, previous="other"))[0], 409)
+        self.assertEqual(self.send(**revoke)[0], 200)
+        self.assertEqual(self.send(**choice)[0], 409)
+        self.probe("MISSING")
+        self.assertEqual(self.send(**revoke)[1]["status"], "revoked")
+        self.assertEqual(self.calls, ["lookup"] * 3)
+
+    def test_skipped_past_offline_revoke_before_first_upload(self):
+        with self.store.write_tx() as db:
+            db.execute("update todos set status='skipped_past',due_date='2000-01-03'")
+        self.assertIsNone(rem.phone_plan(self.row(), self.cfg))
+        self.assertEqual(rem.phone_plan(self.row(), self.cfg, for_selection=True)["due"], "")
+        self.assertEqual(self.send(due="2000-01-03 08:00")[0], 409)
+        # By reconnect time even the new date can have passed.
+        choice = dict(original_day="2000-01-03", due="2000-01-04 11:00")
+        self.assertEqual(self.send(**choice, action="phone_revoked", previous="phone-001",
+                                   idempotency_key="phone-002")[0], 200)
+        self.assertEqual(self.send(**choice)[0], 409)
+        self.probe("MISSING")
+        self.assertEqual(self.row()["status"], "revoked")
+
+    def test_unknown_choice_route_and_old_clients(self):
+        import asyncio
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
+        self.addCleanup(sys.path.pop, 0)
+        import molo_review_api as api
+        with self.store.write_tx() as db:
+            db.execute("insert into day_plans(date) values('2099-01-01')")
+            db.execute("update todos set due_date='',due_time='',due_kind='unknown'")
+        for disabled in [dict(enabled=False), dict(use_eventkit=False), dict(account_id="mac-only")]:
+            self.assertIsNone(rem.phone_plan(self.row(), {"reminders": disabled}, for_selection=True))
+        with mock.patch.object(api, "_resolve_paths_and_cfg", return_value=(self.cfg, self.root, self.root)):
+            req = mock.Mock(query={"date": "2099-01-01"})
+            item = json.loads(asyncio.run(api.handle_get_review(req)).text)["todos"][0]
+            self.assertIsNone(item["phone_plan"])
+            plan = item["phone_choice"]
+            self.assertEqual((plan["key"], plan["due"]), (self.key, ""))
+            payload = dict(self.receipt, original_day="", due="2099-02-03 11:30", account=plan["account"])
+            for name, code in [("wrong", 409), (plan["list"], 200), (plan["list"], 200)]:
+                req.json = mock.AsyncMock(return_value=dict(payload, list=name))
+                self.assertEqual(asyncio.run(api.handle_todo_action(req)).status, code)
+            self.probe("FOUND:mac-local")
+            self.assertEqual(rem.phone_plan(self.row(), self.cfg)["due"], payload["due"])
+
     def test_schedule(self):
         with mock.patch.object(rem, "is_workday_date", return_value=True):
             plan = rem.phone_plan(self.row(), self.cfg)

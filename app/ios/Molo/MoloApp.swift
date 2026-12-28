@@ -38,6 +38,7 @@ struct RootView: View {
             SummaryV5View().tabItem { Label("总结", systemImage: "sparkles") }.tag(2)
             SettingsView().tabItem { Label("设置", systemImage: "gearshape") }.tag(3)
         }
+        .task(id: app.daySession) { await ReminderCacheUpgrade.run() }
         .task(id: app.daySession) {
             while !Task.isCancelled && !app.demoDay {
                 await PhoneReminders.shared.flush()

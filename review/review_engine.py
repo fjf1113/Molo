@@ -2678,7 +2678,7 @@ def load_review_for_api(
         "stages": stages,
         "todos": [dict(r, phone_plan=molo_reminders.phone_plan(dict(r), cfg, any(
             m[0] == r["todo_id"] or (not m[0] and m[1] and m[1] == molo_reminders.normalize_text(r["title"])) for m in moves
-        ))) for r in t_rows],
+        )), phone_choice=molo_reminders.phone_plan(dict(r), cfg, for_selection=True)) for r in t_rows],
         "playbook_cards": [dict(r) for r in pb_rows],
         "context_marks": store.list_context_marks(date_str),
         "speaker_personas": store.list_speaker_personas(),

@@ -453,6 +453,7 @@ final class AppModel: ObservableObject {
             store.reportClientStatusNow()
             MoloMarkQueue.shared.flush()
             Task { await PhoneReminders.shared.flush() }
+            Task { await ReminderCacheUpgrade.run() }
             Task { await MoloPersonaStore.shared.refresh() }
         }
         DayArchive.shared.onMarkChange = { [weak self] id in

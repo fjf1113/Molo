@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import SwiftUI
+import Combine
 
 // MARK: - Molo Phase 1C 数据模型
 
@@ -81,6 +82,7 @@ struct MoloStageRun: Codable {
 
 struct MoloTodoItem: Codable, Identifiable {
     var due_kind: String? = nil
+    var phone_choice: PhoneReminderPlan? = nil
     let phone_plan: PhoneReminderPlan?
     let op_token: String?
     let pending_op: String?
@@ -539,9 +541,11 @@ enum MoloReviewCache {
         return "rev_" + safe + ".json"
     }
 
-    static func save(_ path: String, data: Data) {
+    static func save(_ path: String, data: Data, replacing old: Data? = nil) {
         let u = dir.appendingPathComponent(fileName(for: path))
         q.sync {
+            // Never let a slow cache upgrade replace a newer foreground response.
+            if let old, (try? Data(contentsOf: u)) != old { return }
             try? data.write(to: u, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
@@ -637,17 +641,23 @@ enum MoloAPI {
         return Cache.load(cacheKey(path), as: T.self)
     }
 
-    static func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval = 15, allowDemo: Bool = true, cacheResponse: Bool = true) async throws -> T {
+    static func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval = 15, allowDemo: Bool = true, cacheResponse: Bool = true, replacing old: Data? = nil) async throws -> T {
         if DemoV5.on {
             guard allowDemo, let d = DemoV5.response(path, method: "GET") else {
                 throw Server.Failure(errorDescription: "演示模式不连接真实服务")
             }
             return try JSONDecoder().decode(T.self, from: d)
         }
-        await Server.ready()
         let startToken = Config.token
         let startEpoch = MoloReviewCache.epoch
-        var r = try Server.request(path)
+        await Server.ready()
+        if old != nil && (DemoV5.on || startToken != Config.token || startEpoch != MoloReviewCache.epoch) {
+            throw CancellationError()
+        }
+        let request: URLRequest
+        do { request = try Server.request(path) }
+        catch where !allowDemo && apiBase.value == nil { throw URLError(.notConnectedToInternet) }
+        var r = request
         r.timeoutInterval = timeout
         let (data, resp) = try await URLSession.shared.data(for: r)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -660,7 +670,7 @@ enum MoloAPI {
         let decoded = try JSONDecoder().decode(T.self, from: data)
         if cacheResponse && !DemoV5.on && !startToken.isEmpty && Config.token == startToken && MoloReviewCache.epoch == startEpoch {
             if isReviewCachePath(path) {
-                MoloReviewCache.save(path, data: data)
+                MoloReviewCache.save(path, data: data, replacing: old)
             } else if !path.hasPrefix("/v1/molo/marks?") {
                 Cache.save(cacheKey(path), data)
             }
@@ -694,6 +704,57 @@ enum MoloAPI {
             throw Server.Failure(errorDescription: msg)
         }
         return try JSONDecoder().decode(T.self, from: data)
+    }
+}
+
+/// Backfill old daily files on connection, even when the user never opens Summary.
+/// Use the paired Mac's plan and key. A missing plan is not permission to guess an account.
+@MainActor enum ReminderCacheUpgrade {
+    static let upgradedDay = PassthroughSubject<String, Never>()
+    private static var running = false
+    private static var completedEpoch: UInt64?
+
+    static func run() async {
+        let epoch = MoloReviewCache.epoch
+        let token = Config.token
+        func active() -> Bool {
+            !Task.isCancelled && !DemoV5.on && !token.isEmpty && token == Config.token
+                && epoch == MoloReviewCache.epoch && ServerLink.shared.active != nil
+        }
+        guard !running, completedEpoch != epoch, active() else { return }
+        running = true
+        defer { running = false }
+        var failed = false
+        let days = MoloReviewCache.cachedDailyDates().sorted(by: >)
+        for day in days {
+            guard active() else { return }
+            let path = "/v1/molo/review?date=\(day)"
+            guard let old = await readLegacy(path), active() else { continue }
+            do {
+                _ = try await MoloAPI.get(path, as: MoloReviewDetailResp.self, timeout: 10,
+                                          allowDemo: false, replacing: old)
+                guard active() else { return }
+                upgradedDay.send(day)
+            } catch {
+                if error is URLError { return }
+                failed = true
+            }
+        }
+        if active() && !failed { completedEpoch = epoch }
+    }
+
+    nonisolated private static func readLegacy(_ path: String) async -> Data? {
+        guard let data = MoloReviewCache.loadRaw(path),
+              let review = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let todos = review["todos"] as? [[String: Any]] else { return nil }
+        // New responses include phone_choice even when explicitly null (disabled or ineligible).
+        let missing = todos.contains { row in
+            guard let state = row["status"] as? String,
+                  ["candidate", "revoked", "failed", "skipped_past", "synced"].contains(state) else { return false }
+            return row["phone_choice"] == nil && !(row["phone_plan"] is [String: Any])
+                && !(row["pending_op"] is String)
+        }
+        return missing ? data : nil
     }
 }
 

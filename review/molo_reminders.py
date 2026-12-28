@@ -933,26 +933,37 @@ def reminder_notes(row: dict[str, Any]) -> str:
     return f"来源原话（{row['date']} / {row['category']}）：{row['source_quote']}\n[molo:{row['dedup_key']}]"
 
 
-def phone_plan(row: dict[str, Any], cfg: dict[str, Any], rescheduled: bool = False) -> Optional[dict[str, Any]]:
+def phone_plan(row: dict[str, Any], cfg: dict[str, Any], rescheduled: bool = False,
+               *, for_selection: bool = False) -> Optional[dict[str, Any]]:
     """Freeze the Mac's calendar/holiday rules when caching a daily review."""
     status = row["status"]
+    # Keep incomplete plans separate so older clients cannot write a placeholder date.
+    needs_choice = status == "skipped_past" or (status == "candidate" and row.get("due_kind") == "unknown")
+    if needs_choice != for_selection or (needs_choice and row.get("apple_reminder_id")):
+        return None
     if (row.get("created_by") != "molo" or row.get("pending_op")
-            or status not in ("candidate", "revoked", "failed", "synced")
+            or status not in ("candidate", "revoked", "failed", "synced", "skipped_past")
             or not re.fullmatch(r"[0-9a-f]{16}", row.get("dedup_key") or "")):
         return None
     rc = cfg.get("reminders") or {}
     # A Mac-only account identifier is not a portable iPhone account selector.
     if str(rc.get("account_id") or "").strip() and not str(rc.get("account_name") or "").strip():
         return None
-    if not rc.get("use_eventkit", True):
+    if not rc.get("use_eventkit", True) or (status != "synced" and not rc.get("enabled", True)):
         return None
+    plan = {
+        "key": row["dedup_key"], "list": rc.get("list_name") or "Molo",
+        "account": str(rc.get("account_name") or "").strip(),
+        "zone_minutes": round(float(cfg.get("timezone_offset_hours", 8)) * 60),
+        "notes": reminder_notes(row),
+    }
+    if for_selection:
+        return dict(plan, due="", early_minutes=0)
     try:
         day = dt.date.fromisoformat(row["due_date"])
     except (ValueError, TypeError):
         return None
     sched = resolve_reminder_schedule(cfg, day)
-    if not sched["enabled"] and status != "synced":
-        return None
     time = row["due_time"] if rescheduled or row.get("due_kind") == "clock" else sched["apple_due_time"]
     due = f"{day} {time}"
     if status == "synced":
@@ -960,13 +971,7 @@ def phone_plan(row: dict[str, Any], cfg: dict[str, Any], rescheduled: bool = Fal
     early = sched["early_offset_min"] if row.get("due_kind") != "clock" and due.endswith(" " + sched["apple_due_time"]) else 0
     if status == "synced" and row.get("last_synced_early_minutes") is not None:
         early = row["last_synced_early_minutes"]
-    return {
-        "key": row["dedup_key"], "list": rc.get("list_name") or "Molo",
-        "account": str(rc.get("account_name") or "").strip(),
-        "due": due, "zone_minutes": round(float(cfg.get("timezone_offset_hours", 8)) * 60),
-        "early_minutes": early,
-        "notes": reminder_notes(row),
-    }
+    return dict(plan, due=due, early_minutes=early)
 
 
 def receive_phone_receipt(store: MoloStateStore, data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -976,6 +981,9 @@ def receive_phone_receipt(store: MoloStateStore, data: dict[str, Any]) -> tuple[
     early = data.get("early_minutes", 0)
     if type(early) is not int or not 0 <= early <= 1440:
         return 400, {"error": "invalid_alarm"}
+    picked = "original_day" in data
+    if picked and (early or not isinstance(data["original_day"], str)):
+        return 400, {"error": "invalid_selection"}
     if (op not in ("phone_added", "phone_revoked") or not isinstance(due, str)
             or not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{16}", key)
             or not isinstance(previous, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{0,80}", previous)):
@@ -988,7 +996,7 @@ def receive_phone_receipt(store: MoloStateStore, data: dict[str, Any]) -> tuple[
         return 400, {"error": "invalid_due"}
     with store.write_tx() as conn:
         row = conn.execute("select * from todos where todo_id=?", (tid,)).fetchone()
-        if not row or row["created_by"] != "molo" or key != row["dedup_key"] or due[:10] != row["due_date"]:
+        if not row or row["created_by"] != "molo" or key != row["dedup_key"]:
             return 409, {"error": "提醒与复盘不匹配，请核对原生提醒事项"}
         # Keep the receipt identity through reconciliation. A late ACK cannot replay the OS action.
         receipt = f"{op}:{token}"
@@ -996,8 +1004,13 @@ def receive_phone_receipt(store: MoloStateStore, data: dict[str, Any]) -> tuple[
             return 200, {"ok": True, "version": row["version"], "status": row["status"]}
         version = data["version"]
         candidate = row["status"] in ("candidate", "revoked", "failed")
-        allowed = (row["version"] == version and not row["pending_op"] and
-                   (candidate if op == "phone_added" else row["status"] == "synced" or (candidate and bool(previous))))
+        # The phone already wrote the selected time. A delayed receipt may arrive after it fired.
+        if picked:
+            candidate = candidate or (row["status"] == "skipped_past" and not row["apple_reminder_id"])
+        original_day = data.get("original_day", due[:10])
+        allowed = (row["version"] == version and not row["pending_op"] and original_day == row["due_date"]
+                   and ((candidate and (op == "phone_added" or bool(previous)))
+                        or (not picked and op == "phone_revoked" and row["status"] == "synced")))
         # Removed on phone before the add receipt was acknowledged, including a lost HTTP response.
         if (op == "phone_revoked" and previous and row["op_token"] == "phone_added:" + previous
                 and row["status"] in ("phone_added", "synced") and row["version"] in (version + 1, version + 2)
@@ -1007,9 +1020,10 @@ def receive_phone_receipt(store: MoloStateStore, data: dict[str, Any]) -> tuple[
             return 409, {"error": "待办已变更，请核对原生提醒事项"}
         conn.execute(
             "update todos set status=?,pending_op=?,op_token=?,manual_locked=1,api_op_token='',"
-            "last_synced_due=?,last_synced_early_minutes=?,last_synced_title=title,due_time=?,apple_reminder_id=null,"
+            "last_synced_due=?,last_synced_early_minutes=?,last_synced_title=title,due_date=?,due_kind=?,"
+            "due_time=?,apple_reminder_id=null,"
             "conflict_reason=null,version=version+1,updated_ms=? where todo_id=?",
-            (op, op, receipt, due, early, due[11:], now_ms(), tid))
+            (op, op, receipt, due, early, due[:10], "clock" if picked else row["due_kind"], due[11:], now_ms(), tid))
         _bump_daily_outbox_in_tx(store, conn, row["date"])
         return 200, {"ok": True, "version": row["version"] + 1, "status": op}
 
