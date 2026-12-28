@@ -347,7 +347,12 @@ final class MoloReviewsVM: ObservableObject {
         if !DemoV5.on && (td.phone_plan != nil || phone.receipt(for: td) != nil) {
             let epoch = MoloReviewCache.epoch
             do {
-                let message = try await phone.perform(td, remove: action == "revoke")
+                let message: String
+                if action == "recheck" {
+                    message = try await phone.recheck(td)
+                } else {
+                    message = try await phone.perform(td, remove: action == "revoke")
+                }
                 guard epoch == MoloReviewCache.epoch, !DemoV5.on else { return }
                 toast = message
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -1315,7 +1320,8 @@ struct MoloTodoRowView: View {
     private var action: String? {
         if let r = receipt {
             if r.phase == .prepared { return r.removed ? "revoke" : "promote" }
-            if r.phase == .conflict || r.removed { return nil }
+            if r.phase == .conflict { return "recheck" }
+            if r.removed { return nil }
             return "revoke"
         }
         guard td.pending_op == nil else { return nil }
@@ -1346,7 +1352,8 @@ struct MoloTodoRowView: View {
             }
             Spacer(minLength: 6)
             if let action {
-                let button = receipt?.phase == .prepared ? "重试" : (action == "promote" ? "加入提醒" : "撤销")
+                let button = action == "recheck" ? "核对" :
+                    (receipt?.phase == .prepared ? "重试" : (action == "promote" ? "加入提醒" : "撤销"))
                 Button(button) { onAction(action) }
                     .font(.system(size: 12, weight: .semibold))
                     .padding(.horizontal, 10).padding(.vertical, 6)

@@ -59,14 +59,30 @@ create view if not exists active_hr as
  and abs(c.v-h.v)<0.0001)
  union all select kind,t_ms,end_ms,v,null,'health_export' from health_samples
  where deleted=0 and kind in ('hr','hrv');
-create view if not exists active_health as
+-- Replace the projection atomically on upgrade. Do not rewrite legacy samples.
+begin;
+drop view if exists active_health;
+create view active_health as
  select device,kind,t_ms,end_ms,v,s,src from health h
  where not exists (select 1 from health_samples c where c.kind=h.kind
  and c.t_ms>=h.t_ms/1000*1000 and c.t_ms<h.t_ms/1000*1000+1000
+ and (h.kind!='workout' or c.uid not in (select uid from health_duplicate_workouts))
  and (h.kind!='sleep' or (c.end_ms/1000=h.end_ms/1000 and c.v=h.v)))
+ -- A second app may start recording a workout slightly later. Use the same
+ -- 80% overlap rule as the editable marks, including known deleted intervals.
+ and not (h.kind='workout' and h.end_ms>h.t_ms and exists (
+   select 1 from health_samples c where c.kind='workout'
+   and c.t_ms>h.t_ms-604800000 and c.t_ms<h.end_ms and c.end_ms>h.t_ms
+   and c.uid not in (select uid from health_duplicate_workouts)
+   -- A tombstone can no longer be ranked against live duplicates. Only
+   -- suppress a comparable legacy copy, not a different, shorter session.
+   and (min(c.end_ms,h.end_ms)-max(c.t_ms,h.t_ms))*5
+       >=4*case when c.deleted=1 then max(c.end_ms-c.t_ms,h.end_ms-h.t_ms)
+                else min(c.end_ms-c.t_ms,h.end_ms-h.t_ms) end))
  union all select 'icloud',kind,t_ms,end_ms,v,s,'health_export' from health_samples
  where deleted=0 and kind not in ('hr','hrv')
  and (kind!='workout' or uid not in (select uid from health_duplicate_workouts));
+commit;
 """
 
 

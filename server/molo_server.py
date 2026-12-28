@@ -2810,14 +2810,20 @@ def sleep_runs(a, b):
     rows = [
         (t, e, int(v))
         for t, e, v in db.execute(
-            "select t_ms, end_ms, v from active_health where kind='sleep' and v is not null and end_ms>? and t_ms<? order by t_ms",
+            "select t_ms, end_ms, v from active_health where kind='sleep' and v is not null and end_ms>? and t_ms<? "
+            "order by t_ms, end_ms desc, v",
             (a - 16 * 3600_000, b + 16 * 3600_000),
         ).fetchall()
     ]
     staged = any(int(v) in (3, 4, 5) for _, _, v in rows)
     asleep = (3, 4, 5) if staged else (1, 3, 4, 5)
-    runs = []
+    runs, awake = [], []
     for t, e, v in rows:
+        if v == 2 and e > t:
+            if awake and t <= awake[-1][1]:
+                awake[-1][1] = max(awake[-1][1], e)
+            else:
+                awake.append([t, e])
         if int(v) not in asleep:
             continue
         if runs and t - runs[-1]["b"] <= 30 * 60_000:
@@ -2829,14 +2835,28 @@ def sleep_runs(a, b):
         if r["b"] - r["a"] < 20 * 60_000 or r["b"] <= a or r["a"] >= b:
             continue
         st, wake = {}, 0
+        # Different devices may export the same sleep interval under different
+        # UUIDs. Count each instant once, extending an overlapping stage only
+        # by its uncovered tail. Keep gaps and real awakenings separate.
+        covered_until = r["a"]
         for t, e, v in rows:
-            v = int(v)
-            if v == 0 or (staged and v == 1) or (not staged and v in (3, 4, 5)):
+            if v not in asleep or e <= covered_until or t >= r["b"]:
                 continue
-            o = min(e, r["b"]) - max(t, r["a"])
+            # Count awake time only in gaps between sleep samples. A second
+            # device may report "awake" across an entire recorded sleep stage.
+            if t > covered_until:
+                for x, y in awake:
+                    if x >= t:
+                        break
+                    gap = min(t, y) - max(covered_until, x)
+                    if gap > 0:
+                        st["醒着"] = st.get("醒着", 0) + gap
+                        wake += 1
+            end = min(e, r["b"])
+            o = end - max(t, covered_until)
             if o > 0:
                 st[SLEEP_STAGE[v]] = st.get(SLEEP_STAGE[v], 0) + o
-                wake += v == 2
+                covered_until = end
         out.append({"a": r["a"], "b": r["b"], "asleep_min": round(sum(x for k, x in st.items() if k != "醒着") / 60000),
                     "stages": {k: round(x / 60000) for k, x in st.items()}, "wake_n": wake})
     return out

@@ -179,6 +179,40 @@ class TestSync(unittest.TestCase):
             self.assertEqual(self.db.execute("select count(*) from " + tab).fetchone()[0], 1)
         self.assertEqual(self.db.execute("select count(*) from health").fetchone()[0], 1)
 
+    def test_workout_mode_switch_preserves_adjacent_and_deleted_sessions(self):
+        self.worker.run("shortcut")
+        self.db.executemany(
+            "insert into health values('phone','workout',?,?,2700,null,'ios_shortcut_1')",
+            [(A, A + 2700000), (A + 2700000, A + 5400000)],
+        )
+        self.db.commit()
+        session = workout(1, 1, 45)
+        self.export([session])
+        self.worker.run("icloud", scan=True)
+
+        def sources():
+            return self.db.execute("select src from active_health order by t_ms").fetchall()
+
+        self.assertEqual(sources(), [("health_export",), ("ios_shortcut_1",)])
+        self.export([], 2, [session], "removed")
+        self.scan()
+        self.worker.run("shortcut")
+        self.assertEqual(sources(), [("ios_shortcut_1",)])
+        self.assertEqual(self.db.execute("select count(*) from health").fetchone()[0], 2)
+
+    def test_suppressed_cloud_tail_does_not_mask_next_shortcut_session(self):
+        self.db.execute("insert into health values('phone','workout',?,?,600,null,'ios_shortcut_1')",
+                        (A + 3600000, A + 4200000))
+        self.db.commit()
+        self.export([workout(1, 0, 60), workout(2, 16, 70)])
+        self.scan()
+        self.assertEqual(self.db.execute("select src from active_health order by t_ms").fetchall(),
+                         [("health_export",), ("ios_shortcut_1",)])
+        self.export([], 2, [workout(2, 16, 70)], "del")
+        self.scan()
+        self.assertEqual(self.db.execute("select src from active_health order by t_ms").fetchall(),
+                         [("health_export",), ("ios_shortcut_1",)])
+
     def test_point_mark_in_either_order(self):
         self.mark("early", end=None)
         self.export([workout(), workout(2, 60, 90)])
@@ -212,6 +246,30 @@ class TestSync(unittest.TestCase):
         self.assertEqual(len(self.marks()), 1)
         self.assertEqual(self.marks()[0]["start_ms"], A + 60000)
 
+    def test_sleep_overlap_does_not_double_count_minutes(self):
+        self.export([
+            dict(id=str(uuid.UUID(int=i)), start=iso(i), end=iso(30+i), metric="sleep", category="deep")
+            for i in range(2)
+        ] + [
+            dict(id=str(uuid.UUID(int=9)), start=iso(-1), end=iso(37), metric="sleep", category="awake"),
+            dict(id=str(uuid.UUID(int=10)), start=iso(35), end=iso(40), metric="sleep", category="awake"),
+            dict(id=str(uuid.UUID(int=11)), start=iso(40), end=iso(45), metric="sleep", category="core"),
+        ])
+        self.scan()
+        env = dict(os.environ, MOLO_HOME=str(self.folder.parent), MOLO_DATA=str(self.folder.parent / "server"),
+                   MOLO_HEALTH_DIR=str(self.folder), MOLO_REVIEW_CONFIG=str(self.folder.parent / "config.json"))
+        script = """
+import sqlite3, sys
+import molo_server as s
+s.db = sqlite3.connect(sys.argv[1])
+a = int(sys.argv[2])
+run, = s.sleep_runs(a, a + 3600000)
+assert run["asleep_min"] == 36 and run["stages"] == {"深睡": 31, "醒着": 9, "核心": 5}, run
+assert run["wake_n"] == 1, run
+"""
+        subprocess.run([sys.executable, "-c", script, str(self.worker.path), str(A)], cwd=ROOT / "server",
+                       env=env, check=True, timeout=30)
+
     def test_http_mode_and_roles(self):
         script = """
 import asyncio, json, hashlib
@@ -236,6 +294,14 @@ async def check():
         for mode, code in [('icloud',409),('shortcut',200),('off',409)]:
             r=await c.post(path,headers=owner,json={'mode':mode})
             assert r.status==200 and (await r.json())['mode']==mode
+            if mode == 'shortcut':
+                bad_loc={'t':1766620800000,'lat':1,'lon':2}
+                for url, bad in [('/v1/context', {'loc':[bad_loc], 'hr':[{}]}),
+                                 ('/v1/health', {'samples':[{'kind':'sleep'}]}),
+                                 ('/v1/hr', {'samples':[{'kind':'hr'}]})]:
+                    r=await c.post(url, headers=owner, json=bad)
+                    assert r.status==400 and not s.db.in_transaction, (url,r.status)
+                    assert s.db.execute('select count(*) from track').fetchone()[0]==0
             for url in ['/v1/hr','/v1/health']:
                 payload={'samples':[{'kind':'hr','t':1766620800000,'v':72}]} if url.endswith('hr') else {'samples':[{'kind':'sleep','t':1766620800000,'end':1766620860000,'v':4}]}
                 assert (await c.post(url,headers=headers,json=payload)).status==code

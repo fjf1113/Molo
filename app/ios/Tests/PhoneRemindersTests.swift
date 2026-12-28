@@ -35,8 +35,10 @@ struct MoloReviewDetailResp: Decodable { let todos: [MoloTodoItem]? }
     var saves = 0, deletes = 0
     var interrupted = false
     var reject = false
+    var duringInspection: (() -> Void)?
     func inspect(_ plan: PhoneReminderPlan, title: String) async throws -> ReminderMatch {
         try await Task.sleep(nanoseconds: 5_000_000)
+        duringInspection?()
         return match
     }
     func create(_ plan: PhoneReminderPlan, title: String, date: Date) throws {
@@ -151,5 +153,72 @@ struct MoloReviewDetailResp: Decodable { let todos: [MoloTodoItem]? }
         do { _ = try await recovered.perform(offline, remove: true); fatalError() } catch {}
         precondition(native.deletes == 1)
         print("PASS failed save + web promotion, stale connectivity, replacement guarded online and offline")
+
+        // An old review may still show "add" after the Mac has acknowledged the
+        // receipt. Even an empty local iCloud result must not trigger a second write.
+        Config.token = "acknowledged"
+        MoloReviewCache.epoch += 1
+        let freshApp = open()
+        let cached = item(20)
+        native.match = .missing
+        _ = try await freshApp.perform(cached, remove: false)
+        let saves = native.saves
+        ServerLink.shared.active = "mac"
+        MoloAPI.response = #"{"ok":true,"status":"synced","version":3}"#
+        await freshApp.flush()
+        precondition(freshApp.receipt(for: cached)?.phase == .confirmed)
+        ServerLink.shared.active = nil
+        native.match = .missing
+        let afterAck = open()
+        _ = try await afterAck.perform(cached, remove: false)
+        precondition(native.saves == saves && afterAck.receipt(for: cached)?.phase == .confirmed)
+        precondition(afterAck.receipt(for: item(20, version: 3, status: "synced")) == nil)
+        print("PASS confirmed receipt blocks duplicate from stale review after relaunch")
+
+        native.duringInspection = {
+            Config.token = "repaired"
+            afterAck.reload() // The journal must also be safe independently of the review cache.
+        }
+        do { _ = try await afterAck.perform(item(21), remove: false); fatalError() } catch {}
+        native.duringInspection = nil
+        precondition(native.saves == saves && open().entries.isEmpty)
+        print("PASS pairing change during suspended Apple lookup")
+
+        _ = try await afterAck.perform(item(22), remove: false)
+        ServerLink.shared.active = "mac"
+        MoloAPI.response = "conflict"
+        await afterAck.flush()
+        let revoked = item(22, version: 6, status: "revoked")
+        MoloAPI.latest = [revoked]
+        let writes = (native.saves, native.deletes, MoloAPI.posted.count)
+        do { _ = try await afterAck.recheck(revoked); fatalError() } catch {}
+        precondition(afterAck.receipt(for: revoked)?.phase == .conflict)
+        native.match = .missing
+        ServerLink.shared.active = nil
+        do { _ = try await afterAck.recheck(revoked); fatalError() } catch {}
+        ServerLink.shared.active = "mac"
+        _ = try await afterAck.recheck(revoked)
+        let verified = open()
+        precondition(verified.receipt(for: revoked) == nil && verified.receipt(for: item(22))?.phase == .conflict)
+        precondition(writes == (native.saves, native.deletes, MoloAPI.posted.count))
+        print("PASS late 409 after web revoke, safe read-only recovery, stale cache still blocked")
+
+        ServerLink.shared.active = nil
+        _ = try await verified.perform(item(23), remove: false)
+        ServerLink.shared.active = "mac"
+        await verified.flush()
+        let rescheduled = item(23, version: 7, status: "synced")
+        MoloAPI.latest = [rescheduled]
+        let counts = (native.saves, native.deletes, MoloAPI.posted.count)
+        for state in [ReminderMatch.edited, .completed, .duplicate, .missing] {
+            native.match = state
+            do { _ = try await verified.recheck(rescheduled); fatalError() } catch {}
+            precondition(verified.receipt(for: rescheduled)?.phase == .conflict)
+        }
+        native.match = .unchanged
+        _ = try await verified.recheck(rescheduled)
+        precondition(open().receipt(for: rescheduled) == nil)
+        precondition(counts == (native.saves, native.deletes, MoloAPI.posted.count))
+        print("PASS newer synced version requires exact Apple match and performs no writes")
     }
 }

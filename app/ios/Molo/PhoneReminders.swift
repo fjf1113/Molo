@@ -135,6 +135,7 @@ struct PhoneReply: Decodable {
     @Published private(set) var busy: Set<String> = []
     @Published private(set) var revision = 0
     private var sending = false
+    private var generation: UInt64 = 0
     private var token = ""
     private var url: URL?
     private let folder: URL
@@ -148,6 +149,7 @@ struct PhoneReply: Decodable {
     }
 
     func reload() {
+        generation &+= 1
         token = Config.token
         entries = [:]
         url = nil
@@ -201,13 +203,49 @@ struct PhoneReply: Decodable {
         return true
     }
 
+    private func current(_ session: UInt64, _ epoch: UInt64) -> Bool {
+        session == generation && epoch == MoloReviewCache.epoch && !DemoV5.on && token == Config.token
+    }
+
+    /// A late receipt can conflict after a subsequent web action. Unlock only a
+    /// newer, stable review that agrees with both the live Mac and this phone.
+    /// Retain the block for older cached reviews. Never replay an Apple write.
+    func recheck(_ item: MoloTodoItem) async throws -> String {
+        let id = item.todo_id
+        guard !busy.contains(id), var record = receipt(for: item), record.phase == .conflict,
+              item.version > record.version, item.pending_op == nil, ["synced", "revoked"].contains(item.status),
+              let plan = item.phone_plan, plan.key == record.plan.key,
+              plan.list == record.plan.list, plan.account == record.plan.account else {
+            throw PhoneReminderError("请刷新复盘并核对苹果提醒事项")
+        }
+        busy.insert(id)
+        defer { busy.remove(id) }
+        let session = generation, epoch = MoloReviewCache.epoch
+        guard try await preflight(item, old: nil, plan: plan) else {
+            throw PhoneReminderError("请连接 Mac 后重新核对")
+        }
+        guard current(session, epoch) else { throw CancellationError() }
+        let native = makeStore()
+        let match = try await native.inspect(plan, title: item.title)
+        guard current(session, epoch), entries[id]?.id == record.id else { throw CancellationError() }
+        guard (item.status == "revoked" && match == .missing) ||
+              (item.status == "synced" && match == .unchanged &&
+               (record.localID == nil || record.localID == native.localID)) else {
+            throw PhoneReminderError("两端记录仍不一致，请检查苹果提醒事项或等待 iCloud 同步")
+        }
+        record.confirmedVersion = item.version
+        record.localID = native.localID
+        try put(record, for: id)
+        return "已核对，待办状态已更新"
+    }
+
     func perform(_ item: MoloTodoItem, remove: Bool) async throws -> String {
         let id = item.todo_id
         if token.isEmpty || url == nil { reload() }
         guard !DemoV5.on, !token.isEmpty, token == Config.token, !busy.contains(id) else { throw CancellationError() }
         busy.insert(id)
         defer { busy.remove(id) }
-        let epoch = MoloReviewCache.epoch
+        let session = generation, epoch = MoloReviewCache.epoch
         let old = receipt(for: item)
         if let old, old.phase == .prepared && remove != old.removed { throw PhoneReminderError("请先核对上次操作") }
         if let old, old.phase == .conflict { throw PhoneReminderError("记录已变化，请在苹果提醒事项中核对") }
@@ -216,7 +254,7 @@ struct PhoneReply: Decodable {
         }
         guard let plan = old?.plan ?? item.phone_plan else { throw PhoneReminderError("请先连接 Mac 更新待办") }
         let checked = try await preflight(item, old: old, plan: plan)
-        guard epoch == MoloReviewCache.epoch, !DemoV5.on, token == Config.token else { throw CancellationError() }
+        guard current(session, epoch) else { throw CancellationError() }
         let due = try plan.date()
         let title = old?.title ?? item.title
         guard old != nil || (remove ? item.status == "synced" : ["candidate", "failed", "revoked"].contains(item.status)) else {
@@ -224,7 +262,7 @@ struct PhoneReply: Decodable {
         }
         let native = makeStore()
         let match = try await native.inspect(plan, title: title)
-        guard epoch == MoloReviewCache.epoch, !DemoV5.on, token == Config.token else { throw CancellationError() }
+        guard current(session, epoch) else { throw CancellationError() }
         guard match != .duplicate else { throw PhoneReminderError("存在多条同标识提醒，请手动核对") }
         if !remove && match == .missing && old?.phase == .prepared && !checked {
             throw PhoneReminderError("上次写入结果不确定，请连接 Mac 核对后重试")
@@ -263,17 +301,17 @@ struct PhoneReply: Decodable {
         guard !sending, !DemoV5.on, !token.isEmpty, token == Config.token else { return }
         sending = true
         defer { sending = false }
-        let epoch = MoloReviewCache.epoch
+        let session = generation, epoch = MoloReviewCache.epoch
         for var record in Array(entries.values) {
             let id = record.todo
-            guard epoch == MoloReviewCache.epoch, token == Config.token, !DemoV5.on else { return }
+            guard current(session, epoch) else { return }
             guard !busy.contains(id), entries[id]?.id == record.id else { continue }
             if record.phase == .prepared {
                 // A crash between committing the OS write and persisting the receipt is recoverable by tag.
                 let native = makeStore()
                 guard native.canReadWithoutPrompt,
                       let match = try? await native.inspect(record.plan, title: record.title),
-                      epoch == MoloReviewCache.epoch, !busy.contains(id), entries[id]?.id == record.id,
+                      current(session, epoch), !busy.contains(id), entries[id]?.id == record.id,
                       match != .duplicate, (match == .missing) == record.removed else { continue }
                 record.localID = native.localID
                 record.phase = .pending
@@ -283,7 +321,7 @@ struct PhoneReply: Decodable {
             do {
                 let reply = try await MoloAPI.post("/v1/molo/todos/action", json: record.payload,
                     as: PhoneReply.self, timeout: 12, allowDemo: false, markEpoch: epoch)
-                guard epoch == MoloReviewCache.epoch, !busy.contains(id), entries[id]?.id == record.id else { continue }
+                guard current(session, epoch), !busy.contains(id), entries[id]?.id == record.id else { continue }
                 if reply.status == "phone_conflict" || !reply.ok {
                     record.phase = .conflict
                 } else if reply.status == (record.removed ? "revoked" : "synced"), let version = reply.version {
@@ -293,7 +331,7 @@ struct PhoneReply: Decodable {
                 try put(record, for: id)
                 revision += 1
             } catch is PhoneReceiptConflict {
-                guard epoch == MoloReviewCache.epoch, entries[id]?.id == record.id, !busy.contains(id) else { continue }
+                guard current(session, epoch), entries[id]?.id == record.id, !busy.contains(id) else { continue }
                 record.phase = .conflict
                 try? put(record, for: id)
                 revision += 1
