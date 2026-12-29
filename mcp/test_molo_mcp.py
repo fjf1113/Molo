@@ -102,7 +102,7 @@ class TestMoloMcp(unittest.TestCase):
         sc.executemany(
             "INSERT INTO speaker_personas VALUES(?,?,?,?,?,?)",
             [
-                ("spk_alpha", "张明", "exec_boss", "看重结论先行与实验节点", json.dumps(["张总", "老张"], ensure_ascii=False), 1),
+                ("spk_alpha", "张明", "exec_boss", "看重结论先行与项目节点", json.dumps(["张总", "老张"], ensure_ascii=False), 1),
                 ("spk_partner", "女朋友", "partner", "私密备注：下班先共情", "[]", 1),
             ],
         )
@@ -110,9 +110,9 @@ class TestMoloMcp(unittest.TestCase):
         work_json = json.dumps(
             {
                 "headline": "完成核心服务架构方案评审",
-                "highlights": ["明确周五前交付第一批压测样品"],
+                "highlights": ["明确周五前交付第一版压测报告"],
                 "tech_and_project": ["缓存过期时间调整到 520 秒"],
-                "communication_and_org": ["向张总汇报实验进度与瓶颈"],
+                "communication_and_org": ["向张总汇报开发进度与瓶颈"],
                 "growth_insights": ["评审会先亮测试数据再给结论"],
             },
             ensure_ascii=False,
@@ -144,7 +144,7 @@ class TestMoloMcp(unittest.TestCase):
                 json.dumps(
                     {
                         "headline": "混合标题：本周推进项目方案并陪伴侣过节",
-                        "work_summary": ["完成首轮样品测试"],
+                        "work_summary": ["完成首轮集成测试"],
                         "life_and_social": ["生活平稳"],
                         "growth_wins": ["工作和亲密沟通都有成长"],
                         "next_period_focus": ["推进下周评审"],
@@ -176,9 +176,9 @@ class TestMoloMcp(unittest.TestCase):
             "INSERT INTO scene_cards VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 # 真实引擎常写显示名 "张明" 而非 speaker_id
-                ("sc1", self.yesterday, t_work1, t_work3 + 5000, "work_base", "评审会", "项目方案评审", "讨论520度发布流程", "周五前给测试报告", "张明", t_work2, "数据扎实", "提前发纪要"),
+                ("sc1", self.yesterday, t_work1, t_work3 + 5000, "work_base", "评审会", "项目方案评审", "讨论520秒缓存策略", "周五前给测试报告", "张明", t_work2, "数据扎实", "提前发纪要"),
                 # 低分误认路人关联的场景卡，不应归入张明
-                ("sc_low", self.yesterday, t_passerby, t_passerby + 5000, "work_base", "路边", "偶遇闲聊", "路边聊天", "这自行车得多少钱", "spk_alpha", t_passerby, "", ""),
+                ("sc_low", self.yesterday, t_passerby, t_passerby + 5000, "work_base", "路边", "偶遇闲聊", "路边聊天", "这台相机得多少钱", "spk_alpha", t_passerby, "", ""),
                 ("sc2", self.yesterday, t_life, t_life + 60000, "evening_base", "居家", "晚间聊天", "讨论周末安排", "周末去公园", "女朋友", t_life, "", ""),
             ],
         )
@@ -209,6 +209,8 @@ class TestMoloMcp(unittest.TestCase):
                 ("pb_w_dismissed", "work", self.yesterday, "汇报", "已驳回卡片", "噪声", "噪声", "", "", "dismissed", 0, 1, 80, "[]"),
                 ("pb_s_active", "social", self.yesterday, "跨部门", "对齐交付节点", "口头承诺留痕", "会后发文字确认交付时间", f"dev1:{t_work1}:{t_work1+3000}", "对齐节点", "active", 0, 2, 110, "[]"),
                 ("pb_s_life_src", "social", self.yesterday, "饭局", "生活来源社交经验", "生活场景", "生活技巧", f"dev1:{t_life}:{t_life+3000}", "生活饭局", "active", 0, 1, 115, "[]"),
+                ("pb_w_life_src", "work", self.yesterday, "复盘", "生活来源误归工作卡", "生活场景", "不应出现在work", f"dev1:{t_life}:{t_life+3000}", "生活原话误入work", "active", 0, 1, 116, "[]"),
+                ("pb_w_hidden_src", "work", self.yesterday, "复盘", "隐藏来源卡片", "已隐藏", "不应出现", f"dev1:{t_hidden_utt}:{t_hidden_utt+3000}", "隐藏原话", "active", 0, 1, 117, "[]"),
                 ("pb_r_approved", "relationship", self.yesterday, "伴侣", "先共情再给方案", "下班累时别讲道理", "先倾听再提选项", "", "", "approved", 0, 2, 120, "[]"),
                 ("pb_r_pending", "relationship", self.yesterday, "伴侣", "未审批亲密草稿", "待审核", "待审核", "", "", "pending", 0, 1, 130, "[]"),
             ],
@@ -218,7 +220,7 @@ class TestMoloMcp(unittest.TestCase):
             "INSERT INTO todos VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 ("td_w_synced", self.yesterday, "work", "me", "explicit_me", f"dev1:{t_work2}:{t_work2+4000}", t_work2, "我周五前把张总要的项目方案报告发出来", "提交项目方案测试报告给张总", self.today, "07:30", "synced"),
-                ("td_w_cand", self.yesterday, "work", "me", "candidate", f"dev1:{t_work3}:{t_work3+4000}", t_work3, "回头看看要不要买新炉子", "评估采购新测试机", self.today, "07:30", "candidate"),
+                ("td_w_cand", self.yesterday, "work", "me", "candidate", f"dev1:{t_work3}:{t_work3+4000}", t_work3, "回头看看要不要买新服务器", "评估采购新测试机", self.today, "07:30", "candidate"),
                 ("td_l_synced", self.yesterday, "life", "me", "explicit_me", f"dev1:{t_life}:{t_life+3000}", t_life, "明天记得买牛奶", "买牛奶", self.today, "07:30", "synced"),
                 # work 待办但来源 ledger 是 life -> work 范围下必须排除
                 ("td_cross_life", self.yesterday, "work", "me", "explicit_me", f"dev1:{t_life}:{t_life+3000}", t_life, "生活原话误标成工作", "不应出现在work", self.today, "07:30", "synced"),
@@ -230,13 +232,13 @@ class TestMoloMcp(unittest.TestCase):
         sc.executemany(
             "INSERT INTO utterance_ledger VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             [
-                (self.yesterday, f"dev1:{t_work1}:{t_work1+3000}", "dev1", t_work1, t_work1 + 3000, "me", "张总，项目方案 520 度方案准备好了", 0, 0, "work", "active"),
+                (self.yesterday, f"dev1:{t_work1}:{t_work1+3000}", "dev1", t_work1, t_work1 + 3000, "me", "张总，项目方案 520 秒缓存准备好了", 0, 0, "work", "active"),
                 (self.yesterday, f"dev1:{t_work2}:{t_work2+4000}", "dev1", t_work2, t_work2 + 4000, "spk_alpha", "好的，周五前把项目方案测试报告发给我", 0, 0, "work", "active"),
                 (self.yesterday, f"dev1:{t_work3}:{t_work3+4000}", "dev1", t_work3, t_work3 + 4000, "other", "收到，周四晚上先跑完压测", 0, 0, "work", "active"),
                 # 带 #1 重复后缀的合法工作原话
                 (self.yesterday, f"dev1:{t_dup}:{t_dup+3000}#1", "dev1", t_dup, t_dup + 3000, "me", "重复键记录的项目方案补充说明", 0, 0, "work", "active"),
                 # 声纹低置信度误认（0.405 < 0.48）和边界浮点（0.4799 < 0.48）
-                (self.yesterday, f"dev1:{t_passerby}:{t_passerby+5000}", "dev1", t_passerby, t_passerby + 5000, "spk_alpha", "这自行车得多少钱？四万多一个车", 0, 0, "work", "active"),
+                (self.yesterday, f"dev1:{t_passerby}:{t_passerby+5000}", "dev1", t_passerby, t_passerby + 5000, "spk_alpha", "这台相机得多少钱？两万多一台", 0, 0, "work", "active"),
                 (self.yesterday, f"dev1:{t_borderline}:{t_borderline+4000}", "dev1", t_borderline, t_borderline + 4000, "spk_alpha", "边界零点四七九九路人发言", 0, 0, "work", "active"),
                 # exclude_from_review=1 区间句子
                 (self.yesterday, f"dev1:{t_excluded}:{t_excluded+3000}", "dev1", t_excluded, t_excluded + 3000, "other", "短视频里提到项目方案广告", 0, 0, "work", "active"),
@@ -276,10 +278,10 @@ class TestMoloMcp(unittest.TestCase):
         dc.executemany(
             "INSERT INTO utt VALUES(?,?,?,?,?,?,?,?,?)",
             [
-                (1, "dev1", t_work1, t_work1 + 3000, "张总，项目方案 520 度方案准备好了", "me", 0.72, 0.92, ""),
+                (1, "dev1", t_work1, t_work1 + 3000, "张总，项目方案 520 秒缓存准备好了", "me", 0.72, 0.92, ""),
                 (2, "dev1", t_work2, t_work2 + 4000, "好的，周五前把项目方案测试报告发给我", "spk_alpha", 0.74, 0.91, ""),
                 (3, "dev1", t_work3, t_work3 + 4000, "收到，周四晚上先跑完压测", "other", 0.20, 0.90, ""),
-                (4, "dev1", t_passerby, t_passerby + 5000, "这自行车得多少钱？四万多一个车", "spk_alpha", 0.405, 0.81, ""),
+                (4, "dev1", t_passerby, t_passerby + 5000, "这台相机得多少钱？两万多一台", "spk_alpha", 0.405, 0.81, ""),
                 (5, "dev1", t_borderline, t_borderline + 4000, "边界零点四七九九路人发言", "spk_alpha", 0.4799, 0.85, ""),
                 (6, "dev1", t_hidden_utt, t_hidden_utt + 3000, "被隐藏的项目方案噪声", "me", 0.80, 0.98, ""),
                 (7, "dev1", t_low_utt, t_low_utt + 3000, "低质量生活项目方案", "me", 0.70, 0.75, ""),
@@ -287,8 +289,8 @@ class TestMoloMcp(unittest.TestCase):
                 # 今日跨午夜排除标记内的句子（应屏蔽）
                 (9, "dev1", t_cross_mid, t_cross_mid + 3000, "跨午夜排除的项目方案", "me", 0.70, 0.92, ""),
                 # 今日实时工作转写（故意插两条相同 dev+start_ms 验证自身去重！）
-                (10, "dev1", t_today_work, t_today_work + 4000, "今天早会刚确认项目方案送检单号是 A09", "me", 0.75, 0.93, ""),
-                (11, "dev1", t_today_work, t_today_work + 4000, "今天早会刚确认项目方案送检单号是 A09", "me", 0.75, 0.93, ""),
+                (10, "dev1", t_today_work, t_today_work + 4000, "今天早会刚确认项目方案单号是 A09", "me", 0.75, 0.93, ""),
+                (11, "dev1", t_today_work, t_today_work + 4000, "今天早会刚确认项目方案单号是 A09", "me", 0.75, 0.93, ""),
                 # 今日全天出差 + 局部亲密标记重叠 -> 必须归为 life，默认 work 不返回！
                 (12, "dev1", t_today_rel, t_today_rel + 4000, "出差间隙和伴侣私聊项目方案", "spk_partner", 0.80, 0.95, ""),
                 # 今日低质量 conf < 0.7 应过滤
@@ -298,7 +300,7 @@ class TestMoloMcp(unittest.TestCase):
         # 人工把 t_work3 从 other 改为 me，并修正文本
         dc.execute(
             "INSERT INTO checks VALUES(?,?,?,?,?,?,?,?)",
-            ("dev1", t_work3, t_work3 + 4000, "原字", "bad", "收到，周四晚上先跑完压测和硬度测试", "me", ""),
+            ("dev1", t_work3, t_work3 + 4000, "原字", "bad", "收到，周四晚上先跑完压测和回归测试", "me", ""),
         )
         # 私密区间标签 [t_private, t_private + 10000]（updated_ms=50 早于 stage_runs updated_ms=100 表示复盘已处理过该私密段）
         dc.execute("INSERT INTO labels VALUES(?,?,?,?,?)", (1, t_private, t_private + 10000, 1, 50))
@@ -346,7 +348,7 @@ class TestMoloMcp(unittest.TestCase):
         self.assertNotIn("headline", pr)
         self.assertNotIn("growth_wins", pr)
         self.assertNotIn("next_period_focus", pr)
-        self.assertEqual(pr["work_summary"], ["完成首轮样品测试"])
+        self.assertEqual(pr["work_summary"], ["完成首轮集成测试"])
 
         # 补打全天排除标记后，昨日复盘与覆盖昨日的周期复盘都必须被屏蔽
         sc = sqlite3.connect(self.state_db)
@@ -372,9 +374,13 @@ class TestMoloMcp(unittest.TestCase):
 
         r_pb = molo_mcp.query_playbook(category="all")
         pb_ids = {c["card_id"] for c in r_pb["cards"]}
-        self.assertEqual(pb_ids, {"pb_w_active", "pb_s_active", "pb_s_life_src", "pb_r_approved"})
+        self.assertEqual(pb_ids, {"pb_w_active", "pb_s_active", "pb_s_life_src", "pb_w_life_src", "pb_r_approved"})
         self.assertNotIn("pb_w_priv", pb_ids)
         self.assertNotIn("pb_w_ev_priv", pb_ids)
+        self.assertNotIn("pb_w_hidden_src", pb_ids)
+
+        r_pb_work = molo_mcp.query_playbook(category="work")
+        self.assertEqual([c["card_id"] for c in r_pb_work["cards"]], ["pb_w_active"])
 
     def test_force_work_scope_and_late_private_label_blocks_stale_reviews(self):
         # 1. MOLO_FORCE_SCOPE=work（工位远程硬锁）下主动传 life/all/relationship 均被服务端拒绝
@@ -384,10 +390,28 @@ class TestMoloMcp(unittest.TestCase):
             self.assertIn("error", molo_mcp.search_transcripts(query="面条", scope="life"))
             self.assertIn("error", molo_mcp.get_person_brief(person="女朋友", scope="all"))
             self.assertIn("error", molo_mcp.query_playbook(category="relationship"))
-            # work 人物简报与 work 强制模式下的 social 均过滤生活来源的 pb_s_life_src
+            # 强制 work 模式下模糊查询伴侣称呼不得泄露完整显示名或亲密关系存在性
+            r_partner_brief = molo_mcp.get_person_brief(person="女朋", days=7, scope="work")
+            self.assertFalse(r_partner_brief["found"])
+            self.assertNotIn("display_name", r_partner_brief)
+            self.assertNotIn("restricted_by_scope", r_partner_brief)
+            self.assertNotIn("女朋友", r_partner_brief.get("available_personas", []))
+
+            r_partner_search = molo_mcp.search_transcripts(speaker="女朋", start_date=self.yesterday, end_date=self.today, scope="work")
+            self.assertEqual(r_partner_search["hits"], [])
+            self.assertEqual(r_partner_search["speaker_resolved"], "女朋")
+
+            # 强制 work 模式下 query_playbook(work_and_social) 均过滤生活来源与隐藏来源卡片
+            r_pb_forced = molo_mcp.query_playbook(category="work_and_social")
+            forced_ids = {c["card_id"] for c in r_pb_forced["cards"]}
+            self.assertEqual(forced_ids, {"pb_w_active", "pb_s_active"})
+
+            # work 人物简报与 work 强制模式下的 social 均过滤生活来源卡片
             r_alpha = molo_mcp.get_person_brief(person="张总", days=7, scope="work")
             tip_ids = {t["card_id"] for t in r_alpha["playbook_tips"]}
             self.assertNotIn("pb_s_life_src", tip_ids)
+            self.assertNotIn("pb_w_life_src", tip_ids)
+            self.assertNotIn("pb_w_hidden_src", tip_ids)
             self.assertNotIn("pb_w_ev_priv", tip_ids)
         finally:
             os.environ.pop("MOLO_FORCE_SCOPE", None)
@@ -416,12 +440,12 @@ class TestMoloMcp(unittest.TestCase):
         r_alpha = molo_mcp.search_transcripts(speaker="张总", start_date=self.yesterday, end_date=self.today)
         self.assertEqual(r_alpha["skipped_low_confidence_speaker_matches"], 2)
         alpha_texts = [h["text"] for h in r_alpha["hits"]]
-        self.assertFalse(any("自行车" in t or "零点四七九九" in t for t in alpha_texts))
+        self.assertFalse(any("相机" in t or "零点四七九九" in t for t in alpha_texts))
 
         # 3. checks.fixed_who 把 other 覆盖为 me，且 utt.who=NULL 清除后不再搜到旧 me
         r_me = molo_mcp.search_transcripts(speaker="me", start_date=self.yesterday, end_date=self.yesterday)
         me_texts = [h["text"] for h in r_me["hits"]]
-        self.assertTrue(any("硬度测试" in t for t in me_texts))
+        self.assertTrue(any("回归测试" in t for t in me_texts))
         self.assertFalse(any("声纹已被清除" in t for t in me_texts))
 
         # 4. 稳定 keyset 分页 + 末页不误报 truncated + 并发新增不重复翻页

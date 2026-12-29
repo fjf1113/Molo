@@ -61,7 +61,7 @@ class TestAsrSpeakerThresholds(unittest.TestCase):
         self.assertEqual(name, "me")
         self.assertAlmostEqual(score, 0.42, places=2)
 
-        # 与 spk_alpha 余弦相似度 0.41 (昨天路人聊自行车的分数，< 0.48) -> 拒识为 None
+        # 与 spk_alpha 余弦相似度 0.41 (低分误认路人分数，< 0.48) -> 拒识为 None
         v_passerby = self._unit([0.0, 0.41, np.sqrt(1.0 - 0.41**2)])
         name, score = self.asr.who(v_passerby, dur_s=4.0)
         self.assertIsNone(name)
@@ -176,7 +176,7 @@ class TestServerSpeakerFeatures(unittest.TestCase):
 
         rows = [
             (1, "dev1", 1000, 3500, "这是一句普通路人甲的话", "zh", "qwen", "", 1.0, None, None, None, 0, "other", 0.21, 1, 0.85, None, -30, 20, -40, -35, "v1"),
-            (2, "dev1", 5000, 9500, "路人讨论自行车价格被误认成张总", "zh", "qwen", "", 1.0, None, None, None, 0, "spk_alpha", 0.405, 1, 0.81, None, -30, 20, -40, -35, "v2"),
+            (2, "dev1", 5000, 9500, "路人闲聊被误认成张总", "zh", "qwen", "", 1.0, None, None, None, 0, "spk_alpha", 0.405, 1, 0.81, None, -30, 20, -40, -35, "v2"),
             (3, "dev1", 11000, 17000, "张总在会议室里清晰连续讲了六秒钟方案", "zh", "qwen", "", 1.0, None, None, None, 0, "spk_alpha", 0.72, 1, 0.90, None, -28, 22, -38, -32, "v3"),
             (4, "dev1", 20000, 22000, "我自己的回答", "zh", "qwen", "", 1.0, None, None, None, 0, "me", 0.65, 1, 0.92, None, -25, 25, -35, -30, "v4"),
             (5, "dev1", 25000, 26500, "嗯", "zh", "qwen", "", 1.0, None, None, None, 0, "me", 0.50, 1, 0.90, None, -25, 25, -35, -30, "v5"),

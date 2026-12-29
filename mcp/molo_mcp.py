@@ -760,9 +760,12 @@ def _playbook_card_excluded(
     row: dict[str, Any],
     ex_spans: list[tuple[int, int]],
     card_sk_map: dict[str, str],
+    hidden_sks: Optional[set[str]] = None,
 ) -> bool:
-    """检查 Playbook 卡片自身及精炼合并卡所有原始子卡片是否落入隐私/排除区间。"""
+    """检查 Playbook 卡片自身及精炼合并卡所有原始子卡片是否落入隐私/排除区间或已被隐藏。"""
     for sk in _collect_card_source_keys(row, card_sk_map):
+        if hidden_sks and sk in hidden_sks:
+            return True
         ta, tb = _source_key_span(sk)
         if ta and _is_excluded(ta, tb, ex_spans):
             return True
@@ -774,7 +777,7 @@ def _playbook_card_is_life_sourced(
     card_sk_map: dict[str, str],
     ledger_cat_by_sk: dict[str, str],
 ) -> bool:
-    """判断一张 social 卡片的原始来源是否来自 life 对话，防止 work 简报混入生活社交经验。"""
+    """判断一张 Playbook 卡片的原始来源（含精炼合并子卡）是否来自 life 对话，防止 work 范围混入生活内容。"""
     for sk in _collect_card_source_keys(row, card_sk_map):
         cat = ledger_cat_by_sk.get(sk)
         if cat == "life":
@@ -1296,7 +1299,24 @@ def search_transcripts(
         return {"error": str(exc), "scope": sc, "hits": []}
 
     personas = snap["personas"]
-    matched_persona = _match_persona(spk_q, personas) if spk_q else None
+    raw_matched = _match_persona(spk_q, personas) if spk_q else None
+    if raw_matched and sc == "work" and raw_matched["relation"] == "partner":
+        if rt.get("force_scope") == "work":
+            return {
+                "scope": sc,
+                "start_date": s_date,
+                "end_date": e_date,
+                "query": query,
+                "speaker_resolved": spk_q,
+                "skipped_low_confidence_speaker_matches": 0,
+                "hits": [],
+                "returned_count": 0,
+                "total_matched": 0,
+                "truncated": False,
+            }
+        matched_persona = None
+    else:
+        matched_persona = raw_matched
     utts, _, _ = _build_merged_utterances(
         snap, start_ms=s_ms, end_ms=e_ms, scope=sc, include_provisional=include_provisional, rt=rt
     )
@@ -1573,7 +1593,11 @@ def get_person_brief(
             todo_sql += "ORDER BY CASE WHEN status='synced' THEN 0 ELSE 1 END, date DESC"
             todo_rows = _query_optional(state_conn, todo_sql, tuple(t_params))
             pb_rows, card_sk_map = _query_playbook_rows(state_conn)
-            all_ledger_cats = _query_optional(state_conn, "SELECT source_key, category FROM utterance_ledger")
+            all_ledger_rows = _query_required(
+                state_conn,
+                "SELECT source_key, category, hide, status FROM utterance_ledger",
+                dep_name="utterance_ledger",
+            )
             all_ex_marks = _query_required(
                 state_conn,
                 "SELECT date, start_ms, end_ms FROM context_marks WHERE exclude_from_review = 1",
@@ -1622,13 +1646,19 @@ def get_person_brief(
             "hint": "人物库中未找到该称呼，可使用 search_transcripts 按文本关键词搜索。",
         }
 
-    # 严格 work 隔离：伴侣画像与亲密关系信息在默认 scope='work' 下不暴露
+    # 严格 work 隔离：伴侣画像与亲密关系信息在 work 下不暴露；强制 work 模式下不泄露存在性与显示名
     if sc == "work" and target["relation"] == "partner":
+        if rt.get("force_scope") == "work":
+            return {
+                "found": False,
+                "query": person,
+                "available_personas": [p["display_name"] for p in personas.values() if p["relation"] != "partner"],
+                "hint": "人物库中未找到该称呼，可使用 search_transcripts 按文本关键词搜索。",
+            }
         return {
             "found": True,
             "scope": sc,
             "restricted_by_scope": True,
-            "display_name": target["display_name"],
             "hint": "该人物属于亲密关系，当前默认 scope='work' 已屏蔽其个人画像与记录；如需查看请显式传 scope='life' 或 scope='all'。",
         }
 
@@ -1743,8 +1773,13 @@ def get_person_brief(
             if len(related_todos) >= 8:
                 break
 
-    # 4. 匹配的 Playbook 沟通经验（严格核验来源隐私及 work 模式下过滤生活来源 social 卡片）
-    ledger_cat_by_sk = {str(x["source_key"]): str(x.get("category") or "") for x in all_ledger_cats}
+    # 4. 匹配的 Playbook 沟通经验（严格核验来源隐私/隐藏及 work 模式下过滤全部生活来源卡片）
+    ledger_cat_by_sk = {str(x["source_key"]): str(x.get("category") or "") for x in all_ledger_rows}
+    ledger_hidden_sks = {
+        str(x["source_key"])
+        for x in all_ledger_rows
+        if int(x.get("hide") or 0) != 0 or str(x.get("status") or "active") != "active"
+    }
     pb_cats = {"work", "social"} if sc == "work" else ({"social", "relationship"} if sc == "life" else {"work", "social", "relationship"})
     pb_tips: list[dict[str, Any]] = []
     rel = target["relation"]
@@ -1754,9 +1789,9 @@ def get_person_brief(
             continue
         if cat == "relationship" and rel != "partner":
             continue
-        if _playbook_card_excluded(r, all_ex_spans, card_sk_map):
+        if _playbook_card_excluded(r, all_ex_spans, card_sk_map, ledger_hidden_sks):
             continue
-        if sc == "work" and cat == "social" and _playbook_card_is_life_sourced(r, card_sk_map, ledger_cat_by_sk):
+        if sc == "work" and _playbook_card_is_life_sourced(r, card_sk_map, ledger_cat_by_sk):
             continue
         blob = f"{r.get('topic', '')} {r.get('title', '')} {r.get('insight', '')} {r.get('actionable_rule', '')}".lower()
         direct_hit = any(nt and nt in blob for nt in name_tokens)
@@ -1830,7 +1865,11 @@ def query_playbook(
                 dep_name="context_marks",
             )
             rows, card_sk_map = _query_playbook_rows(state_conn)
-            all_ledger_cats = _query_optional(state_conn, "SELECT source_key, category FROM utterance_ledger")
+            all_ledger_rows = _query_required(
+                state_conn,
+                "SELECT source_key, category, hide, status FROM utterance_ledger",
+                dep_name="utterance_ledger",
+            )
         with _open_ro(rt["data_db"], required_name="molo.db") as data_conn:
             all_priv_labels = _query_required(
                 data_conn,
@@ -1841,7 +1880,12 @@ def query_playbook(
         return {"error": str(exc), "category": cat, "cards": []}
 
     ex_spans = _build_exclusion_spans(all_priv_labels, all_ex_marks)
-    ledger_cat_by_sk = {str(x["source_key"]): str(x.get("category") or "") for x in all_ledger_cats}
+    ledger_cat_by_sk = {str(x["source_key"]): str(x.get("category") or "") for x in all_ledger_rows}
+    ledger_hidden_sks = {
+        str(x["source_key"])
+        for x in all_ledger_rows
+        if int(x.get("hide") or 0) != 0 or str(x.get("status") or "active") != "active"
+    }
     allowed_cats = {
         "work": {"work"},
         "social": {"social"},
@@ -1855,9 +1899,9 @@ def query_playbook(
         dc = str(r["display_category"])
         if dc not in allowed_cats:
             continue
-        if _playbook_card_excluded(r, ex_spans, card_sk_map):
+        if _playbook_card_excluded(r, ex_spans, card_sk_map, ledger_hidden_sks):
             continue
-        if rt.get("force_scope") == "work" and dc == "social" and _playbook_card_is_life_sourced(r, card_sk_map, ledger_cat_by_sk):
+        if (rt.get("force_scope") == "work" or cat == "work") and _playbook_card_is_life_sourced(r, card_sk_map, ledger_cat_by_sk):
             continue
         sk = str(r.get("source_key") or "")
         blob = f"{r.get('topic', '')} {r.get('title', '')} {r.get('insight', '')} {r.get('actionable_rule', '')} {r.get('source_quote', '')}".lower()
