@@ -44,7 +44,12 @@ TOKEN = open(TOKEN_FILE).read().strip() if TOKEN_FILE and os.path.exists(TOKEN_F
 IDLE_S = float(os.environ.get("ASR_IDLE_S", "600"))         # Qwen3 这么久没用就从内存里卸掉（约 3 GB），下次用再载入（约 1 秒）
 _DEFAULT_DATA = os.environ.get("MOLO_DATA") or os.environ.get("YUYIN_DATA") or os.path.join(os.environ.get("MOLO_HOME", "~/.molo"), "data")
 SPK_DIR = os.path.expanduser(os.environ.get("ASR_SPEAKERS") or os.path.join(_DEFAULT_DATA, "speakers"))
-SPK_MATCH = float(os.environ.get("ASR_SPK_MATCH", "0.38"))      # 和教过的声音像到这个程度才算是他
+SPK_MATCH_ME = float(os.environ.get("ASR_SPK_MATCH_ME", os.environ.get("ASR_SPK_MATCH", "0.40")))    # 本人声纹阈值（贴胸麦克风）
+SPK_MATCH_OTHER = float(os.environ.get("ASR_SPK_MATCH_OTHER", "0.48"))                               # 第三方声纹阈值（防止路人误认）
+SPK_MATCH = SPK_MATCH_ME                                                                             # 向后兼容别名
+SPK_OTHER_MIN_S = float(os.environ.get("ASR_SPK_OTHER_MIN_S", "1.5"))                                # 第三方声纹最短语音时长（秒）
+SPK_MARGIN = float(os.environ.get("ASR_SPK_MARGIN", "0.04"))                                         # 多人竞争时的最小领先分差（低置信区生效）
+SPK_MARGIN_EXEMPT = float(os.environ.get("ASR_SPK_MARGIN_EXEMPT", "0.60"))                           # 高于此分直接认定，不受分差压制
 SPK_CLUSTER = float(os.environ.get("ASR_SPK_CLUSTER", "0.9"))   # 一句话里分人的聚类阈值（实测校准过的值）
 SPK_MIN_S, DIAR_MIN_S = 1.0, 3.0                                # 短于 1 秒不认人；长于 3 秒才在句子里面分人
 VERSION = "0.5"
@@ -155,13 +160,22 @@ def save_known(name):
     with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         json.dump({**KNOWN[name], "vec": [round(float(v), 6) for v in KNOWN[name]["vec"]]}, f)
 
-def who(e, only=None):
+def who(e, only=None, dur_s=None):
     """声纹 → (教过的名字或 None, 最像的那个有多像)。没教过、或声音太短：(None, None)。only：只和这一个人比。"""
     known = {only: KNOWN[only]} if only in KNOWN else {} if only else KNOWN
     if e is None or not known:
         return None, None
-    name, score = max(((n, float(o["vec"] @ e)) for n, o in known.items()), key=lambda t: t[1])
-    return (name if score >= SPK_MATCH else None), round(score, 3)
+    scores = sorted(((n, float(o["vec"] @ e)) for n, o in known.items()), key=lambda t: t[1], reverse=True)
+    name, score = scores[0]
+    thresh = SPK_MATCH_ME if name == "me" else SPK_MATCH_OTHER
+    if score < thresh:
+        return None, round(score, 3)
+    if name != "me" and not only:
+        if dur_s is not None and dur_s < SPK_OTHER_MIN_S:
+            return None, round(score, 3)
+        if len(scores) >= 2 and score < SPK_MARGIN_EXEMPT and (score - scores[1][1]) < SPK_MARGIN:
+            return None, round(score, 3)
+    return name, round(score, 3)
 
 def speech_only(x):
     """只留有人声的部分（教声音的时候用，免得把安静也算进去）。"""
@@ -179,7 +193,7 @@ def speech_only(x):
 def speaker_runs(x):
     """一句 16 kHz 的话 → [(开始秒, 结束秒, 这句里的第几个人, 这个人的声纹)]。没换人就是整句一段。"""
     dur = len(x) / 16000
-    whole = [(0.0, dur, 0, embed(x))]
+    whole = [(0.0, dur, 0, embed(x), dur)]
     if dur < DIAR_MIN_S:
         return whole
     turns = [(t.start, t.end, t.speaker) for t in diarizer().process(x).sort_by_start_time()]
@@ -203,13 +217,15 @@ def speaker_runs(x):
     runs = [r for r in runs if r[1] - r[0] >= 4]         # 不到 0.4 秒的碎片不要
     if len({r[2] for r in runs}) < 2:
         return whole
-    order, embs = [], {}
+    order, embs, emb_durs = [], {}, {}
     for r in runs:
         if r[2] not in order:
             order.append(r[2])
     for s in order:                                      # 每个人：把他在这句里说的都拼起来算一个声纹，比一小段稳
-        embs[s] = embed(np.concatenate([x[int(a * 1600):int(b * 1600)] for a, b, s2 in runs if s2 == s]))
-    return [(max(0.0, a / 10 - 0.1), min(dur, b / 10 + 0.1), order.index(s), embs[s]) for a, b, s in runs]
+        seg_audio = np.concatenate([x[int(a * 1600):int(b * 1600)] for a, b, s2 in runs if s2 == s])
+        embs[s] = embed(seg_audio)
+        emb_durs[s] = len(seg_audio) / 16000.0
+    return [(max(0.0, a / 10 - 0.1), min(dur, b / 10 + 0.1), order.index(s), embs[s], emb_durs[s]) for a, b, s in runs]
 
 # ---------- 守卫（去掉不该出现的文字、压掉复读、繁体转简体） ----------
 _t = json.load(open(os.path.join(HERE, "t2s.json"), encoding="utf8"))
@@ -331,10 +347,10 @@ def work(x, sr, engine, lang, speakers=False, only=None, trust=False, denoise=Fa
         if not speakers:
             o = one(smp, psr, engine, lang, trust); o["start"] = round(start, 2); o["end"] = round(start + o["duration"], 2); segs.append(o)
             continue
-        for a, b, spk, e in speaker_runs(smp):
+        for a, b, spk, e, emb_dur in speaker_runs(smp):
             o = one(smp[int(a * 16000):int(b * 16000)], 16000, engine, lang, trust)
             o["start"], o["end"], o["spk"] = round(start + a, 2), round(start + b, 2), pi * 100 + spk
-            o["speaker"], o["score"] = who(e, only)
+            o["speaker"], o["score"] = who(e, only, dur_s=emb_dur)
             segs.append(o)
     main = max(segs, key=lambda s: s["duration"]) if segs else {}
     joined = "".join(s["text"] if re.search(r"[㐀-鿿]$", s["text"]) or not s["text"] else s["text"] + " " for s in segs).strip()
@@ -408,7 +424,14 @@ def public(name):
     return {"name": name, "samples": o["samples"], "seconds": round(o["seconds"], 1), "updated": o["updated"]}
 
 async def spk_list(req):
-    return web.json_response(dumps=dumps, data={"speakers": [public(n) for n in sorted(KNOWN)], "match": SPK_MATCH})
+    return web.json_response(dumps=dumps, data={
+        "speakers": [public(n) for n in sorted(KNOWN)],
+        "match": SPK_MATCH_ME,
+        "match_me": SPK_MATCH_ME,
+        "match_other": SPK_MATCH_OTHER,
+        "other_min_s": SPK_OTHER_MIN_S,
+        "margin": SPK_MARGIN,
+    })
 
 async def spk_add(req):
     name = req.match_info["name"]
@@ -438,10 +461,11 @@ async def spk_del(req):
 
 async def spk_identify(req):
     x = body_audio(req, await req.read())
+    dur_s = len(x) / 16000
     async with LOCK:
         e = await asyncio.get_running_loop().run_in_executor(None, embed, x)
-    name, score = who(e, req.query.get("who"))
-    return web.json_response(dumps=dumps, data={"speaker": name, "score": score, "duration": round(len(x) / 16000, 2)})
+    name, score = who(e, req.query.get("who"), dur_s=dur_s)
+    return web.json_response(dumps=dumps, data={"speaker": name, "score": score, "duration": round(dur_s, 2)})
 
 def check_work(x):
     t = time.time(); x = to_level(x)

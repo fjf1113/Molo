@@ -89,7 +89,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -377,13 +377,54 @@ class Session:
 SESSIONS, LOCK, STATS = {}, asyncio.Lock(), {"chunks": 0, "utt": 0, "skipped": 0, "final": 0, "started": time.time()}
 
 
-STATE = {"me": False, "rebuild": None}             # 认不认得我；重转的进度
+STATE = {"me": False, "rebuild": None, "relabel": None, "match_other": 0.48}             # 认不认得我；重转与重标的进度；第三方声纹门槛
+_RELABEL_LOCK = None
+_VOICEPRINT_EPOCH = 0
+_RESERVED_SPEAKER_IDS = frozenset({"other", "unknown"})
+_SQLITE_MAX_INT = (1 << 62)
+
+
+class _ConflictError(Exception):
+    pass
+
+
+def _strict_int(val, *, lo: int = 0, hi: int = _SQLITE_MAX_INT) -> int:
+    if isinstance(val, bool):
+        raise ValueError("参数类型不对")
+    if isinstance(val, int):
+        n = val
+    elif isinstance(val, str) and val.strip().lstrip("+-").isdigit():
+        n = int(val.strip())
+    else:
+        raise ValueError("参数须为整数")
+    if not (lo <= n <= hi):
+        raise ValueError("整数参数越界")
+    return n
+
+
+def _bump_voiceprint_epoch() -> int:
+    global _VOICEPRINT_EPOCH
+    _VOICEPRINT_EPOCH += 1
+    return _VOICEPRINT_EPOCH
+
+
+def _get_relabel_lock() -> asyncio.Lock:
+    global _RELABEL_LOCK
+    if _RELABEL_LOCK is None:
+        _RELABEL_LOCK = asyncio.Lock()
+    return _RELABEL_LOCK
 
 
 async def refresh_me(http):
     try:
         async with http.get(f"{ASR}/v1/speakers") as r:
-            STATE["me"] = any(x["name"] == ME for x in (await r.json()).get("speakers", []))
+            body = await r.json()
+            STATE["me"] = any(x["name"] == ME for x in body.get("speakers", []))
+            if body.get("match_other") is not None:
+                try:
+                    STATE["match_other"] = float(body["match_other"])
+                except (TypeError, ValueError):
+                    pass
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         pass
     return STATE["me"]
@@ -562,9 +603,13 @@ MOLO_ADMIN_OR_MASTER_ONLY = frozenset({
     "/v1/molo/todos/action",
     "/v1/molo/marks",
     "/v1/molo/marks/delete",
+    "/v1/block",
+    "/v1/checks",
     "/v1/molo/speakers",
     "/v1/molo/speakers/delete",
     "/v1/molo/speakers/enroll",
+    "/v1/molo/speakers/reset_voice",
+    "/v1/molo/speakers/relabel",
     "/v1/molo/periodic",
     "/v1/molo/periodic/generate",
     "/v1/molo/periodic/delete",
@@ -667,6 +712,7 @@ ADMIN_API = {("GET", "/v1/day"), ("GET", "/v1/days"), ("GET", "/v1/audio"), ("GE
              ("GET", "/v1/molo/jobs"), ("GET", "/v1/molo/playbooks"), ("POST", "/v1/molo/playbooks/action"), ("POST", "/v1/molo/playbooks/create"), ("POST", "/v1/molo/playbooks/distill"), ("POST", "/v1/molo/todos/action"),
              ("GET", "/v1/molo/marks"), ("POST", "/v1/molo/marks"), ("POST", "/v1/molo/marks/delete"),
              ("GET", "/v1/molo/speakers"), ("POST", "/v1/molo/speakers"), ("POST", "/v1/molo/speakers/delete"), ("POST", "/v1/molo/speakers/enroll"),
+             ("POST", "/v1/molo/speakers/reset_voice"), ("POST", "/v1/molo/speakers/relabel"),
              ("GET", "/v1/molo/periodic"), ("POST", "/v1/molo/periodic/generate"), ("POST", "/v1/molo/periodic/delete"),
              ("GET", "/v1/molo/reminder_prefs"), ("POST", "/v1/molo/reminder_prefs")}
 ADMIN_HEADERS = {"Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
@@ -1121,60 +1167,188 @@ def checks_summary(a, b):
             "cer": round(sum(cers) / len(cers), 1) if cers else None}
 
 
+def _sample_item(row, checks_map, variants_map):
+    uid, dev, s, e, text, who, score, conf, alt2, lvl, snr, hf, ver = row
+    c = checks_map.get((dev, s))
+    v = dict(variants_map.get((dev, s, e), {}))
+    if alt2 and "firered" not in v:
+        v["firered"] = alt2
+    return {
+        "id": uid,
+        "ver": ver or "",
+        "device": dev,
+        "t": s,
+        "dur": e - s,
+        "text": text,
+        "who": who,
+        "score": round(float(score), 3) if score is not None else None,
+        "conf": conf,
+        "lvl": lvl if (lvl or 0) > -150 else None,
+        "snr": snr,
+        "hf": hf,
+        "check": check_out(c) if c else None,
+        "variants": v,
+    }
+
+
+def _load_block_checks_and_variants(a, b):
+    checks_map = {}
+    for r in db.execute(
+        "select device,start_ms,end_ms,orig,verdict,fixed,fixed_who,pick from checks where start_ms>=? and start_ms<?",
+        (a, b),
+    ).fetchall():
+        checks_map[(r[0], r[1])] = r
+    variants_map = {}
+    for dev, s, e, method, text in db.execute(
+        "select device,start_ms,end_ms,method,text from variants where start_ms>=? and start_ms<?",
+        (a, b),
+    ).fetchall():
+        variants_map.setdefault((dev, s, e), {})[method] = text
+    return checks_map, variants_map
+
+
 def samples(a, b, k=8):
     """抽几句给你核对：按可信度从低到高均匀地抽（听得清的、拿不准的、听不清的都有），再按时间排。"""
-    rows = db.execute("""select id,device,start_ms,end_ms,text,who,conf,alt2,lvl,snr,hf from utt where start_ms>=? and start_ms<? and end_ms-start_ms>=1200
-                         order by coalesce(conf, 0.6), start_ms""", (a, b)).fetchall()
+    items, _meta = block_samples(a, b, mode="sample", k=k, min_dur_ms=1200)
+    return items
+
+
+def block_samples(a, b, mode="sample", k=8, min_dur_ms=1200, who_filter="", sort="time", limit=150, offset=0):
+    """返回一段时间的句子列表。mode='sample' 均匀抽检 k 句；mode='all' 返回全量/长句列表供声纹标定与纠错。"""
+    min_dur = max(500, min(60_000, int(min_dur_ms)))
+    match_other = float(STATE.get("match_other") or 0.48)
+    rows = db.execute(
+        """select id,device,start_ms,end_ms,text,who,score,conf,alt2,lvl,snr,hf,ver from utt
+           where start_ms>=? and start_ms<? and end_ms-start_ms>=?
+           order by coalesce(conf, 0.6), start_ms""",
+        (a, b, min_dur),
+    ).fetchall()
     rows = [r for r in rows if not is_filler(r[4])]
-    if len(rows) > k:
-        rows = [rows[round(i * (len(rows) - 1) / (k - 1))] for i in range(k)]
-    out = []
-    for uid, dev, s, e, text, who, conf, alt2, lvl, snr, hf in sorted(rows, key=lambda r: r[2]):
-        c = db.execute("select device,start_ms,end_ms,orig,verdict,fixed,fixed_who,pick from checks where device=? and start_ms=?", (dev, s)).fetchone()
-        v = dict(db.execute("select method,text from variants where device=? and start_ms=? and end_ms=?", (dev, s, e)).fetchall())
-        if alt2 and "firered" not in v:
-            v["firered"] = alt2
-        out.append({"id": uid, "t": s, "dur": e - s, "text": text, "who": who, "conf": conf, "lvl": lvl if (lvl or 0) > -150 else None, "snr": snr, "hf": hf,
-                    "check": check_out(c) if c else None, "variants": v})
-    return out
+    total_eligible = len(rows)
+    checks_map, variants_map = _load_block_checks_and_variants(a, b)
+
+    wf = str(who_filter or "").strip()
+    if wf and wf != "all":
+        filtered = []
+        for r in rows:
+            dev, s, who, score = r[1], r[2], r[5], r[6]
+            c = checks_map.get((dev, s))
+            fixed_who = (c[6] or "") if c else ""
+            eff_who = fixed_who or who or ""
+            if wf == "other":
+                if eff_who in ("", "other"):
+                    filtered.append(r)
+            elif wf == "me":
+                if eff_who == "me":
+                    filtered.append(r)
+            elif wf == "low_score":
+                if eff_who not in ("", "me", "other") and not fixed_who and score is not None and float(score) < match_other:
+                    filtered.append(r)
+            elif eff_who == wf:
+                filtered.append(r)
+        rows = filtered
+
+    total_matched = len(rows)
+    if mode == "all":
+        lim = max(1, min(300, int(limit)))
+        off = max(0, int(offset))
+        if sort == "dur":
+            ordered = sorted(rows, key=lambda r: (-(r[3] - r[2]), r[2]))
+        else:
+            ordered = sorted(rows, key=lambda r: r[2])
+        page = ordered[off : off + lim]
+        items = [_sample_item(r, checks_map, variants_map) for r in page]
+        meta = {
+            "mode": "all",
+            "match_other": match_other,
+            "total_samples": total_eligible,
+            "total_matched": total_matched,
+            "offset": off,
+            "limit": lim,
+            "has_more": (off + len(page)) < total_matched,
+        }
+        return items, meta
+
+    picked = rows
+    if len(picked) > k:
+        picked = [picked[round(i * (len(picked) - 1) / (k - 1))] for i in range(k)]
+    ordered = sorted(picked, key=lambda r: r[2])
+    items = [_sample_item(r, checks_map, variants_map) for r in ordered]
+    meta = {
+        "mode": "sample",
+        "match_other": match_other,
+        "total_samples": total_eligible,
+        "total_matched": total_matched,
+        "offset": 0,
+        "limit": k,
+        "has_more": total_matched > len(items),
+    }
+    return items, meta
 
 
 async def get_block(req: web.Request):
-    """一段时间（通常是一条标注）：转写准不准、为什么、抽几句给你核对。"""
+    """一段时间（通常是一条标注）：转写准不准、为什么、抽几句或展开全量句子给你核对与录声纹。"""
     try:
         a, b = int(req.query["a"]), int(req.query["b"])
-    except (KeyError, ValueError):
+        if not (0 <= a <= _SQLITE_MAX_INT and 0 <= b <= _SQLITE_MAX_INT):
+            raise ValueError
+        mode = "all" if req.query.get("mode") == "all" else "sample"
+        min_dur_ms = int(req.query.get("min_dur_ms", "1200"))
+        limit = int(req.query.get("limit", "150"))
+        offset = int(req.query.get("offset", "0"))
+    except (KeyError, ValueError, OverflowError):
         return web.json_response({"error": "要 a 和 b（毫秒）"}, status=400)
-    return web.json_response({**block_stats(a, b), "samples": samples(a, b)}, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+    who_filter = str(req.query.get("who") or "").strip()
+    sort = "dur" if req.query.get("sort") == "dur" else "time"
+    items, meta = block_samples(a, b, mode=mode, min_dur_ms=min_dur_ms, who_filter=who_filter, sort=sort, limit=limit, offset=offset)
+    return web.json_response({**block_stats(a, b), **meta, "samples": items}, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
 
 async def post_check(req: web.Request):
-    """核对一句：{"id", "verdict": "ok"|"bad"|"", "fixed": 对的字, "fixed_who": "me"|"other"|"", "pick": "qwen"|"firered"|"denoise"|"none"|""}，只改给了的那几项；
+    """核对一句：{"id", "ver", "verdict": "ok"|"bad"|"", "fixed": 对的字, "fixed_who": "me"|"other"|<speaker_id>|"", "pick": "qwen"|"firered"|"denoise"|"none"|""}，只改给了的那几项；
     {"id", "clear": true} 删掉这句的核对。按「设备 + 开始时间」存，句子重转、换了编号也还在。"""
+    import molo_review_api
     try:
         o = await req.json()
-        row = db.execute("select device,start_ms,end_ms,text from utt where id=?", (int(o["id"]),)).fetchone()
-    except (KeyError, ValueError, TypeError, AttributeError):
+        uid = _strict_int(o["id"], lo=1)
+        row = db.execute("select device,start_ms,end_ms,text,ver from utt where id=?", (uid,)).fetchone()
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return web.json_response({"error": "格式不对"}, status=400)
     if not row:
         return web.json_response({"error": "没有这句（可能刚被重新整理过，刷新一下）"}, status=404)
-    dev, s, e, text = row
+    dev, s, e, text, cur_ver = row
+    if "ver" in o:
+        req_ver = str(o.get("ver") or "").strip()
+        if not req_ver or req_ver != str(cur_ver or ""):
+            return web.json_response({"error": "该句刚被后台整理或更新，请刷新后再核对"}, status=409)
     if o.get("clear"):
         db.execute("delete from checks where device=? and start_ms=?", (dev, s))
         db.commit()
         return web.json_response({"ok": True, "check": None})
-    allowed = {"verdict": ("", "ok", "bad"), "fixed_who": ("", "me", "other"), "pick": ("", "qwen", "firered", "denoise", "none")}
+    allowed = {"verdict": ("", "ok", "bad"), "pick": ("", "qwen", "firered", "denoise", "none")}
     for k, ok in allowed.items():
         if k in o and str(o[k] or "") not in ok:
             return web.json_response({"error": f"{k} 不对"}, status=400)
+    if "fixed_who" in o:
+        fw = str(o["fixed_who"] or "").strip()
+        if fw == "unknown" or (fw not in ("", "me", "other") and not molo_review_api.SPEAKER_ID_RE.match(fw)):
+            return web.json_response({"error": "fixed_who 不对"}, status=400)
     now = int(time.time() * 1000)
+    new_ver = str(cur_ver or "")
     db.execute("insert or ignore into checks values(?,?,?,?,?,?,?,?,?,?)", (dev, s, e, text, "", "", "", "", now, now))
     for k in ("verdict", "fixed", "fixed_who", "pick"):
         if k in o:
-            db.execute(f"update checks set {k}=?, updated_ms=? where device=? and start_ms=?", (str(o[k] or "").strip()[:500], now, dev, s))
+            val = str(o[k] or "").strip()[:500]
+            db.execute(f"update checks set {k}=?, updated_ms=? where device=? and start_ms=?", (val, now, dev, s))
+            if k == "fixed_who" and val:
+                new_ver = new_utt_ver()
+                db.execute(
+                    "update utt set who=?, score=null, ver=? where device=? and start_ms=?",
+                    (val, new_ver, dev, s),
+                )
     db.commit()
     c = db.execute("select device,start_ms,end_ms,orig,verdict,fixed,fixed_who,pick from checks where device=? and start_ms=?", (dev, s)).fetchone()
-    return web.json_response({"ok": True, "check": check_out(c)}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+    return web.json_response({"ok": True, "ver": new_ver, "check": check_out(c)}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
 
 async def post_lab(req: web.Request):
@@ -1225,6 +1399,7 @@ async def post_teach(req: web.Request):
         if r.status != 200:
             return web.json_response(out, status=r.status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
     STATE["me"] = True
+    _bump_voiceprint_epoch()
     req.app["tasks"].add(t := asyncio.create_task(relabel(req.app, 0, int(time.time() * 1000))))
     t.add_done_callback(req.app["tasks"].discard)
     log(f"用核对过的 {len(rows)} 句补教了声音：{len(pcm) / RATE:.0f} 秒")
@@ -3775,7 +3950,7 @@ async def get_day(req: web.Request):
     # 这一天的数据有没有变过：App 每几秒问一次，带着上次的 rev，没变就只回一句「一样」，省流量
     # rev 只给一个短指纹（0.15）：拼起来的原串已经两百多字节，0.12 及以前的 App 按「不到 200 字节」认「一样」，会误报连不上
     rev = hashlib.sha1("-".join(str(x) for x in db.execute("""select
-        (select count(*)||'.'||coalesce(max(id),0)||'.'||coalesce(sum(who='me'),0)||'.'||coalesce(sum(length(text)),0) from utt where start_ms>=?1 and start_ms<?2),
+        (select count(*)||'.'||coalesce(max(id),0)||'.'||coalesce(sum(who='me'),0)||'.'||coalesce(group_concat(coalesce(who,'')||':'||coalesce(ver,''),','),'')||'.'||coalesce(sum(length(text)),0) from utt where start_ms>=?1 and start_ms<?2),
         (select count(*)||'.'||coalesce(max(t_ms),0)||'.'||count(name) from track where t_ms>=?1 and t_ms<?2),
         (select count(*) from active_hr where t_ms>=?1 and t_ms<?2),
         (select count(*)||'.'||coalesce(sum(pass=1),0)||'.'||coalesce(sum(conf<0.5),0)||'.'||coalesce(sum(conf<0.7),0) from utt where start_ms>=?1 and start_ms<?2),
@@ -4318,13 +4493,26 @@ async def post_molo_marks_delete(req: web.Request):
 async def get_molo_speakers(req: web.Request):
     import molo_review_api
     asr_sp = None
+    asr_meta = None
     try:
         async with req.app["http"].get(f"{ASR}/v1/speakers", timeout=aiohttp.ClientTimeout(total=3)) as r:
             if r.status == 200:
-                asr_sp = (await r.json()).get("speakers", [])
+                asr_meta = await r.json()
+                asr_sp = asr_meta.get("speakers", [])
+                if asr_meta.get("match_other") is not None:
+                    try:
+                        STATE["match_other"] = float(asr_meta["match_other"])
+                    except (TypeError, ValueError):
+                        pass
     except Exception:
         asr_sp = None
-    return await molo_review_api.handle_list_speakers(req, asr_speakers=asr_sp)
+        asr_meta = None
+    return await molo_review_api.handle_list_speakers(
+        req,
+        asr_speakers=asr_sp,
+        asr_meta=asr_meta,
+        relabel_state=STATE.get("relabel"),
+    )
 
 
 async def post_molo_speakers(req: web.Request):
@@ -4336,15 +4524,93 @@ async def post_molo_speakers_delete(req: web.Request):
     import molo_review_api
 
     async def _del_asr(speaker_id: str):
+        if speaker_id in _RESERVED_SPEAKER_IDS:
+            return False, "reserved_speaker_id"
+        if speaker_id == ME and req.get("principal_role") not in ("admin", "master"):
+            return False, "forbidden_requires_admin_or_master"
+        _bump_voiceprint_epoch()
         async with req.app["http"].delete(f"{ASR}/v1/speakers/{speaker_id}") as r:
             txt = await r.text()
             if r.status not in (200, 404):
                 return False, f"asr_status_{r.status}:{txt[:120]}"
+        _bump_voiceprint_epoch()
         db.execute("update utt set who='other', score=null, ver=? where who=?", (new_utt_ver(), speaker_id))
+        db.execute("update checks set fixed_who='' where fixed_who=?", (speaker_id,))
         db.commit()
         return True, "ok"
 
     return await molo_review_api.handle_delete_speaker(req, delete_asr_fn=_del_asr)
+
+
+async def post_molo_speaker_reset_voice(req: web.Request):
+    """仅清空某人物的 ASR 声纹特征（保留画像名称、别名与备注），并把历史非人工锁定匹配重置为 other。"""
+    import molo_review_api
+    try:
+        o = await req.json()
+        speaker_id = str(o.get("speaker_id") or "").strip()
+        if not molo_review_api.SPEAKER_ID_RE.match(speaker_id) or speaker_id in _RESERVED_SPEAKER_IDS:
+            return web.json_response({"error": "invalid_speaker_id"}, status=400)
+    except Exception:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    if speaker_id == ME and req.get("principal_role") not in ("admin", "master"):
+        return web.json_response({"error": "forbidden_requires_admin_or_master"}, status=403)
+    _bump_voiceprint_epoch()
+    async with req.app["http"].delete(f"{ASR}/v1/speakers/{speaker_id}") as r:
+        txt = await r.text()
+        if r.status not in (200, 404):
+            return web.json_response({"error": f"asr_status_{r.status}:{txt[:120]}"}, status=502)
+    _bump_voiceprint_epoch()
+    if speaker_id == ME:
+        STATE["me"] = False
+    cur = db.execute(
+        """update utt set who='other', score=null, ver=?
+           where who=? and not exists (
+               select 1 from checks c
+               where c.device=utt.device and c.start_ms=utt.start_ms and c.fixed_who=?
+           )""",
+        (new_utt_ver(), speaker_id, speaker_id),
+    )
+    cleared_rows = cur.rowcount or 0
+    db.commit()
+    st, sync_body = await molo_review_api._run_bounded("write", molo_review_api._sync_reset_speaker_voice, speaker_id, timeout_sec=15.0)
+    if st != 200:
+        return web.json_response({"error": "state_sync_failed", "detail": sync_body, "cleared_rows": cleared_rows}, status=st, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+    now_t = int(time.time() * 1000)
+    req.app["tasks"].add(t := asyncio.create_task(relabel(req.app, max(0, now_t - 7 * 86400_000), now_t)))
+    t.add_done_callback(req.app["tasks"].discard)
+    return web.json_response({"ok": True, "speaker_id": speaker_id, "cleared_rows": cleared_rows}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+
+
+async def post_molo_speaker_relabel(req: web.Request):
+    """手动触发历史对话声纹重标（自动尊重 checks.fixed_who 人工纠错）。"""
+    try:
+        o = await req.json() if req.can_read_body else {}
+        if not isinstance(o, dict):
+            o = {}
+        days = int(o.get("days", 14))
+    except Exception:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    if days < 0 or days > 365:
+        return web.json_response({"error": "days 须在 0..365 之间"}, status=400)
+    cur_state = STATE.get("relabel") or {}
+    if cur_state.get("running"):
+        return web.json_response({"ok": True, "already_running": True, "relabel": cur_state}, status=202, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+    now_t = int(time.time() * 1000)
+    a_ms = 0 if days == 0 else max(0, now_t - days * 86400_000)
+    STATE["relabel"] = {
+        "running": True,
+        "total": 0,
+        "scanned": 0,
+        "changed": 0,
+        "skipped_manual": 0,
+        "failed": 0,
+        "last_error": "",
+        "started_ms": now_t,
+        "finished_ms": 0,
+    }
+    req.app["tasks"].add(t := asyncio.create_task(relabel(req.app, a_ms, now_t)))
+    t.add_done_callback(req.app["tasks"].discard)
+    return web.json_response({"ok": True, "days": days, "started": True}, status=202, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
 
 async def post_molo_speaker_enroll(req: web.Request):
@@ -4352,13 +4618,16 @@ async def post_molo_speaker_enroll(req: web.Request):
     try:
         o = await req.json()
         speaker_id = str(o.get("speaker_id") or "").strip()
-        if not molo_review_api.SPEAKER_ID_RE.match(speaker_id):
+        if not molo_review_api.SPEAKER_ID_RE.match(speaker_id) or speaker_id in _RESERVED_SPEAKER_IDS:
             return web.json_response({"error": "invalid_speaker_id"}, status=400)
         pcm = voice_audio(o)
-    except (KeyError, ValueError, TypeError):
-        return web.json_response({"error": "要 speaker_id 与 start_ms+end_ms 或 ids"}, status=400)
+    except _ConflictError as exc:
+        return web.json_response({"error": str(exc)}, status=409)
+    except (KeyError, ValueError, TypeError, OverflowError) as exc:
+        return web.json_response({"error": str(exc) or "要 speaker_id 与 start_ms+end_ms、clip_utt 或 ids/items"}, status=400)
     if len(pcm) < RATE * 2:
         return web.json_response({"error": "这段语音不到 2 秒，建议多选几句清晰原声"}, status=400)
+    _bump_voiceprint_epoch()
     async with req.app["http"].post(
         f"{ASR}/v1/speakers/{speaker_id}?sr={RATE}" + ("&replace=1" if o.get("replace") else ""),
         data=pcm.tobytes(),
@@ -4367,6 +4636,7 @@ async def post_molo_speaker_enroll(req: web.Request):
         out = await r.json()
         if r.status != 200:
             return web.json_response(out, status=r.status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+    _bump_voiceprint_epoch()
     if speaker_id == ME:
         STATE["me"] = True
     display_name = str(o.get("display_name") or "").strip()
@@ -4728,8 +4998,22 @@ async def _tidy_in_memory(app, dev, rows: list[dict]) -> list[dict]:
             r.update(text=p["text"].strip(), lang=p.get("lang"), engine=p.get("engine"), flags=",".join(p.get("flags") or []), agree=p.get("agree"),
                      alt=p.get("alt"), spk=p.get("spk"), who=who_of(p), score=p.get("score"))
     kept = []
-    for r in rows:                                      # 2. 语气词
-        if is_filler(r["text"]):
+    manual_who = {}
+    if rows:
+        lo_ms, hi_ms = min(r["start_ms"] for r in rows), max(r["start_ms"] for r in rows)
+        manual_who = {
+            s_ms: fw
+            for s_ms, fw in db.execute(
+                "select start_ms, fixed_who from checks where device=? and start_ms>=? and start_ms<=? and fixed_who!=''",
+                (dev, lo_ms, hi_ms),
+            ).fetchall()
+        }
+        for r in rows:
+            if r["start_ms"] in manual_who:
+                r["who"] = manual_who[r["start_ms"]]
+                r["score"] = None
+    for r in rows:                                      # 2. 语气词（人工锁定的句子永不丢弃）
+        if is_filler(r["text"]) and r["start_ms"] not in manual_who:
             prev = kept[-1] if kept else None
             reply = prev and r["who"] and prev["who"] and prev["who"] != r["who"] and r["start_ms"] - prev["end_ms"] <= 4000 and not is_filler(prev["text"])
             if not reply:
@@ -4752,9 +5036,10 @@ async def _tidy_in_memory(app, dev, rows: list[dict]) -> list[dict]:
         r["conf"] = round(max(sim, agree or 0.0), 2)
     grade = lambda r: 0 if r["conf"] is None else 2 if r["conf"] < CONF_HIDE else 1 if r["conf"] < CONF_OK else 0
     out = []
-    for r in kept:                                      # 4. 并句
+    for r in kept:                                      # 4. 并句（人工锁定的句子作为严格边界，绝不被吞并）
         p = out[-1] if out else None
-        if p and p["who"] and p["who"] == r["who"] and grade(p) == grade(r) and r["start_ms"] - p["end_ms"] <= 1200 and r["end_ms"] - p["start_ms"] <= 30_000:
+        locked_boundary = (r["start_ms"] in manual_who) or (p is not None and p["start_ms"] in manual_who)
+        if p and not locked_boundary and p["who"] and p["who"] == r["who"] and grade(p) == grade(r) and r["start_ms"] - p["end_ms"] <= 1200 and r["end_ms"] - p["start_ms"] <= 30_000:
             p["text"], p["end_ms"] = join_text(p["text"], r["text"]), max(p["end_ms"], r["end_ms"])
             p["flags"] = ",".join(sorted(set(filter(None, (p["flags"] or "").split(",") + (r["flags"] or "").split(",")))))
             p["agree"] = min((v for v in (p["agree"], r["agree"]) if v is not None), default=None)
@@ -4946,47 +5231,216 @@ async def post_retranscribe(req: web.Request):
 
 # ---------- 我的声音 ----------
 async def relabel(app, a_ms: int, b_ms: int):
-    """教过（或忘掉）声音之后，把这段时间的句子重新认一遍是谁说的。仅在识别成功且身份真正变化时更新 ver，避免误伤待办/经验卡！"""
-    rows = db.execute("select id,device,start_ms,end_ms,who,ver from utt where start_ms>=? and start_ms<? order by start_ms", (a_ms, b_ms)).fetchall()
-    n = 0
-    changed = 0
-    for uid, dev, s, e, old_who, old_ver in rows:
-        pcm = clip(s, e, dev)
-        if len(pcm) < RATE:
-            continue
+    """教过（或忘掉）声音之后，把这段时间的句子重新认一遍是谁说的。
+    1. 严格尊重 checks.fixed_who 人工纠错，绝不覆盖手动标定；
+    2. 通过 _VOICEPRINT_EPOCH 防止声纹清空/删除后旧 ASR 响应写回陈旧身份；
+    3. 仅在识别成功且身份真正变化时更新 ver，同身份仅静默刷新 score 不升 ver。"""
+    async with _get_relabel_lock():
+        epoch = _VOICEPRINT_EPOCH
+        await refresh_me(app["http"])
+        if epoch != _VOICEPRINT_EPOCH:
+            if STATE.get("relabel"):
+                STATE["relabel"].update(running=False, finished_ms=int(time.time() * 1000))
+            return
+        rows = db.execute(
+            "select id,device,start_ms,end_ms,who,score,ver from utt where start_ms>=? and start_ms<? order by start_ms",
+            (a_ms, b_ms),
+        ).fetchall()
+        manual = {
+            (dev, s): fw
+            for dev, s, fw in db.execute(
+                "select device,start_ms,fixed_who from checks where start_ms>=? and start_ms<? and fixed_who!=''",
+                (a_ms, b_ms),
+            ).fetchall()
+        }
+        started_ms = int(time.time() * 1000)
+        STATE["relabel"] = {
+            "running": True,
+            "total": len(rows),
+            "scanned": 0,
+            "changed": 0,
+            "skipped_manual": 0,
+            "failed": 0,
+            "last_error": "",
+            "started_ms": started_ms,
+            "finished_ms": 0,
+        }
+        n = 0
+        changed = 0
+        skipped_manual = 0
+        failed = 0
+        last_error = ""
         try:
-            async with app["http"].post(f"{ASR}/v1/speakers/identify?sr={RATE}", data=pcm.tobytes(), headers={"Content-Type": "application/octet-stream"}) as r:
-                if r.status != 200:
+            for uid, dev, s, e, old_who, old_score, old_ver in rows:
+                if epoch != _VOICEPRINT_EPOCH:
+                    last_error = "superseded_by_voiceprint_change"
+                    break
+                pinned = manual.get((dev, s))
+                if pinned:
+                    skipped_manual += 1
+                    if old_who != pinned:
+                        try:
+                            db.execute(
+                                "update utt set who=?, score=null, ver=? where id=? and coalesce(ver,'')=coalesce(?, '')",
+                                (pinned, new_utt_ver(), uid, old_ver),
+                            )
+                            db.commit()
+                            changed += 1
+                        except Exception:
+                            if db.in_transaction:
+                                db.rollback()
+                            raise
+                    n += 1
+                    STATE["relabel"].update(scanned=n, changed=changed, skipped_manual=skipped_manual)
                     continue
-                g = await r.json()
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            break
-        new_who = who_of(g)
-        if new_who != old_who:
-            try:
-                db.execute(
-                    "update utt set who=?, score=?, ver=? where id=? and coalesce(ver,'')=coalesce(?, '')",
-                    (new_who, g.get("score"), new_utt_ver(), uid, old_ver),
-                )
-                db.commit()
-                changed += 1
-            except Exception:
-                if db.in_transaction:
-                    db.rollback()
-                raise
-        n += 1
-        if n % 50 == 0:
-            await asyncio.sleep(0)
-    log(f"重新认了一遍人：扫描 {n} 句，身份变更 {changed} 句")
+                pcm = clip(s, e, dev)
+                if len(pcm) < RATE:
+                    n += 1
+                    STATE["relabel"].update(scanned=n)
+                    continue
+                try:
+                    async with app["http"].post(
+                        f"{ASR}/v1/speakers/identify?sr={RATE}",
+                        data=pcm.tobytes(),
+                        headers={"Content-Type": "application/octet-stream"},
+                    ) as r:
+                        if r.status != 200:
+                            failed += 1
+                            last_error = f"asr_status_{r.status}"
+                            STATE["relabel"].update(failed=failed, last_error=last_error)
+                            continue
+                        g = await r.json()
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                    failed += 1
+                    last_error = f"asr_error:{type(exc).__name__}"
+                    STATE["relabel"].update(failed=failed, last_error=last_error)
+                    break
+                if epoch != _VOICEPRINT_EPOCH:
+                    last_error = "superseded_by_voiceprint_change"
+                    break
+                new_who = who_of(g)
+                new_score = g.get("score")
+                if new_who != old_who:
+                    try:
+                        db.execute(
+                            "update utt set who=?, score=?, ver=? where id=? and coalesce(ver,'')=coalesce(?, '')",
+                            (new_who, new_score, new_utt_ver(), uid, old_ver),
+                        )
+                        db.commit()
+                        changed += 1
+                    except Exception:
+                        if db.in_transaction:
+                            db.rollback()
+                        raise
+                elif new_score != old_score:
+                    try:
+                        db.execute(
+                            "update utt set score=? where id=? and coalesce(ver,'')=coalesce(?, '')",
+                            (new_score, uid, old_ver),
+                        )
+                        db.commit()
+                    except Exception:
+                        if db.in_transaction:
+                            db.rollback()
+                        raise
+                n += 1
+                STATE["relabel"].update(scanned=n, changed=changed, skipped_manual=skipped_manual)
+                if n % 50 == 0:
+                    await asyncio.sleep(0)
+        finally:
+            STATE["relabel"].update(
+                running=False,
+                scanned=n,
+                changed=changed,
+                skipped_manual=skipped_manual,
+                failed=failed,
+                last_error=last_error,
+                finished_ms=int(time.time() * 1000),
+            )
+        log(f"重新认了一遍人：扫描 {n} 句，身份变更 {changed} 句，保留人工纠错 {skipped_manual} 句，失败 {failed} 句")
 
 
 def voice_audio(o) -> np.ndarray:
-    if o.get("ids"):
-        marks = ",".join("?" * len(o["ids"]))
-        rows = db.execute(f"select device,start_ms,end_ms from utt where id in ({marks}) order by start_ms", [int(i) for i in o["ids"]]).fetchall()
-        parts = [clip(s, e, dev) for dev, s, e in rows]
+    if not isinstance(o, dict):
+        raise ValueError("请求体格式不对")
+    # 1. 波形精确子片段模式：复用与 get_audio?id= 完全一致的 PCM 缓冲按采样点切片，杜绝前导缺音/缺包偏移
+    if o.get("clip_utt"):
+        cu = o["clip_utt"]
+        if not isinstance(cu, dict):
+            raise ValueError("clip_utt 格式不对")
+        uid = _strict_int(cu["id"], lo=1)
+        start_s = float(cu["start_s"])
+        end_s = float(cu["end_s"])
+        if isinstance(cu["start_s"], bool) or isinstance(cu["end_s"], bool) or not (0.0 <= start_s < end_s <= 120.0):
+            raise ValueError("选段起止时间越界")
+        req_ver = str(cu.get("ver") or "").strip()
+        if not req_ver:
+            raise _ConflictError("缺少句子版本号，请刷新后重试")
+        row = db.execute("select device,start_ms,end_ms,ver from utt where id=?", (uid,)).fetchone()
+        if not row:
+            raise _ConflictError("该句已不存在（可能刚被后台整理），请刷新后重试")
+        dev, a, b, cur_ver = row
+        if req_ver != str(cur_ver or ""):
+            raise _ConflictError("该句刚被后台整理或更新，请刷新后重试")
+        full_pcm = clip(a - 150, min(b + 150, a - 150 + 120_000), dev)
+        if not len(full_pcm):
+            raise ValueError("这句的原始声音不在了")
+        i = max(0, min(len(full_pcm), int(round(start_s * RATE))))
+        j = max(0, min(len(full_pcm), int(round(end_s * RATE))))
+        if j <= i:
+            raise ValueError("所选片段超出音频实际长度")
+        return full_pcm[i:j]
+
+    # 2. 带版本校验的批量句子模式（items）或向后兼容 ids 模式（上限 100 句，匹配 iOS 80 句选择器）
+    if o.get("items") is not None or o.get("ids") is not None:
+        raw_items = o.get("items")
+        req_pairs = []
+        strict_ver = False
+        if raw_items is not None:
+            strict_ver = True
+            if not isinstance(raw_items, list) or not (1 <= len(raw_items) <= 100):
+                raise ValueError("items 数量须在 1..100 之间")
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    raise ValueError("items 元素格式不对")
+                uid = _strict_int(it["id"], lo=1)
+                req_ver = str(it.get("ver") or "").strip()
+                if not req_ver:
+                    raise _ConflictError("缺少句子版本号，请刷新后重选")
+                req_pairs.append((uid, req_ver))
+        else:
+            ids = o["ids"]
+            if not isinstance(ids, list) or not (1 <= len(ids) <= 100):
+                raise ValueError("ids 数量须在 1..100 之间")
+            for raw_id in ids:
+                uid = _strict_int(raw_id, lo=1)
+                req_pairs.append((uid, ""))
+        unique_ids = list(dict.fromkeys(uid for uid, _ in req_pairs))
+        marks = ",".join("?" * len(unique_ids))
+        found = {
+            r[0]: r
+            for r in db.execute(f"select id,device,start_ms,end_ms,ver from utt where id in ({marks})", unique_ids).fetchall()
+        }
+        if len(found) != len(unique_ids):
+            raise _ConflictError("部分选中的句子已不存在（可能刚被后台整理），请刷新后重选")
+        if strict_ver:
+            for uid, req_ver in req_pairs:
+                if req_ver != str(found[uid][4] or ""):
+                    raise _ConflictError("部分选中的句子刚被更新或整理，请刷新后重选")
+        ordered_rows = sorted(found.values(), key=lambda r: r[2])
+        parts = []
+        for _uid, dev, s, e, _ver in ordered_rows:
+            seg = clip(s, e, dev)
+            if not len(seg):
+                raise ValueError("部分选中句子的原始音频已过期或缺失")
+            parts.append(seg)
         return np.concatenate(parts) if parts else np.zeros(0, np.int16)
-    return clip(int(o["start_ms"]), int(o["end_ms"]), o.get("device"))
+
+    # 3. 直接按时间区间裁剪
+    s_ms, e_ms = _strict_int(o["start_ms"], lo=0), _strict_int(o["end_ms"], lo=1)
+    if e_ms <= s_ms or (e_ms - s_ms) > 120_000:
+        raise ValueError("片段时长须在 0..120 秒之间")
+    return clip(s_ms, e_ms, o.get("device"))
 
 
 async def get_voice(req: web.Request):
@@ -5006,10 +5460,13 @@ async def post_voice_enroll(req: web.Request):
     try:
         o = await req.json()
         pcm = voice_audio(o)
-    except (KeyError, ValueError, TypeError):
+    except _ConflictError as exc:
+        return web.json_response({"error": str(exc)}, status=409)
+    except (KeyError, ValueError, TypeError, OverflowError):
         return web.json_response({"error": "要 start_ms + end_ms，或 ids"}, status=400)
     if len(pcm) < RATE * 2:
         return web.json_response({"error": "这段时间里留着的声音不到 2 秒"}, status=400)
+    _bump_voiceprint_epoch()
     async with req.app["http"].post(f"{ASR}/v1/speakers/{ME}?sr={RATE}" + ("&replace=1" if o.get("replace") else ""), data=pcm.tobytes(),
                                     headers={"Content-Type": "application/octet-stream"}) as r:
         out = await r.json()
@@ -5024,7 +5481,9 @@ async def post_voice_enroll(req: web.Request):
 async def post_voice_test(req: web.Request):
     try:
         pcm = voice_audio(await req.json())
-    except (KeyError, ValueError, TypeError):
+    except _ConflictError as exc:
+        return web.json_response({"error": str(exc)}, status=409)
+    except (KeyError, ValueError, TypeError, OverflowError):
         return web.json_response({"error": "要 start_ms + end_ms，或 ids"}, status=400)
     if len(pcm) < RATE:
         return web.json_response({"error": "这段时间里留着的声音不到 1 秒"}, status=400)
@@ -5034,9 +5493,11 @@ async def post_voice_test(req: web.Request):
 
 
 async def delete_voice(req: web.Request):
+    _bump_voiceprint_epoch()
     async with req.app["http"].delete(f"{ASR}/v1/speakers/{ME}") as r:
         if r.status not in (200, 404):
             return web.json_response({"error": "asr 服务出错"}, status=502)
+    _bump_voiceprint_epoch()
     STATE["me"] = False
     # P0 FIX: Only clear 'me' speaker labels; NEVER wipe other enrolled speakers (partner/boss/colleague)!
     db.execute("update utt set who=null, score=null, ver=? where who=?", (new_utt_ver(), ME))
@@ -5880,6 +6341,8 @@ def main():
                     web.post("/v1/molo/speakers", post_molo_speakers),
                     web.post("/v1/molo/speakers/delete", post_molo_speakers_delete),
                     web.post("/v1/molo/speakers/enroll", post_molo_speaker_enroll),
+                    web.post("/v1/molo/speakers/reset_voice", post_molo_speaker_reset_voice),
+                    web.post("/v1/molo/speakers/relabel", post_molo_speaker_relabel),
                     web.get("/v1/molo/periodic", get_molo_periodic),
                     web.post("/v1/molo/periodic/generate", post_molo_periodic_generate),
                     web.post("/v1/molo/periodic/delete", post_molo_periodic_delete),

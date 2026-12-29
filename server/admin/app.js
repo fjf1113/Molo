@@ -538,16 +538,63 @@
   }
 
   // ---------- 这段转写准不准 ----------
-  async function loadBlock(force) {
+  const blockOpts = { mode: 'sample', minDurMs: 1200, who: 'all', sort: 'time', limit: 150, offset: 0 };
+  const selectedSampleIds = new Set();
+  const waveSelections = new Map(); // id -> { startSec, endSec }
+  let clipModeId = null;
+
+  function blockQuery(l, opts = blockOpts) {
+    const p = new URLSearchParams({
+      a: String(l.a),
+      b: String(l.b),
+      mode: opts.mode,
+      min_dur_ms: String(opts.minDurMs),
+      who: opts.who || 'all',
+      sort: opts.sort || 'time',
+      limit: String(opts.limit || 150),
+      offset: String(opts.offset || 0),
+    });
+    return `/v1/block?${p.toString()}`;
+  }
+
+  async function loadBlock(force, optsPatch) {
     const l = selLabel();
     if (!l) return;
-    const key = `${l.id}:${l.a}:${l.b}`;
-    if (!force && state.blockKey === key && state.block) return fillStats(l);
-    state.blockKey = key;
+    const baseKey = `${l.id}:${l.a}:${l.b}`;
+    const switchingLabel = state.blockKey !== baseKey;
+    if (switchingLabel) {
+      selectedSampleIds.clear();
+      waveSelections.clear();
+      clipModeId = null;
+      blockOpts.offset = 0;
+    }
+    if (optsPatch) {
+      Object.assign(blockOpts, optsPatch);
+      if (!('offset' in optsPatch)) blockOpts.offset = 0;
+      if (blockOpts.offset === 0) selectedSampleIds.clear();
+      force = true;
+    } else if (force) {
+      // 无显式分页参数时的强制刷新（如 409 / 录入后刷新），从头重拉避免残留旧 ver
+      blockOpts.offset = 0;
+      selectedSampleIds.clear();
+    }
+    if (!force && !switchingLabel && state.block) return fillStats(l);
+    state.blockKey = baseKey;
+    const reqTag = `${baseKey}:${blockOpts.mode}:${blockOpts.minDurMs}:${blockOpts.who}:${blockOpts.sort}:${blockOpts.offset}`;
+    state.blockReqTag = reqTag;
     try {
-      const b = await api(`/v1/block?a=${l.a}&b=${l.b}`);
-      if (state.blockKey !== key) return;
-      state.block = b; destroyWaves(new Set((b.samples || []).map(x => x.id))); fillStats(l);
+      const b = await api(blockQuery(l, blockOpts));
+      if (state.blockKey !== baseKey || state.blockReqTag !== reqTag) return;
+      if (blockOpts.offset > 0 && state.block?.samples) {
+        const seen = new Set(state.block.samples.map(x => x.id));
+        const mergedSamples = [...state.block.samples, ...(b.samples || []).filter(x => !seen.has(x.id))];
+        state.block = { ...b, samples: mergedSamples };
+      } else {
+        state.block = b;
+      }
+      const keepVers = new Map((state.block.samples || []).map(x => [x.id, x.ver || '']));
+      destroyWaves(keepVers);
+      fillStats(l);
     } catch (e) { if (el.stats) el.stats.replaceChildren(h('p', { class: 'err' }, e.message)); }
   }
 
@@ -575,57 +622,290 @@
   // ---------- 核对几句 ----------
   // 每句一张卡片：波形（wavesurfer.js，点哪儿从哪儿听）、改字、改谁说的、看别的办法转出来的字。
   // 键盘：卡片选中时 空格 播放 · Y 对 · N 不对（光标跳到字上）· ↓ ↑ 换一句。点 ✓ 后自动跳到下一句没核对的；刚才在听的话，下一句也自动放。
+  function enrollToastText(name, r) {
+    const added = Number(r?.added_s || 0).toFixed(1);
+    const total = Number(r?.seconds || 0).toFixed(1);
+    let msg = `已录入「${name}」声纹（本次 +${added}s，累计 ${total}s），后台自动重标近 7 天！`;
+    if (r?.match != null) {
+      const m = Number(r.match);
+      msg += ` 与原声纹相似度 ${m.toFixed(2)}`;
+      if (m < 0.40) msg += '（⚠️ 差异较大，如选错人可去声纹库“清空声纹”重录）';
+    }
+    return msg;
+  }
+
+  function updateBatchBar() {
+    const bar = el.stats?.querySelector('.batch-bar');
+    if (!bar || !state.block) return;
+    const chosen = (state.block.samples || []).filter(x => selectedSampleIds.has(x.id));
+    const sec = chosen.reduce((acc, x) => acc + (x.dur || 0), 0) / 1000;
+    const cntEl = bar.querySelector('.batch-cnt');
+    if (cntEl) cntEl.textContent = `已选 ${chosen.length} 句（约 ${sec.toFixed(1)}s）`;
+    const btn = bar.querySelector('.batch-go');
+    if (btn) btn.disabled = chosen.length === 0;
+  }
+
+  function sampleMatchesWhoFilter(s, wf, lowThresh) {
+    if (!wf || wf === 'all') return true;
+    const fixedWho = s.check?.fixed_who || '';
+    const effWho = fixedWho || s.who || '';
+    if (wf === 'other') return effWho === '' || effWho === 'other';
+    if (wf === 'me') return effWho === 'me';
+    if (wf === 'low_score') return Boolean(effWho && effWho !== 'me' && effWho !== 'other' && !fixedWho && s.score != null && Number(s.score) < lowThresh);
+    return effWho === wf;
+  }
+
   function checksBox(l, b) {
+    _ensurePersonasLoaded();
     const list = b.samples || [];
-    if (!list.length) return h('p', { class: 'sub' }, '这段没有能核对的句子。');
+    const totalSamples = b.total_samples ?? list.length;
+    const totalMatched = b.total_matched ?? list.length;
+    const lowThresh = Number(b.match_other ?? 0.48);
+    const personas = (window.__moloPersonas || []).filter(p => p.speaker_id && p.speaker_id !== 'me');
     const done = list.filter(s => s.check && (s.check.verdict || s.check.fixed)).length;
-    const tryBtn = h('button', { class: 'chipbtn', onclick: () => tryOthers(list, tryBtn) }, list.some(s => s.variants.denoise != null) ? '再试一遍别的办法' : '试试别的办法（降噪、另一个模型）');
+    const tryBtn = list.length ? h('button', { class: 'chipbtn', onclick: () => tryOthers(list.slice(0, 12), tryBtn) }, list.some(s => s.variants.denoise != null) ? '再试一遍别的办法' : '试试别的办法（降噪、另一个模型）') : null;
+
+    const curView = blockOpts.mode === 'sample' ? 'sample' : (blockOpts.minDurMs >= 3000 && blockOpts.sort === 'dur' ? 'long' : 'all');
+    const viewSeg = h('div', { class: 'seg' }, [
+      h('button', { class: curView === 'sample' ? 'on' : '', onclick: () => loadBlock(true, { mode: 'sample', minDurMs: 1200, who: 'all', sort: 'time', offset: 0 }) }, '抽检 8 句'),
+      h('button', { class: curView === 'all' ? 'on' : '', onclick: () => loadBlock(true, { mode: 'all', minDurMs: 1200, sort: 'time', offset: 0 }) }, `全部对话 (${totalSamples})`),
+      h('button', { class: curView === 'long' ? 'on' : '', onclick: () => loadBlock(true, { mode: 'all', minDurMs: 3000, sort: 'dur', offset: 0 }) }, '长句录声纹 (≥3s)'),
+    ]);
+
+    const whoFilterSel = blockOpts.mode === 'all' ? h('select', {
+      title: '按说话人筛选',
+      onchange: e => loadBlock(true, { who: e.target.value, offset: 0 }),
+    }, [
+      h('option', { value: 'all', selected: blockOpts.who === 'all' }, '全部说话人'),
+      h('option', { value: 'other', selected: blockOpts.who === 'other' }, '未识别 / 路人'),
+      h('option', { value: 'low_score', selected: blockOpts.who === 'low_score' }, `低置信度 (<${lowThresh.toFixed(2)} 疑误认)`),
+      h('option', { value: 'me', selected: blockOpts.who === 'me' }, '我'),
+      ...personas.map(p => h('option', { value: p.speaker_id, selected: blockOpts.who === p.speaker_id }, p.display_name)),
+    ]) : null;
+
+    let batchBar = null;
+    if (blockOpts.mode === 'all' && list.length) {
+      const chosen = list.filter(x => selectedSampleIds.has(x.id));
+      const sec = chosen.reduce((acc, x) => acc + (x.dur || 0), 0) / 1000;
+      const targetSel = h('select', { title: '选择要录入声纹的人物' }, [
+        h('option', { value: '' }, '选择目标人物…'),
+        h('option', { value: 'me' }, '我 (me)'),
+        ...personas.map(p => h('option', { value: p.speaker_id }, p.display_name)),
+      ]);
+      const repChk = h('input', { type: 'checkbox' });
+      const goBtn = h('button', {
+        class: 'chipbtn batch-go',
+        disabled: chosen.length === 0,
+        onclick: async () => {
+          const sid = targetSel.value;
+          const items = (state.block?.samples || [])
+            .filter(x => selectedSampleIds.has(x.id))
+            .map(x => ({ id: x.id, ver: x.ver || '' }));
+          if (!sid) return toast('请先选择要录入声纹的人物');
+          if (!items.length) return toast('请先勾选至少一句清晰单人原声');
+          if (items.length > 100) return toast('单次最多批量勾选 100 句');
+          const pObj = sid === 'me' ? { display_name: '我', relation: 'self', persona_note: '' } : personas.find(p => p.speaker_id === sid);
+          if (repChk.checked && !confirm(`确定用选中的 ${items.length} 句「覆盖重录」${pObj?.display_name || sid} 的旧声纹吗？`)) return;
+          goBtn.disabled = true;
+          try {
+            const r = await api('/v1/molo/speakers/enroll', {
+              method: 'POST',
+              body: {
+                speaker_id: sid,
+                items,
+                replace: !!repChk.checked,
+                display_name: pObj?.display_name || sid,
+                relation: pObj?.relation || 'other',
+                persona_note: pObj?.persona_note || '',
+              },
+            });
+            selectedSampleIds.clear();
+            repChk.checked = false;
+            window.__moloPersonasLoaded = false;
+            toast(enrollToastText(pObj?.display_name || sid, r));
+            loadBlock(true);
+          } catch (err) {
+            toast('批量录入失败：' + (err.message || err));
+            goBtn.disabled = false;
+          }
+        },
+      }, '批量录入声纹');
+      const clrBtn = h('button', {
+        class: 'link sm',
+        onclick: () => { selectedSampleIds.clear(); fillStats(l); },
+      }, '清空勾选');
+      batchBar = h('div', { class: 'batch-bar' },
+        h('span', { class: 'batch-cnt' }, `已选 ${chosen.length} 句（约 ${sec.toFixed(1)}s）`),
+        targetSel,
+        h('label', { class: 'chk', title: '勾选后丢弃旧声纹，仅用本次选中的音频重新建立声纹' }, repChk, '覆盖重录'),
+        goBtn,
+        clrBtn);
+    }
+
+    const moreRow = b.has_more && blockOpts.mode === 'all' ? h('div', { class: 'more-row' },
+      h('button', {
+        class: 'chipbtn',
+        onclick: () => {
+          const stillMatching = list.filter(x => sampleMatchesWhoFilter(x, blockOpts.who, lowThresh)).length;
+          loadBlock(true, { offset: stillMatching });
+        },
+      }, `加载更多（已显示 ${list.length} / ${totalMatched}）`)) : null;
+
     return h('div', { class: 'checks' },
-      h('div', { class: 'ch' }, h('h3', {}, `核对几句（${done}/${list.length}）`), tryBtn),
-      h('p', { class: 'sub' }, '听一下：对的点 ✓；不对就直接改成对的字。点「我 / 别人」改是谁说的。你核对过的，就是这个场景真实的准确率。'),
-      matchMedia('(hover: hover)').matches ? h('p', { class: 'keys' }, '点一下卡片后：空格 播放 · Y 对 · N 不对 · ↓ ↑ 换一句') : null,
-      list.map(s => buildSample(s)),
+      h('div', { class: 'ch' }, h('h3', {}, blockOpts.mode === 'all' ? `全部对话（显示 ${list.length}/${totalMatched}）` : `核对几句（${done}/${list.length} · 共 ${totalSamples} 句）`), tryBtn),
+      h('div', { class: 'spk-bar' }, viewSeg, whoFilterSel),
+      h('p', { class: 'sub' }, blockOpts.mode === 'all'
+        ? '勾选多条纯单人长句可批量录声纹；若一句话混了多人，点「✂ 截段」（或按住 Shift 拖波形）框选纯单人片段试听后录入；误认点「不是TA」一键标为路人。'
+        : '听一下：对的点 ✓；不对就直接改成对的字。若要挑干净长句录声纹，点上方「全部对话」或「长句录声纹」。'),
+      batchBar,
+      matchMedia('(hover: hover)').matches ? h('p', { class: 'keys' }, '点一下卡片后：空格 播放 · Y 对 · N 不对 · ↓ ↑ 换一句 · 按住 Shift 拖波形框选纯单人片段') : null,
+      list.length ? list.map(s => buildSample(s)) : h('p', { class: 'sub' }, '当前筛选条件下没有符合的句子。'),
+      moreRow,
       b.checks.n ? h('p', { class: 'res' }, `你核对了 ${b.checks.n} 句：${b.checks.ok} 句全对` + (b.checks.cer != null ? `，平均错 ${b.checks.cer}% 的字` : '')) : null);
   }
 
   // ---- 波形：每句一个 wavesurfer，按句子编号存着，卡片重画时把同一个波形挪过去，不重新下载 ----
-  const waves = new Map();                           // 句子 id → { ws, box, ready }
+  const waves = new Map();                           // 句子 id → { ws, box, selEl, ready, playStopAt }
   let lastPlayed = null;
   const dark = () => matchMedia('(prefers-color-scheme: dark)').matches;
   const waveObserver = 'IntersectionObserver' in window ? new IntersectionObserver(es => es.forEach(e => {
     if (e.isIntersecting) { waveObserver.unobserve(e.target); makeWave(Number(e.target.dataset.wid)); }
   }), { rootMargin: '200px' }) : null;
 
-  function destroyWaves(keep) {
-    for (const [id, w] of waves) if (!keep || !keep.has(id)) { try { w.ws?.destroy(); } catch (_) { /* 已经没了 */ } waves.delete(id); }
+  function destroyWaves(keepVers) {
+    for (const [id, w] of waves) {
+      const stale = !keepVers || (keepVers instanceof Map ? (!keepVers.has(id) || keepVers.get(id) !== (w.ver || '')) : !keepVers.has(id));
+      if (stale) {
+        try { w.ws?.destroy(); } catch (_) { /* 已经没了 */ }
+        waves.delete(id);
+        waveSelections.delete(id);
+        selectedSampleIds.delete(id);
+        if (clipModeId === id) clipModeId = null;
+      }
+    }
+  }
+  function paintWaveSel(id) {
+    const w = waves.get(id);
+    if (!w || !w.selEl) return;
+    w.box.classList.toggle('clip-mode', clipModeId === id);
+    const sel = waveSelections.get(id);
+    const totalDur = w.ws?.getDuration?.() || 0;
+    if (!sel || !totalDur) { w.selEl.classList.remove('on'); return; }
+    const l = Math.max(0, Math.min(100, (sel.startSec / totalDur) * 100));
+    const r = Math.max(0, Math.min(100, (sel.endSec / totalDur) * 100));
+    w.selEl.style.left = `${l}%`;
+    w.selEl.style.width = `${Math.max(0.5, r - l)}%`;
+    w.selEl.classList.add('on');
+  }
+  function attachWaveSelection(id, box, selEl) {
+    let dragging = false, startFrac = 0;
+    const fracOf = e => {
+      const rect = box.getBoundingClientRect();
+      return rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
+    };
+    box.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      if (!e.shiftKey && clipModeId !== id) return;
+      const w = makeWave(id);
+      const totalDur = w?.ws?.getDuration?.() || 0;
+      if (!w?.ready || !totalDur) { toast('波形还在加载，请稍等 1 秒再框选'); return; }
+      e.stopPropagation();
+      e.preventDefault();
+      dragging = true;
+      startFrac = fracOf(e);
+      box.setPointerCapture?.(e.pointerId);
+      selEl.style.left = `${startFrac * 100}%`;
+      selEl.style.width = '0.5%';
+      selEl.classList.add('on');
+    }, true);
+    box.addEventListener('pointermove', e => {
+      if (!dragging) return;
+      const cur = fracOf(e);
+      const a = Math.min(startFrac, cur), b = Math.max(startFrac, cur);
+      selEl.style.left = `${a * 100}%`;
+      selEl.style.width = `${Math.max(0.5, (b - a) * 100)}%`;
+    }, true);
+    const finishDrag = e => {
+      if (!dragging) return;
+      dragging = false;
+      try { box.releasePointerCapture?.(e.pointerId); } catch (_) {}
+      const w = waves.get(id);
+      const totalDur = w?.ws?.getDuration?.() || 0;
+      if (!totalDur) return;
+      const cur = fracOf(e);
+      const a = Math.min(startFrac, cur) * totalDur;
+      const b = Math.max(startFrac, cur) * totalDur;
+      if (b - a < 0.4) {
+        waveSelections.delete(id);
+        paintWaveSel(id);
+      } else {
+        waveSelections.set(id, { startSec: a, endSec: b });
+        paintWaveSel(id);
+      }
+      const s = (state.block?.samples || []).find(x => x.id === id);
+      if (s) refreshSample(s);
+    };
+    box.addEventListener('pointerup', finishDrag, true);
+    box.addEventListener('pointercancel', finishDrag, true);
   }
   function waveBox(s) {
     let w = waves.get(s.id);
+    if (w && (w.ver || '') !== (s.ver || '')) {
+      try { w.ws?.destroy(); } catch (_) {}
+      waves.delete(s.id);
+      waveSelections.delete(s.id);
+      w = null;
+    }
     if (!w) {
-      w = { box: h('div', { class: 'wave', 'data-wid': s.id }), ws: null, ready: false };
+      const selEl = h('div', { class: 'wave-sel' });
+      const box = h('div', { class: 'wave', 'data-wid': s.id }, selEl);
+      w = { box, selEl, ws: null, ready: false, playStopAt: null, ver: s.ver || '' };
       waves.set(s.id, w);
+      attachWaveSelection(s.id, box, selEl);
       if (waveObserver) waveObserver.observe(w.box); else makeWave(s.id);
     }
+    paintWaveSel(s.id);
     return w.box;
   }
   function makeWave(id) {
     const w = waves.get(id);
     if (!w || w.ws || typeof WaveSurfer === 'undefined') return w;
-    w.ws = WaveSurfer.create({ container: w.box, url: `/v1/audio?id=${id}`, height: 30, normalize: true, dragToSeek: true,
+    w.ws = WaveSurfer.create({ container: w.box, url: `/v1/audio?id=${id}`, height: 34, normalize: true, dragToSeek: true,
       waveColor: dark() ? '#4a5061' : '#c5c9d3', progressColor: '#4f5bd5', cursorColor: '#4f5bd5', cursorWidth: 1, barWidth: 2, barGap: 1, barRadius: 2 });
-    w.ws.on('ready', () => { w.ready = true; w.box.classList.add('ready'); });
+    w.ws.on('ready', () => { w.ready = true; w.box.classList.add('ready'); paintWaveSel(id); });
     w.ws.on('error', () => w.box.classList.add('err'));
-    w.ws.on('play', () => { for (const [k, o] of waves) if (k !== id && o.ws?.isPlaying()) o.ws.pause(); lastPlayed = id; markPlaying(id, true); });
-    w.ws.on('pause', () => markPlaying(id, false));
-    w.ws.on('finish', () => markPlaying(id, false));
+    w.ws.on('timeupdate', t => { if (w.playStopAt != null && t >= w.playStopAt) { w.playStopAt = null; w.ws.pause(); } });
+    w.ws.on('play', () => { for (const [k, o] of waves) if (k !== id && o.ws?.isPlaying()) { o.playStopAt = null; o.ws.pause(); } lastPlayed = id; markPlaying(id, true); });
+    w.ws.on('pause', () => { w.playStopAt = null; markPlaying(id, false); });
+    w.ws.on('finish', () => { w.playStopAt = null; markPlaying(id, false); });
     return w;
   }
   function markPlaying(id, on) { document.querySelector(`.sample[data-sid="${id}"] .play`)?.classList.toggle('playing', on); }
-  function toggle(id) { const w = makeWave(id); if (w?.ws) w.ws.playPause(); }
+  function toggle(id) { const w = makeWave(id); if (w?.ws) { w.playStopAt = null; w.ws.playPause(); } }
+  function playClip(id, startSec, endSec) {
+    const w = makeWave(id);
+    if (!w?.ws || !w.ready) return toast('波形还在加载，请稍等 1 秒');
+    w.playStopAt = endSec;
+    w.ws.setTime(startSec);
+    w.ws.play();
+  }
 
   async function setCheck(s, patch) {
-    try { const r = await api('/v1/checks', { method: 'POST', body: { id: s.id, ...patch } }); s.check = r.check; return true; }
-    catch (e) { toast('没存上：' + e.message); return false; }
+    try {
+      const r = await api('/v1/checks', { method: 'POST', body: { id: s.id, ver: s.ver || '', ...patch } });
+      s.check = r.check;
+      if (r.ver) s.ver = r.ver;
+      if (patch && 'fixed_who' in patch && patch.fixed_who) {
+        s.who = patch.fixed_who;
+        s.score = null;
+      }
+      return true;
+    }
+    catch (e) {
+      toast('没存上：' + e.message);
+      if (String(e.message || '').includes('刷新')) loadBlock(true);
+      return false;
+    }
     finally { refreshCheckSummary(); }
   }
   let summaryTimer = null;
@@ -636,12 +916,21 @@
       try {
         const b = await api(`/v1/block?a=${l.a}&b=${l.b}`);
         if (state.blockKey !== `${l.id}:${l.a}:${l.b}`) return;
-        state.block = { ...b, samples: state.block.samples };
+        state.block = {
+          ...b,
+          samples: state.block.samples,
+          mode: state.block.mode,
+          total_samples: state.block.total_samples,
+          total_matched: state.block.total_matched,
+          offset: state.block.offset,
+          limit: state.block.limit,
+          has_more: state.block.has_more,
+        };
         const v = el.stats?.querySelector('.verdict'); if (v) v.textContent = b.verdict;
         const res = el.stats?.querySelector('.res'), txt = b.checks.n ? `你核对了 ${b.checks.n} 句：${b.checks.ok} 句全对` + (b.checks.cer != null ? `，平均错 ${b.checks.cer}% 的字` : '') : '';
         if (res) res.textContent = txt; else if (txt) el.stats?.querySelector('.checks')?.append(h('p', { class: 'res' }, txt));
         const hd = el.stats?.querySelector('.checks .ch h3'), list = state.block.samples;
-        if (hd) hd.textContent = `核对几句（${list.filter(s => s.check && (s.check.verdict || s.check.fixed)).length}/${list.length}）`;
+        if (hd && blockOpts.mode !== 'all') hd.textContent = `核对几句（${list.filter(s => s.check && (s.check.verdict || s.check.fixed)).length}/${list.length} · 共 ${state.block.total_samples ?? list.length} 句）`;
       } catch (_) { /* 不要紧 */ }
     }, 400);
   }
@@ -691,30 +980,146 @@
     const personaName = id => (personas.find(p => p.speaker_id === id) || {}).display_name || '';
     const c = s.check || {}, grade = s.conf == null ? 'pending' : s.conf >= 0.7 ? 'clear' : s.conf >= 0.5 ? 'low' : 'unclear';
     const who = c.fixed_who || s.who || '';
+    const isThirdParty = Boolean(who && who !== 'me' && who !== 'other');
     const whoLabel = who === 'me' ? '我' : (personaName(who) || (who === 'other' ? '别人' : (who || '谁？')));
     const st = c.verdict === 'ok' && !c.fixed ? 'ok' : (c.fixed || c.verdict === 'bad') ? 'bad' : '';
     const act = (patch, next) => async () => { if (await setCheck(s, patch)) { refreshSample(s, !next); if (next) advance(s); } };
-    const enrollSel = personas.length ? h('select', {
+    const lowThresh = Number(state.block?.match_other ?? 0.48);
+    const scorePill = (!c.fixed_who && who && who !== 'other' && s.score != null)
+      ? h('span', {
+          class: 'spk-score' + (isThirdParty && s.score < lowThresh ? ' low' : ''),
+          title: isThirdParty && s.score < lowThresh
+            ? `声纹置信度 ${Number(s.score).toFixed(2)}（低于门槛 ${lowThresh.toFixed(2)}，可能是路人误认）`
+            : `声纹置信度 ${Number(s.score).toFixed(2)}`,
+        }, Number(s.score).toFixed(2))
+      : null;
+    const notHimBtn = isThirdParty ? h('button', {
+      class: 'btn-mini danger-soft',
+      title: `把这句话从「${whoLabel}」一键改回「别人 / 路人」（同时锁定人工纠错，后续重标不覆盖）`,
+      onclick: act({ fixed_who: 'other' }),
+    }, '不是TA') : null;
+    const enrollSel = h('select', {
       class: 'who',
-      title: '把这句话认领给人物画像并录入声纹（建议选 ≥2 秒清晰原声）',
+      title: '把整句话认领给人物并追加录入声纹（建议选纯单人 ≥2 秒清晰原声；若混了多人请点右侧「✂ 截段」）',
       onchange: async e => {
         const sid = e.target.value;
         e.target.value = '';
         if (!sid) return;
-        const pObj = personas.find(p => p.speaker_id === sid);
+        const pObj = sid === 'me' ? { display_name: '我', relation: 'self', persona_note: '' } : personas.find(p => p.speaker_id === sid);
         try {
           const r = await api('/v1/molo/speakers/enroll', {
             method: 'POST',
-            body: { speaker_id: sid, ids: [s.id], display_name: pObj?.display_name || sid, relation: pObj?.relation || 'other', persona_note: pObj?.persona_note || '' },
+            body: { speaker_id: sid, items: [{ id: s.id, ver: s.ver || '' }], display_name: pObj?.display_name || sid, relation: pObj?.relation || 'other', persona_note: pObj?.persona_note || '' },
           });
           s.who = sid;
-          toast(`已将此句录入「${pObj?.display_name || sid}」声纹（累计 ${Number(r.seconds || 0).toFixed(1)}s），正在自动重标近 7 天对话！`);
+          window.__moloPersonasLoaded = false;
+          toast(enrollToastText(pObj?.display_name || sid, r));
           refreshSample(s);
         } catch (err) {
           toast('录入声纹失败：' + (err.message || err) + '（请选一句 ≥2 秒的清晰说话）');
         }
       },
-    }, [h('option', { value: '' }, '+ 录给谁…'), ...personas.map(p => h('option', { value: p.speaker_id }, p.display_name))]) : null;
+    }, [
+      h('option', { value: '' }, '+ 录整句…'),
+      h('option', { value: 'me' }, '我 (me)'),
+      ...personas.map(p => h('option', { value: p.speaker_id }, p.display_name)),
+    ]);
+    const isClipActive = clipModeId === s.id;
+    const sel = waveSelections.get(s.id);
+    const clipToggleBtn = h('button', {
+      class: 'btn-mini' + (isClipActive || sel ? ' on' : ''),
+      title: '当这句话混了多个人说话时，点此在波形上拖动框选纯单人片段再录声纹（也可按住 Shift 直接拖波形）',
+      onclick: () => {
+        if (clipModeId === s.id) {
+          clipModeId = null;
+        } else {
+          const prev = clipModeId;
+          clipModeId = s.id;
+          makeWave(s.id);
+          if (prev != null) {
+            const ps = (state.block?.samples || []).find(x => x.id === prev);
+            if (ps) refreshSample(ps);
+          }
+        }
+        paintWaveSel(s.id);
+        refreshSample(s);
+      },
+    }, sel ? '✂ 已选段' : (isClipActive ? '✂ 拖波形…' : '✂ 截段'));
+
+    let clipBar = null;
+    if (isClipActive || sel) {
+      if (!sel) {
+        clipBar = h('div', { class: 'clip-bar' },
+          h('span', { class: 'sub' }, '在上方波形按住鼠标拖动，框选纯单人片段（建议 ≥ 2 秒）'),
+          h('button', { class: 'link sm', onclick: () => { clipModeId = null; paintWaveSel(s.id); refreshSample(s); } }, '退出'));
+      } else {
+        const durS = sel.endSec - sel.startSec;
+        const clipSel = h('select', { title: '选择这段纯净语音归属的人物' }, [
+          h('option', { value: '' }, '录给谁…'),
+          h('option', { value: 'me' }, '我 (me)'),
+          ...personas.map(p => h('option', { value: p.speaker_id }, p.display_name)),
+        ]);
+        const clipRepChk = h('input', { type: 'checkbox' });
+        const clipEnrollBtn = h('button', {
+          class: 'chipbtn sm',
+          disabled: durS < 2.0,
+          onclick: async () => {
+            const sid = clipSel.value;
+            if (!sid) return toast('请先选择要录入声纹的人物');
+            const pObj = sid === 'me' ? { display_name: '我', relation: 'self', persona_note: '' } : personas.find(p => p.speaker_id === sid);
+            if (clipRepChk.checked && !confirm(`确定用这段 ${durS.toFixed(1)}s 片段「覆盖重录」${pObj?.display_name || sid} 的旧声纹吗？`)) return;
+            clipEnrollBtn.disabled = true;
+            try {
+              const r = await api('/v1/molo/speakers/enroll', {
+                method: 'POST',
+                body: {
+                  speaker_id: sid,
+                  clip_utt: { id: s.id, ver: s.ver || '', start_s: sel.startSec, end_s: sel.endSec },
+                  replace: !!clipRepChk.checked,
+                  display_name: pObj?.display_name || sid,
+                  relation: pObj?.relation || 'other',
+                  persona_note: pObj?.persona_note || '',
+                },
+              });
+              waveSelections.delete(s.id);
+              clipModeId = null;
+              window.__moloPersonasLoaded = false;
+              toast(enrollToastText(pObj?.display_name || sid, r));
+              refreshSample(s);
+            } catch (err) {
+              toast('片段录入失败：' + (err.message || err));
+              clipEnrollBtn.disabled = false;
+            }
+          },
+        }, '录入此段声纹');
+        clipBar = h('div', { class: 'clip-bar' },
+          h('span', { class: durS < 2.0 ? 'warn' : '' }, `已选 ${sel.startSec.toFixed(1)}s – ${sel.endSec.toFixed(1)}s（${durS.toFixed(1)}s${durS < 2.0 ? '，需 ≥2s' : ''}）`),
+          h('button', { class: 'btn-mini', onclick: () => playClip(s.id, sel.startSec, sel.endSec) }, '▶ 试听选段'),
+          clipSel,
+          h('label', { class: 'chk', title: '丢弃旧声纹并用此段重新建立' }, clipRepChk, '覆盖'),
+          clipEnrollBtn,
+          h('button', { class: 'link sm', onclick: () => { waveSelections.delete(s.id); clipModeId = null; paintWaveSel(s.id); refreshSample(s); } }, '清除'));
+      }
+    }
+
+    const selChk = blockOpts.mode === 'all' ? h('input', {
+      type: 'checkbox',
+      class: 'sel-chk',
+      checked: selectedSampleIds.has(s.id),
+      title: '勾选用于顶部批量录入声纹',
+      onchange: e => {
+        if (e.target.checked) {
+          if (selectedSampleIds.size >= 100) {
+            e.target.checked = false;
+            return toast('单次最多勾选 100 句');
+          }
+          selectedSampleIds.add(s.id);
+        } else {
+          selectedSampleIds.delete(s.id);
+        }
+        updateBatchBar();
+      },
+    }) : null;
     const ta = h('textarea', { class: 'fix', rows: 1, value: c.fixed || s.text, spellcheck: false,
       oninput: e => { e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px'; },
       onkeydown: e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.target.blur(); } if (e.key === 'Escape') { e.target.value = c.fixed || s.text; e.target.blur(); } },
@@ -727,18 +1132,25 @@
     const v = s.variants || {}, names = { firered: '另一个模型', denoise: '降噪后' };
     const card = h('div', { class: `sample ${st}`, tabIndex: 0, 'data-sid': s.id },
       h('div', { class: 'sh' },
+        selChk,
         h('button', { class: 'play', title: '听这一句（空格）', onclick: e => { e.stopPropagation(); toggle(s.id); } }),
-        h('span', { class: 'when' }, clock(s.t, true)), h('i', { class: 'g ' + grade, title: { clear: '听得清', low: '拿不准', unclear: '听不清', pending: '还没复核' }[grade] }),
+        h('span', { class: 'when' }, clock(s.t, true)),
+        h('span', { class: 'dur-tag' }, `${(s.dur / 1000).toFixed(1)}s`),
+        h('i', { class: 'g ' + grade, title: { clear: '听得清', low: '拿不准', unclear: '听不清', pending: '还没复核' }[grade] }),
         s.lvl != null ? h('span', { class: 'sub', title: '人声多响' }, `${Math.round(s.lvl)} dB`) : null,
         h('button', { class: 'who' + (who === 'me' ? ' me' : who ? ' other' : '') + (c.fixed_who ? ' sure' : ''),
-          title: c.fixed_who ? '你确认过的。点一下换成另一边' : '机器认的，还没确认。点一下改成另一边',
-          onclick: act({ fixed_who: who === 'me' ? 'other' : 'me' }) }, whoLabel + (c.fixed_who ? ' ✓' : '')),
+          title: isThirdParty ? `点击把这句话标回「别人 / 路人」` : (c.fixed_who ? '你确认过的。点一下换成另一边' : '机器认的，还没确认。点一下改成另一边'),
+          onclick: act({ fixed_who: who === 'me' ? 'other' : (isThirdParty ? 'other' : 'me') }) }, whoLabel + (c.fixed_who ? ' ✓' : '')),
+        scorePill,
+        notHimBtn,
         enrollSel,
+        clipToggleBtn,
         h('span', { class: 'sp' }),
         h('button', { class: 'ok' + (st === 'ok' ? ' on' : ''), title: '对的（Y）', onclick: act(st === 'ok' ? { verdict: '' } : { verdict: 'ok', fixed: '' }, st !== 'ok') }, '✓'),
         h('button', { class: 'no' + (st === 'bad' ? ' on' : ''), title: '不对，再把字改对（N）',
           onclick: async () => { if (await setCheck(s, st === 'bad' ? { verdict: '', fixed: '' } : { verdict: 'bad' })) { refreshSample(s); if (st !== 'bad') document.querySelector(`.sample[data-sid="${s.id}"] textarea`)?.focus(); } } }, '✗')),
       waveBox(s),
+      clipBar,
       ta,
       Object.keys(names).some(k => v[k] != null) ? h('div', { class: 'vars' },
         Object.entries(names).map(([k, n]) => v[k] == null ? null : h('div', { class: 'var' + (c.pick === k ? ' on' : '') },
@@ -1950,10 +2362,38 @@
           aliasError,
           h('div', { class: 'molo-btn-row' }, addBtn, cancelEditBtn)),
         h('div', { class: 'card molo-stage' },
-          h('h3', {}, `已配置的人物与声纹库（${personas.length}）`),
+          h('div', { class: 'molo-todo-top' },
+            h('h3', { style: 'margin:0;flex:1' }, `已配置的人物与声纹库（${personas.length}）`),
+            (() => {
+              const rl = speakersData.relabel;
+              const rlBtn = h('button', { class: 'btn molo-act ghost', disabled: Boolean(rl?.running) },
+                rl?.running ? `重标中 (${rl.scanned || 0}/${rl.total || '?'})` : '按新门槛重标近 14 天');
+              rlBtn.onclick = async () => {
+                rlBtn.disabled = true;
+                try {
+                  const r = await api('/v1/molo/speakers/relabel', { method: 'POST', body: { days: 14 } });
+                  reviewToast = r.already_running ? '后台已在重标声纹，请稍候刷新查看进度' : '已启动近 14 天对话声纹重标（自动保留你手动纠错的句子）';
+                } catch (e) { reviewToast = '启动重标失败：' + e.message; }
+                reviewsView(reviewSelectedDate);
+              };
+              return rlBtn;
+            })()),
+          speakersData.thresholds ? h('p', { class: 'muted', style: 'margin:6px 0 10px' },
+            `当前识别门槛：本人 ≥ ${speakersData.thresholds.match_me ?? 0.40} · 第三方 ≥ ${speakersData.thresholds.match_other ?? 0.48}（最短 ${speakersData.thresholds.other_min_s ?? 1.5}s · 竞争分差 ≥ ${speakersData.thresholds.margin ?? 0.04}）。建议每位核心人物在「时间轴 → 全部对话 / 长句录声纹」里累加 20–30 秒纯单人原声。`) : null,
           personas.length
             ? h('div', {}, ...personas.map(p => {
                 const editBtn = p.speaker_id !== 'me' ? h('button', { class: 'btn molo-act ghost', onclick: () => { reviewEditingSpeaker = p; reviewsView(reviewSelectedDate); } }, '编辑') : null;
+                const resetVoiceBtn = p.voice_enrolled ? h('button', { class: 'btn molo-act ghost' }, '清空声纹') : null;
+                if (resetVoiceBtn) resetVoiceBtn.onclick = async () => {
+                  if (!confirm(`仅清空「${p.display_name}」的声纹特征（保留人物姓名、别名和画像备注），并把历史自动匹配重置为路人？`)) return;
+                  resetVoiceBtn.disabled = true;
+                  try {
+                    const r = await api('/v1/molo/speakers/reset_voice', { method: 'POST', body: { speaker_id: p.speaker_id } });
+                    window.__moloPersonasLoaded = false;
+                    reviewToast = `已清空「${p.display_name}」的声纹（重置 ${r.cleared_rows || 0} 条历史自动匹配），可重新录入纯净原声`;
+                  } catch (e) { reviewToast = '清空声纹失败：' + e.message; }
+                  reviewsView(reviewSelectedDate);
+                };
                 const delBtn = p.speaker_id !== 'me' ? h('button', { class: 'btn molo-act ghost' }, '删除') : null;
                 if (delBtn) delBtn.onclick = async () => {
                   delBtn.disabled = true;
@@ -1968,12 +2408,12 @@
                 return h('div', { class: 'molo-todo' },
                   h('div', { class: 'molo-todo-main' },
                     h('div', { class: 'molo-todo-top' },
-                      h('span', { class: 'molo-pill ' + (p.voice_enrolled ? 'good' : '') }, p.voice_enrolled ? `声纹已录 (${Number(p.voice_seconds || 0).toFixed(1)}s)` : '仅画像（待录声纹）'),
+                      h('span', { class: 'molo-pill ' + (p.voice_enrolled ? 'good' : '') }, p.voice_enrolled ? `声纹已录 (${Number(p.voice_seconds || 0).toFixed(1)}s · ${p.voice_samples || 1}段)` : '仅画像（待录声纹）'),
                       h('span', { class: 'muted' }, `${SPEAKER_REL_MAP[p.relation] || p.relation} · id: ${p.speaker_id}`)),
                     h('div', { class: 'molo-todo-title' }, p.display_name),
                     p.aliases?.length ? h('div', { class: 'muted' }, '别名 · ' + p.aliases.join('、')) : null,
                     p.persona_note ? h('div', { class: 'muted molo-quote' }, p.persona_note) : null),
-                  h('div', { class: 'molo-todo-acts' }, editBtn, delBtn));
+                  h('div', { class: 'molo-todo-acts' }, editBtn, resetVoiceBtn, delBtn));
               }))
             : h('p', { class: 'muted' }, '暂无人物画像。添加伴侣、领导或核心同事后，AI 复盘会结合其画像给出更贴合情境的沟通建议。')));
     };

@@ -1029,7 +1029,25 @@ def _sync_delete_speaker(speaker_id: str) -> tuple[int, dict[str, Any]]:
     return 200, {"ok": True, "speaker_id": speaker_id}
 
 
-async def handle_list_speakers(req: web.Request, asr_speakers: Optional[list[dict[str, Any]]] = None) -> web.Response:
+def _sync_reset_speaker_voice(speaker_id: str) -> tuple[int, dict[str, Any]]:
+    molo_state, _ = _load_scripts()
+    _, state_dir, _ = _resolve_paths_and_cfg()
+    store = molo_state.MoloStateStore(state_dir)
+    ts = molo_state.now_ms()
+    with store.write_tx() as conn:
+        conn.execute(
+            "update speaker_personas set voice_enrolled=0, updated_ms=? where speaker_id=?",
+            (ts, speaker_id),
+        )
+    return 200, {"ok": True, "speaker_id": speaker_id}
+
+
+async def handle_list_speakers(
+    req: web.Request,
+    asr_speakers: Optional[list[dict[str, Any]]] = None,
+    asr_meta: Optional[dict[str, Any]] = None,
+    relabel_state: Optional[dict[str, Any]] = None,
+) -> web.Response:
     status, body = await _run_bounded("read", _sync_list_speakers, timeout_sec=15.0)
     if status == 200 and asr_speakers is not None:
         by_name = {str(x.get("name") or ""): x for x in asr_speakers if isinstance(x, dict)}
@@ -1053,6 +1071,16 @@ async def handle_list_speakers(req: web.Request, asr_speakers: Optional[list[dic
                     "voice_samples": int(info.get("samples", 0)),
                     "voice_seconds": float(info.get("seconds", 0.0)),
                 })
+    if status == 200:
+        if isinstance(asr_meta, dict):
+            body["thresholds"] = {
+                "match_me": asr_meta.get("match_me", asr_meta.get("match")),
+                "match_other": asr_meta.get("match_other"),
+                "other_min_s": asr_meta.get("other_min_s"),
+                "margin": asr_meta.get("margin"),
+            }
+        if isinstance(relabel_state, dict):
+            body["relabel"] = relabel_state
     return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
 
@@ -1068,7 +1096,7 @@ async def handle_upsert_speaker(req: web.Request) -> web.Response:
     if not speaker_id:
         speaker_id = f"spk_{uuid.uuid4().hex[:8]}"
     relation = str(o.get("relation") or "other").strip()
-    if not display_name or not SPEAKER_ID_RE.match(speaker_id) or relation not in ALLOWED_RELATIONS:
+    if not display_name or not SPEAKER_ID_RE.match(speaker_id) or speaker_id in ("other", "unknown") or relation not in ALLOWED_RELATIONS:
         return web.json_response({"error": "invalid_speaker_params"}, status=400)
     payload = {
         "speaker_id": speaker_id,
