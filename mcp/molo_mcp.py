@@ -101,6 +101,9 @@ def _resolve_runtime() -> dict[str, Any]:
     work_end = os.environ.get("MOLO_WORK_END", "18:00")
     holidays = {x.strip() for x in os.environ.get("MOLO_HOLIDAYS", "").split(",") if x.strip()}
     extra_workdays = {x.strip() for x in os.environ.get("MOLO_EXTRA_WORKDAYS", "").split(",") if x.strip()}
+    force_scope = os.environ.get("MOLO_FORCE_SCOPE", "").strip().lower()
+    if force_scope not in ("", "work"):
+        force_scope = "work"
 
     return {
         "state_db": state_db,
@@ -112,6 +115,7 @@ def _resolve_runtime() -> dict[str, Any]:
         "work_end": work_end,
         "holidays": holidays,
         "extra_workdays": extra_workdays,
+        "force_scope": force_scope,
     }
 
 
@@ -231,10 +235,12 @@ def _fmt_datetime(ms: Optional[int], tz: dt.timezone) -> str:
     return dt.datetime.fromtimestamp(int(ms) / 1000.0, tz).strftime("%Y-%m-%d %H:%M")
 
 
-def _norm_scope(raw: str) -> str:
+def _norm_scope(raw: str, rt: Optional[dict[str, Any]] = None) -> str:
     s = str(raw or "work").strip().lower()
     if s not in ("work", "life", "all"):
         raise ValueError("scope 仅支持 'work' | 'life' | 'all'")
+    if rt and rt.get("force_scope") == "work" and s != "work":
+        raise PermissionError("当前远程入口已强制锁定为 work 范围，禁止访问 life / all 数据")
     return s
 
 
@@ -330,6 +336,29 @@ def _day_fully_excluded(date_str: str, spans: list[tuple[int, int]], tz: dt.time
         if ov > 0:
             covered += ov
     return covered >= 20 * 3600_000
+
+
+def _day_has_stale_private_leak(
+    date_str: str,
+    private_labels: list[dict[str, Any]],
+    exclude_marks: list[dict[str, Any]],
+    tz: dt.timezone,
+    *,
+    stage_updated_ms: int = 0,
+) -> bool:
+    """检查该日是否被全天排除，或存在覆盖该日的新增局部私密标签（updated_ms >= stage_updated_ms，或无时间戳时保守拦截）。"""
+    d = dt.date.fromisoformat(date_str)
+    da, db = _day_bounds_ms(d, tz)
+    spans = _build_exclusion_spans(private_labels, exclude_marks)
+    if _day_fully_excluded(date_str, spans, tz):
+        return True
+    for r in private_labels:
+        a, b = int(r["a_ms"]), int(r["b_ms"])
+        if a <= db and b >= da:
+            u_ms = int(r.get("updated_ms") or 0)
+            if stage_updated_ms <= 0 or u_ms == 0 or u_ms >= stage_updated_ms:
+                return True
+    return False
 
 
 def _build_personas(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -468,12 +497,13 @@ def _fetch_privacy_and_utterance_snapshot(
             "SELECT speaker_id, display_name, relation, persona_note, aliases_json, voice_enrolled "
             "FROM speaker_personas ORDER BY speaker_id",
         )
-        # 故意先不过滤 hide/low/status，确保先登记去重键，杜绝被 molo.db/utt 复活！
-        ledger_rows = _query_optional(
+        # 强依赖 utterance_ledger（缺表时 fail-closed，杜绝隐藏句借由实时补查复活！）
+        ledger_rows = _query_required(
             sc,
             "SELECT date, source_key, device, start_ms, end_ms, who, text, hide, low, category, status "
             "FROM utterance_ledger WHERE date >= ? AND date <= ? ORDER BY start_ms ASC",
             (start_date, end_date),
+            dep_name="utterance_ledger",
         )
 
     with _open_ro(rt["data_db"], required_name="molo.db") as dc:
@@ -690,13 +720,23 @@ def _build_merged_utterances(
     return records, ex_spans, live_meta_map
 
 
-def _playbook_card_excluded(row: dict[str, Any], ex_spans: list[tuple[int, int]]) -> bool:
-    """检查 Playbook 卡片自身 source_key 以及精炼合并卡 evidence_json 中的全部来源是否落入隐私/排除区间。"""
+def _query_private_labels(dc: sqlite3.Connection, where_sql: str = "", params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    """查询 labels(private=1)，兼容测试表无 updated_ms 列的情形，缺 labels 表强制 fail-closed。"""
+    clause = f"WHERE private = 1 {where_sql}" if where_sql else "WHERE private = 1"
+    try:
+        return [dict(r) for r in dc.execute(f"SELECT a_ms, b_ms, updated_ms FROM labels {clause}", params).fetchall()]
+    except sqlite3.OperationalError as exc:
+        if "no such column" in str(exc).lower():
+            return _query_required(dc, f"SELECT a_ms, b_ms FROM labels {clause}", params, dep_name="labels")
+        raise _PrivacyDependencyError(f"关键依赖表 labels 不可用（{exc}），已拒绝返回数据") from exc
+
+
+def _collect_card_source_keys(row: dict[str, Any], card_sk_map: dict[str, str]) -> list[str]:
+    """收集 Playbook 卡片自身及 evidence_json 中通过 source_key 或子 card_id 关联的全部来源键。"""
+    keys: list[str] = []
     sk = str(row.get("source_key") or "").strip()
     if sk:
-        ta, tb = _source_key_span(sk)
-        if ta and _is_excluded(ta, tb, ex_spans):
-            return True
+        keys.append(sk)
     raw_ev = row.get("evidence_json")
     if raw_ev:
         try:
@@ -709,16 +749,45 @@ def _playbook_card_excluded(row: dict[str, Any], ex_spans: list[tuple[int, int]]
                     continue
                 esk = str(ev.get("source_key") or "").strip()
                 if esk:
-                    ta, tb = _source_key_span(esk)
-                    if ta and _is_excluded(ta, tb, ex_spans):
-                        return True
+                    keys.append(esk)
+                cid = str(ev.get("card_id") or "").strip()
+                if cid and cid in card_sk_map and card_sk_map[cid]:
+                    keys.append(card_sk_map[cid])
+    return keys
+
+
+def _playbook_card_excluded(
+    row: dict[str, Any],
+    ex_spans: list[tuple[int, int]],
+    card_sk_map: dict[str, str],
+) -> bool:
+    """检查 Playbook 卡片自身及精炼合并卡所有原始子卡片是否落入隐私/排除区间。"""
+    for sk in _collect_card_source_keys(row, card_sk_map):
+        ta, tb = _source_key_span(sk)
+        if ta and _is_excluded(ta, tb, ex_spans):
+            return True
     return False
 
 
-def _query_playbook_rows(state_conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """读取生效 Playbook 卡片（兼容不含 evidence_json 列的老库/测试夹具）。"""
+def _playbook_card_is_life_sourced(
+    row: dict[str, Any],
+    card_sk_map: dict[str, str],
+    ledger_cat_by_sk: dict[str, str],
+) -> bool:
+    """判断一张 social 卡片的原始来源是否来自 life 对话，防止 work 简报混入生活社交经验。"""
+    for sk in _collect_card_source_keys(row, card_sk_map):
+        cat = ledger_cat_by_sk.get(sk)
+        if cat == "life":
+            return True
+    return False
+
+
+def _query_playbook_rows(state_conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """读取生效 Playbook 卡片以及全量 card_id -> source_key 映射（用于追溯精炼卡的子卡隐私来源）。"""
+    all_sk_rows = _query_optional(state_conn, "SELECT card_id, source_key FROM playbook_cards")
+    card_sk_map = {str(r["card_id"]): str(r.get("source_key") or "").strip() for r in all_sk_rows}
     try:
-        return [
+        active_rows = [
             dict(r)
             for r in state_conn.execute(
                 "SELECT card_id, display_category, date, topic, title, insight, actionable_rule, "
@@ -730,7 +799,7 @@ def _query_playbook_rows(state_conn: sqlite3.Connection) -> list[dict[str, Any]]
             ).fetchall()
         ]
     except sqlite3.OperationalError:
-        return _query_optional(
+        active_rows = _query_optional(
             state_conn,
             "SELECT card_id, display_category, date, topic, title, insight, actionable_rule, "
             "source_key, source_quote, is_principle, evidence_count "
@@ -739,6 +808,7 @@ def _query_playbook_rows(state_conn: sqlite3.Connection) -> list[dict[str, Any]]
             "   OR (display_category = 'relationship' AND status = 'approved') "
             "ORDER BY is_principle DESC, evidence_count DESC, date DESC, created_ms DESC",
         )
+    return active_rows, card_sk_map
 
 
 def _strip_internal(item: dict[str, Any]) -> dict[str, Any]:
@@ -820,12 +890,14 @@ def get_reviews(
         include_second_opinion: 是否附带第二视角（Gemini）盲点与表达补充
     """
     rt = _resolve_runtime()
-    sc = _norm_scope(scope)
+    try:
+        sc = _norm_scope(scope, rt)
+    except PermissionError as exc:
+        return {"error": str(exc), "scope": "work", "days": []}
     s_date, e_date, s_ms, e_ms = _resolve_date_range(
         start_date, end_date, tz=rt["tz"], default_days=7, max_days=MAX_REVIEW_SPAN_DAYS
     )
     tz = rt["tz"]
-    pad_ms = 86_400_000
 
     try:
         with _open_ro(rt["state_db"], required_name="molo_state.db") as state_conn:
@@ -857,19 +929,22 @@ def get_reviews(
             p_rows = (
                 _query_optional(
                     state_conn,
-                    "SELECT period_key, period_type, start_date, end_date, summary_json "
+                    "SELECT period_key, period_type, start_date, end_date, summary_json, updated_ms "
                     "FROM periodic_reviews WHERE status = 'done' AND end_date >= ? AND start_date <= ? ORDER BY start_date DESC LIMIT 6",
                     (s_date, e_date),
                 )
                 if include_periodic
                 else []
             )
+            if include_periodic and not p_rows:
+                p_rows = _query_optional(
+                    state_conn,
+                    "SELECT period_key, period_type, start_date, end_date, summary_json "
+                    "FROM periodic_reviews WHERE status = 'done' AND end_date >= ? AND start_date <= ? ORDER BY start_date DESC LIMIT 6",
+                    (s_date, e_date),
+                )
         with _open_ro(rt["data_db"], required_name="molo.db") as data_conn:
-            private_labels = _query_required(
-                data_conn,
-                "SELECT a_ms, b_ms FROM labels WHERE private = 1",
-                dep_name="labels",
-            )
+            private_labels = _query_private_labels(data_conn)
     except _PrivacyDependencyError as exc:
         return {"error": str(exc), "scope": sc, "start_date": s_date, "end_date": e_date, "days": []}
 
@@ -880,7 +955,9 @@ def get_reviews(
     by_day: dict[str, dict[str, Any]] = {}
     for r in stage_rows:
         d = str(r["date"])
-        if d in excluded_days or _day_fully_excluded(d, ex_spans, tz):
+        if d in excluded_days or _day_has_stale_private_leak(
+            d, private_labels, exclude_marks, tz, stage_updated_ms=int(r.get("updated_ms") or 0)
+        ):
             excluded_days.add(d)
             continue
         stage = str(r["stage"])
@@ -984,8 +1061,9 @@ def get_reviews(
             continue
         cur_d = ps
         has_excluded_day = False
+        p_upd = int(r.get("updated_ms") or 0)
         while cur_d <= pe:
-            if _day_fully_excluded(cur_d.isoformat(), ex_spans, tz):
+            if _day_has_stale_private_leak(cur_d.isoformat(), private_labels, exclude_marks, tz, stage_updated_ms=p_upd):
                 has_excluded_day = True
                 break
             cur_d += dt.timedelta(days=1)
@@ -1052,7 +1130,10 @@ def get_todos(
         limit: 最大返回条数（1..100，默认 50）
     """
     rt = _resolve_runtime()
-    sc = _norm_scope(scope)
+    try:
+        sc = _norm_scope(scope, rt)
+    except PermissionError as exc:
+        return {"error": str(exc), "scope": "work", "todos": []}
     s_date, e_date, s_ms, e_ms = _resolve_date_range(
         start_date, end_date, tz=rt["tz"], default_days=14, max_days=MAX_DATE_SPAN_DAYS
     )
@@ -1082,10 +1163,9 @@ def get_todos(
                 params.append(sc)
             sql += "ORDER BY CASE WHEN status = 'synced' THEN 0 ELSE 1 END, date DESC, source_time_ms DESC"
             rows = _query_optional(state_conn, sql, tuple(params))
-            # 强依赖 utterance_ledger 核验来源真实分类与有效状态，防缺表或删句时带出生活/隐藏原话
             ledger_cat_rows = _query_required(
                 state_conn,
-                "SELECT source_key, category, hide, low, status FROM utterance_ledger WHERE date >= ? AND date <= ?",
+                "SELECT source_key, device, start_ms, category, hide, low, status FROM utterance_ledger WHERE date >= ? AND date <= ?",
                 (s_date, e_date),
                 dep_name="utterance_ledger",
             )
@@ -1096,11 +1176,17 @@ def get_todos(
                 (max(0, s_ms - pad_ms), e_ms + pad_ms),
                 dep_name="labels",
             )
+            low_conf_utts = _query_optional(
+                data_conn,
+                "SELECT device, start_ms FROM utt WHERE start_ms >= ? AND start_ms < ? AND conf IS NOT NULL AND conf < ?",
+                (max(0, s_ms - pad_ms), e_ms + pad_ms, CONF_HIDE),
+            )
     except _PrivacyDependencyError as exc:
         return {"error": str(exc), "scope": sc, "todos": []}
 
     ex_spans = _build_exclusion_spans(private_labels, exclude_marks)
     ledger_meta = {str(r["source_key"]): r for r in ledger_cat_rows}
+    hidden_live_keys = {(str(r["device"]), int(r["start_ms"])) for r in low_conf_utts}
 
     items: list[dict[str, Any]] = []
     for r in rows:
@@ -1110,6 +1196,8 @@ def get_todos(
             if not lm:
                 continue
             if int(lm.get("hide") or 0) != 0 or int(lm.get("low") or 0) != 0 or str(lm.get("status") or "") != "active":
+                continue
+            if (str(lm.get("device") or "default"), int(lm.get("start_ms") or 0)) in hidden_live_keys:
                 continue
             if sc != "all" and str(lm.get("category") or "") != sc:
                 continue
@@ -1181,7 +1269,10 @@ def search_transcripts(
         cursor: 上一次返回的 next_cursor 稳定游标（留空从最新开始）
     """
     rt = _resolve_runtime()
-    sc = _norm_scope(scope)
+    try:
+        sc = _norm_scope(scope, rt)
+    except PermissionError as exc:
+        return {"error": str(exc), "scope": "work", "hits": []}
     s_date, e_date, s_ms, e_ms = _resolve_date_range(
         start_date, end_date, tz=rt["tz"], default_days=14, max_days=MAX_DATE_SPAN_DAYS
     )
@@ -1315,7 +1406,10 @@ def get_transcript_context(
     """
     rt = _resolve_runtime()
     tz = rt["tz"]
-    sc = _norm_scope(scope)
+    try:
+        sc = _norm_scope(scope, rt)
+    except PermissionError as exc:
+        return {"error": str(exc), "scope": "work", "anchor_found": False, "context": []}
     n_before = max(0, min(30, int(before)))
     n_after = max(0, min(30, int(after)))
 
@@ -1449,7 +1543,10 @@ def get_person_brief(
         include_candidates: 是否附带标注为 [未确认候选] 的待办（默认 False）
     """
     rt = _resolve_runtime()
-    sc = _norm_scope(scope)
+    try:
+        sc = _norm_scope(scope, rt)
+    except PermissionError as exc:
+        return {"error": str(exc), "scope": "work", "found": False}
     lookback = max(1, min(MAX_DATE_SPAN_DAYS, int(days)))
     tz = rt["tz"]
     s_date, e_date, s_ms, e_ms = _resolve_date_range("", "", tz=tz, default_days=lookback, max_days=MAX_DATE_SPAN_DAYS)
@@ -1475,7 +1572,8 @@ def get_person_brief(
                 t_params.append(sc)
             todo_sql += "ORDER BY CASE WHEN status='synced' THEN 0 ELSE 1 END, date DESC"
             todo_rows = _query_optional(state_conn, todo_sql, tuple(t_params))
-            pb_rows = _query_playbook_rows(state_conn)
+            pb_rows, card_sk_map = _query_playbook_rows(state_conn)
+            all_ledger_cats = _query_optional(state_conn, "SELECT source_key, category FROM utterance_ledger")
             all_ex_marks = _query_required(
                 state_conn,
                 "SELECT date, start_ms, end_ms FROM context_marks WHERE exclude_from_review = 1",
@@ -1612,7 +1710,7 @@ def get_person_brief(
             if len(related_scenes) >= 6:
                 break
 
-    # 3. 关联待办（核验隐私与来源 ledger 有效性与分类）
+    # 3. 关联待办（核验隐私、最新 conf<0.5 与来源 ledger 有效性与分类）
     related_todos: list[dict[str, Any]] = []
     for r in todo_rows:
         sk = str(r.get("source_key") or "").strip()
@@ -1621,6 +1719,9 @@ def get_person_brief(
             if not lm:
                 continue
             if int(lm.get("hide") or 0) != 0 or int(lm.get("low") or 0) != 0 or str(lm.get("status") or "") != "active":
+                continue
+            live_m = live_meta_map.get((str(lm.get("device") or "default"), int(lm.get("start_ms") or 0)))
+            if live_m and live_m["conf"] is not None and live_m["conf"] < CONF_HIDE:
                 continue
             if sc != "all" and str(lm.get("category") or "") != sc:
                 continue
@@ -1642,7 +1743,8 @@ def get_person_brief(
             if len(related_todos) >= 8:
                 break
 
-    # 4. 匹配的 Playbook 沟通经验（严格核验来源隐私）
+    # 4. 匹配的 Playbook 沟通经验（严格核验来源隐私及 work 模式下过滤生活来源 social 卡片）
+    ledger_cat_by_sk = {str(x["source_key"]): str(x.get("category") or "") for x in all_ledger_cats}
     pb_cats = {"work", "social"} if sc == "work" else ({"social", "relationship"} if sc == "life" else {"work", "social", "relationship"})
     pb_tips: list[dict[str, Any]] = []
     rel = target["relation"]
@@ -1652,7 +1754,9 @@ def get_person_brief(
             continue
         if cat == "relationship" and rel != "partner":
             continue
-        if _playbook_card_excluded(r, all_ex_spans):
+        if _playbook_card_excluded(r, all_ex_spans, card_sk_map):
+            continue
+        if sc == "work" and cat == "social" and _playbook_card_is_life_sourced(r, card_sk_map, ledger_cat_by_sk):
             continue
         blob = f"{r.get('topic', '')} {r.get('title', '')} {r.get('insight', '')} {r.get('actionable_rule', '')}".lower()
         direct_hit = any(nt and nt in blob for nt in name_tokens)
@@ -1713,6 +1817,8 @@ def query_playbook(
     cat = str(category or "work").strip().lower()
     if cat not in ("work", "social", "work_and_social", "relationship", "all"):
         raise ValueError("category 仅支持 'work' | 'social' | 'work_and_social' | 'relationship' | 'all'")
+    if rt.get("force_scope") == "work" and cat not in ("work", "social", "work_and_social"):
+        return {"error": "当前远程入口已强制锁定为 work 范围，禁止访问 relationship / all 经验库", "category": cat, "cards": []}
     lim = max(1, min(50, int(limit)))
     kws = [k.lower() for k in str(query or "").split() if k.strip()]
 
@@ -1723,7 +1829,8 @@ def query_playbook(
                 "SELECT date, start_ms, end_ms FROM context_marks WHERE exclude_from_review = 1",
                 dep_name="context_marks",
             )
-            rows = _query_playbook_rows(state_conn)
+            rows, card_sk_map = _query_playbook_rows(state_conn)
+            all_ledger_cats = _query_optional(state_conn, "SELECT source_key, category FROM utterance_ledger")
         with _open_ro(rt["data_db"], required_name="molo.db") as data_conn:
             all_priv_labels = _query_required(
                 data_conn,
@@ -1734,6 +1841,7 @@ def query_playbook(
         return {"error": str(exc), "category": cat, "cards": []}
 
     ex_spans = _build_exclusion_spans(all_priv_labels, all_ex_marks)
+    ledger_cat_by_sk = {str(x["source_key"]): str(x.get("category") or "") for x in all_ledger_cats}
     allowed_cats = {
         "work": {"work"},
         "social": {"social"},
@@ -1747,7 +1855,9 @@ def query_playbook(
         dc = str(r["display_category"])
         if dc not in allowed_cats:
             continue
-        if _playbook_card_excluded(r, ex_spans):
+        if _playbook_card_excluded(r, ex_spans, card_sk_map):
+            continue
+        if rt.get("force_scope") == "work" and dc == "social" and _playbook_card_is_life_sourced(r, card_sk_map, ledger_cat_by_sk):
             continue
         sk = str(r.get("source_key") or "")
         blob = f"{r.get('topic', '')} {r.get('title', '')} {r.get('insight', '')} {r.get('actionable_rule', '')} {r.get('source_quote', '')}".lower()

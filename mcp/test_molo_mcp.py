@@ -67,7 +67,7 @@ class TestMoloMcp(unittest.TestCase):
             );
             CREATE TABLE periodic_reviews(
                 period_key TEXT PRIMARY KEY, period_type TEXT, start_date TEXT, end_date TEXT,
-                status TEXT, summary_json TEXT
+                status TEXT, summary_json TEXT, updated_ms INTEGER
             );
             CREATE TABLE scene_cards(
                 card_key TEXT PRIMARY KEY, date TEXT, a_ms INTEGER, b_ms INTEGER,
@@ -134,7 +134,7 @@ class TestMoloMcp(unittest.TestCase):
             ],
         )
         sc.execute(
-            "INSERT INTO periodic_reviews VALUES(?,?,?,?,?,?)",
+            "INSERT INTO periodic_reviews VALUES(?,?,?,?,?,?,?)",
             (
                 "2026-W52",
                 "weekly",
@@ -151,6 +151,7 @@ class TestMoloMcp(unittest.TestCase):
                     },
                     ensure_ascii=False,
                 ),
+                100,
             ),
         )
 
@@ -201,11 +202,13 @@ class TestMoloMcp(unittest.TestCase):
                 ("pb_w_active", "work", self.yesterday, "汇报", "结论先行原则", "领导只看关键瓶颈", "先说结论和数据再展开过程", f"dev1:{t_work1}:{t_work1+3000}", "结论先行", "active", 1, 5, 100, "[]"),
                 # 来源落入私密标签区间的卡片必须屏蔽
                 ("pb_w_priv", "work", self.yesterday, "汇报", "私密来源卡片", "不应出现", "不应出现", f"dev1:{t_private}:{t_private+3000}", "私密内容", "active", 0, 1, 105, "[]"),
-                # 精炼卡 source_key=NULL 但 evidence_json 含私密来源，也必须屏蔽！
-                ("pb_w_ev_priv", "work", self.yesterday, "汇报", "精炼卡含私密证据", "不应出现", "不应出现", None, "精炼私密", "active", 1, 2, 106, json.dumps([{"source_key": f"dev1:{t_private}:{t_private+3000}"}])),
+                # 精炼卡 source_key=NULL，真实引擎在 evidence_json 里存的是子卡 card_id（指向已 merged 的私密子卡）
+                ("pb_w_merged_priv", "work", self.yesterday, "汇报", "已合并私密子卡", "私密", "私密", f"dev1:{t_private}:{t_private+3000}", "私密原话", "merged", 0, 1, 95, "[]"),
+                ("pb_w_ev_priv", "work", self.yesterday, "汇报", "精炼卡含私密证据", "不应出现", "不应出现", None, "精炼私密", "active", 1, 2, 106, json.dumps([{"card_id": "pb_w_merged_priv", "date": self.yesterday, "title": "已合并私密子卡"}])),
                 ("pb_w_merged", "work", self.yesterday, "汇报", "已被合并的旧草稿", "旧内容", "旧规则", "", "", "merged", 0, 1, 90, "[]"),
                 ("pb_w_dismissed", "work", self.yesterday, "汇报", "已驳回卡片", "噪声", "噪声", "", "", "dismissed", 0, 1, 80, "[]"),
-                ("pb_s_active", "social", self.yesterday, "跨部门", "对齐交付节点", "口头承诺留痕", "会后发文字确认交付时间", "", "", "active", 0, 2, 110, "[]"),
+                ("pb_s_active", "social", self.yesterday, "跨部门", "对齐交付节点", "口头承诺留痕", "会后发文字确认交付时间", f"dev1:{t_work1}:{t_work1+3000}", "对齐节点", "active", 0, 2, 110, "[]"),
+                ("pb_s_life_src", "social", self.yesterday, "饭局", "生活来源社交经验", "生活场景", "生活技巧", f"dev1:{t_life}:{t_life+3000}", "生活饭局", "active", 0, 1, 115, "[]"),
                 ("pb_r_approved", "relationship", self.yesterday, "伴侣", "先共情再给方案", "下班累时别讲道理", "先倾听再提选项", "", "", "approved", 0, 2, 120, "[]"),
                 ("pb_r_pending", "relationship", self.yesterday, "伴侣", "未审批亲密草稿", "待审核", "待审核", "", "", "pending", 0, 1, 130, "[]"),
             ],
@@ -266,7 +269,7 @@ class TestMoloMcp(unittest.TestCase):
                 verdict TEXT, fixed TEXT, fixed_who TEXT, pick TEXT
             );
             CREATE TABLE labels(
-                id INTEGER PRIMARY KEY, a_ms INTEGER, b_ms INTEGER, private INTEGER
+                id INTEGER PRIMARY KEY, a_ms INTEGER, b_ms INTEGER, private INTEGER, updated_ms INTEGER
             );
             """
         )
@@ -297,8 +300,8 @@ class TestMoloMcp(unittest.TestCase):
             "INSERT INTO checks VALUES(?,?,?,?,?,?,?,?)",
             ("dev1", t_work3, t_work3 + 4000, "原字", "bad", "收到，周四晚上先跑完压测和硬度测试", "me", ""),
         )
-        # 私密区间标签 [t_private, t_private + 10000]
-        dc.execute("INSERT INTO labels VALUES(?,?,?,?)", (1, t_private, t_private + 10000, 1))
+        # 私密区间标签 [t_private, t_private + 10000]（updated_ms=50 早于 stage_runs updated_ms=100 表示复盘已处理过该私密段）
+        dc.execute("INSERT INTO labels VALUES(?,?,?,?,?)", (1, t_private, t_private + 10000, 1, 50))
         dc.commit()
         dc.close()
 
@@ -369,9 +372,35 @@ class TestMoloMcp(unittest.TestCase):
 
         r_pb = molo_mcp.query_playbook(category="all")
         pb_ids = {c["card_id"] for c in r_pb["cards"]}
-        self.assertEqual(pb_ids, {"pb_w_active", "pb_s_active", "pb_r_approved"})
+        self.assertEqual(pb_ids, {"pb_w_active", "pb_s_active", "pb_s_life_src", "pb_r_approved"})
         self.assertNotIn("pb_w_priv", pb_ids)
         self.assertNotIn("pb_w_ev_priv", pb_ids)
+
+    def test_force_work_scope_and_late_private_label_blocks_stale_reviews(self):
+        # 1. MOLO_FORCE_SCOPE=work（工位远程硬锁）下主动传 life/all/relationship 均被服务端拒绝
+        os.environ["MOLO_FORCE_SCOPE"] = "work"
+        try:
+            self.assertIn("error", molo_mcp.get_reviews(scope="all"))
+            self.assertIn("error", molo_mcp.search_transcripts(query="面条", scope="life"))
+            self.assertIn("error", molo_mcp.get_person_brief(person="女朋友", scope="all"))
+            self.assertIn("error", molo_mcp.query_playbook(category="relationship"))
+            # work 人物简报与 work 强制模式下的 social 均过滤生活来源的 pb_s_life_src
+            r_alpha = molo_mcp.get_person_brief(person="张总", days=7, scope="work")
+            tip_ids = {t["card_id"] for t in r_alpha["playbook_tips"]}
+            self.assertNotIn("pb_s_life_src", tip_ids)
+            self.assertNotIn("pb_w_ev_priv", tip_ids)
+        finally:
+            os.environ.pop("MOLO_FORCE_SCOPE", None)
+
+        # 2. 复盘生成后（updated_ms=100）事后补打一条局部 private=1 标签（updated_ms=999）-> 自动拦截旧日/周复盘防回流！
+        dc = sqlite3.connect(self.data_db)
+        t_late = _ms(self.yesterday, 16, 0)
+        dc.execute("INSERT INTO labels VALUES(2, ?, ?, 1, 999)", (t_late, t_late + 60000))
+        dc.commit()
+        dc.close()
+        r_after = molo_mcp.get_reviews(start_date=self.yesterday, end_date=self.today)
+        self.assertEqual(r_after["days"], [])
+        self.assertEqual(r_after["periodic_reviews"], [])
 
     def test_search_transcripts_all_guards_and_keyset_pagination(self):
         # 1. hide/low 不复活、跨午夜排除、15分钟打点不误伤、局部 relationship 覆盖全天出差、实时去重
