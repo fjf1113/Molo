@@ -199,7 +199,12 @@ class TestMoloMcp(unittest.TestCase):
         sc.executemany(
             "INSERT INTO playbook_cards VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
-                ("pb_w_active", "work", self.yesterday, "汇报", "结论先行原则", "领导只看关键瓶颈", "先说结论和数据再展开过程", f"dev1:{t_work1}:{t_work1+3000}", "结论先行", "active", 1, 5, 100, "[]"),
+                ("pb_w_active", "work", self.yesterday, "汇报", "结论先行原则", "领导只看关键瓶颈", "先说结论和数据再展开过程", f"dev1:{t_work1}:{t_work1+3000}", "结论先行", "active", 1, 1, 100, "[]"),
+                # 截断超过 40 条证据（evidence_count > len(ev_list)）的精炼卡无法核验全部来源 -> fail-closed 拦截
+                ("pb_w_trunc", "work", self.yesterday, "汇报", "截断来源卡片", "来源被截断", "不应放行", None, "截断证据", "active", 1, 41, 102, json.dumps([{"card_id": "pb_w_active", "date": self.yesterday}] * 40)),
+                # 指向已删除/缺失子卡或缺失 ledger 的卡片 -> fail-closed 拦截
+                ("pb_w_missing_child", "work", self.yesterday, "汇报", "缺失子卡卡片", "子卡不存在", "不应放行", None, "子卡缺失", "active", 1, 1, 103, json.dumps([{"card_id": "pb_nonexistent"}])),
+                ("pb_w_missing_ledger", "work", self.yesterday, "汇报", "缺失账本卡片", "账本已删", "不应放行", f"dev1:{t_work1 + 999999}:{t_work1 + 1002999}", "账本缺失", "active", 0, 1, 104, "[]"),
                 # 来源落入私密标签区间的卡片必须屏蔽
                 ("pb_w_priv", "work", self.yesterday, "汇报", "私密来源卡片", "不应出现", "不应出现", f"dev1:{t_private}:{t_private+3000}", "私密内容", "active", 0, 1, 105, "[]"),
                 # 精炼卡 source_key=NULL，真实引擎在 evidence_json 里存的是子卡 card_id（指向已 merged 的私密子卡）
@@ -207,11 +212,11 @@ class TestMoloMcp(unittest.TestCase):
                 ("pb_w_ev_priv", "work", self.yesterday, "汇报", "精炼卡含私密证据", "不应出现", "不应出现", None, "精炼私密", "active", 1, 2, 106, json.dumps([{"card_id": "pb_w_merged_priv", "date": self.yesterday, "title": "已合并私密子卡"}])),
                 ("pb_w_merged", "work", self.yesterday, "汇报", "已被合并的旧草稿", "旧内容", "旧规则", "", "", "merged", 0, 1, 90, "[]"),
                 ("pb_w_dismissed", "work", self.yesterday, "汇报", "已驳回卡片", "噪声", "噪声", "", "", "dismissed", 0, 1, 80, "[]"),
-                ("pb_s_active", "social", self.yesterday, "跨部门", "对齐交付节点", "口头承诺留痕", "会后发文字确认交付时间", f"dev1:{t_work1}:{t_work1+3000}", "对齐节点", "active", 0, 2, 110, "[]"),
+                ("pb_s_active", "social", self.yesterday, "跨部门", "对齐交付节点", "口头承诺留痕", "会后发文字确认交付时间", f"dev1:{t_work1}:{t_work1+3000}", "对齐节点", "active", 0, 1, 110, "[]"),
                 ("pb_s_life_src", "social", self.yesterday, "饭局", "生活来源社交经验", "生活场景", "生活技巧", f"dev1:{t_life}:{t_life+3000}", "生活饭局", "active", 0, 1, 115, "[]"),
                 ("pb_w_life_src", "work", self.yesterday, "复盘", "生活来源误归工作卡", "生活场景", "不应出现在work", f"dev1:{t_life}:{t_life+3000}", "生活原话误入work", "active", 0, 1, 116, "[]"),
                 ("pb_w_hidden_src", "work", self.yesterday, "复盘", "隐藏来源卡片", "已隐藏", "不应出现", f"dev1:{t_hidden_utt}:{t_hidden_utt+3000}", "隐藏原话", "active", 0, 1, 117, "[]"),
-                ("pb_r_approved", "relationship", self.yesterday, "伴侣", "先共情再给方案", "下班累时别讲道理", "先倾听再提选项", "", "", "approved", 0, 2, 120, "[]"),
+                ("pb_r_approved", "relationship", self.yesterday, "伴侣", "先共情再给方案", "下班累时别讲道理", "先倾听再提选项", "", "", "approved", 0, 1, 120, "[]"),
                 ("pb_r_pending", "relationship", self.yesterday, "伴侣", "未审批亲密草稿", "待审核", "待审核", "", "", "pending", 0, 1, 130, "[]"),
             ],
         )
@@ -378,6 +383,9 @@ class TestMoloMcp(unittest.TestCase):
         self.assertNotIn("pb_w_priv", pb_ids)
         self.assertNotIn("pb_w_ev_priv", pb_ids)
         self.assertNotIn("pb_w_hidden_src", pb_ids)
+        self.assertNotIn("pb_w_trunc", pb_ids)
+        self.assertNotIn("pb_w_missing_child", pb_ids)
+        self.assertNotIn("pb_w_missing_ledger", pb_ids)
 
         r_pb_work = molo_mcp.query_playbook(category="work")
         self.assertEqual([c["card_id"] for c in r_pb_work["cards"]], ["pb_w_active"])
@@ -390,7 +398,35 @@ class TestMoloMcp(unittest.TestCase):
             self.assertIn("error", molo_mcp.search_transcripts(query="面条", scope="life"))
             self.assertIn("error", molo_mcp.get_person_brief(person="女朋友", scope="all"))
             self.assertIn("error", molo_mcp.query_playbook(category="relationship"))
-            # 强制 work 模式下模糊查询伴侣称呼不得泄露完整显示名或亲密关系存在性
+            # 强制 work 模式下，即便伴侣发言被归为 work 或出现在 work 场景卡，也绝不泄露其显示名与 speaker_id
+            sc_p = sqlite3.connect(self.state_db)
+            t_pwork = _ms(self.yesterday, 10, 5)
+            sc_p.execute(
+                "INSERT INTO utterance_ledger VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (self.yesterday, f"dev1:{t_pwork}:{t_pwork+3000}", "dev1", t_pwork, t_pwork + 3000, "spk_partner", "提醒你带好项目方案资料", 0, 0, "work", "active"),
+            )
+            sc_p.execute(
+                "INSERT INTO scene_cards VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("sc_pwork", self.yesterday, t_pwork, t_pwork + 4000, "work_base", "提醒", "出发前提醒", "带资料", "带好资料", "spk_partner", t_pwork, "", ""),
+            )
+            sc_p.commit()
+            sc_p.close()
+
+            r_ps = molo_mcp.search_transcripts(query="提醒你带好", start_date=self.yesterday, end_date=self.yesterday, scope="work")
+            self.assertEqual(len(r_ps["hits"]), 1)
+            self.assertEqual(r_ps["hits"][0]["speaker"], "别人")
+            self.assertEqual(r_ps["hits"][0]["speaker_id"], "other")
+
+            r_pctx = molo_mcp.get_transcript_context(source_key=f"dev1:{t_pwork}:{t_pwork+3000}", before=1, after=1, scope="work")
+            self.assertTrue(r_pctx["anchor_found"])
+            self.assertTrue(all(c["speaker"] != "女朋友" for c in r_pctx["context"]))
+
+            r_prev = molo_mcp.get_reviews(start_date=self.yesterday, end_date=self.yesterday, scope="work")
+            all_qws = [c["quote_who"] for d in r_prev["days"] for c in d.get("scene_cards", [])]
+            self.assertNotIn("女朋友", all_qws)
+            self.assertNotIn("spk_partner", all_qws)
+
+            # 强制 work 模式下，模糊查询命中伴侣称呼子串与普通未知词走完全相同文本分支（无存在性探测差异）
             r_partner_brief = molo_mcp.get_person_brief(person="女朋", days=7, scope="work")
             self.assertFalse(r_partner_brief["found"])
             self.assertNotIn("display_name", r_partner_brief)
@@ -401,7 +437,7 @@ class TestMoloMcp(unittest.TestCase):
             self.assertEqual(r_partner_search["hits"], [])
             self.assertEqual(r_partner_search["speaker_resolved"], "女朋")
 
-            # 强制 work 模式下 query_playbook(work_and_social) 均过滤生活来源与隐藏来源卡片
+            # 强制 work 模式下 query_playbook(work_and_social) 均过滤生活/隐藏/截断/缺失来源卡片
             r_pb_forced = molo_mcp.query_playbook(category="work_and_social")
             forced_ids = {c["card_id"] for c in r_pb_forced["cards"]}
             self.assertEqual(forced_ids, {"pb_w_active", "pb_s_active"})

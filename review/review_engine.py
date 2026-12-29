@@ -4031,14 +4031,14 @@ def distill_playbook_category(
                             before_n = len(ev_map)
                             for ev in src_evs:
                                 ev_map[str(ev["card_id"])] = ev
-                            added_ev_n += max(len(ev_map) - before_n, int(src_c.get("evidence_count") or 1) - len(src_evs))
+                            added_ev_n += (len(ev_map) - before_n) + max(0, int(src_c.get("evidence_count") or 1) - len(src_evs))
                             conn.execute(
                                 "update playbook_cards set status='merged', version=version+1 where card_id=? and status=? and version=?",
                                 (mid, active_status, int(src_c["version"])),
                             )
                             merged_total += 1
                         ev_cnt = max(len(ev_map), prior_cnt + max(1, added_ev_n))
-                        ev_list = sorted(ev_map.values(), key=lambda x: str(x.get("date") or ""), reverse=True)[:40]
+                        ev_list = sorted(ev_map.values(), key=lambda x: str(x.get("date") or ""), reverse=True)
                         conn.execute(
                             "update playbook_cards set is_principle=1, evidence_count=?, evidence_json=?, "
                             "version=version+1 where card_id=?",
@@ -4049,7 +4049,8 @@ def distill_playbook_category(
                     # 2. Upsert distilled core principles from still-unchanged editable cards
                     for op in planned_principles:
                         valid_claimed = [mid for mid in op["claimed"] if _is_unchanged_editable(mid)]
-                        if not valid_claimed:
+                        # 若任一参与精炼的来源卡在模型推理期间发生状态/内容变更（如被驳回/私密化），整组放弃本次写入，防止残留内容脱离来源追溯
+                        if not valid_claimed or len(valid_claimed) != len(op["claimed"]):
                             continue
                         reuse_id = op["reuse_id"] if op["reuse_id"] in valid_claimed else None
                         ev_map = {}
@@ -4067,7 +4068,7 @@ def distill_playbook_category(
                                     dates_seen.append(str(ev["date"]))
                         latest_date = max(dates_seen) if dates_seen else today_str
                         ev_cnt = max(1, len(ev_map) + extra_count_overflow)
-                        ev_list = sorted(ev_map.values(), key=lambda x: str(x.get("date") or ""), reverse=True)[:40]
+                        ev_list = sorted(ev_map.values(), key=lambda x: str(x.get("date") or ""), reverse=True)
                         ev_json = json.dumps(ev_list, ensure_ascii=False)
                         rep_quote = str(ev_list[0].get("source_quote") or "")[:240] if ev_list else ""
                         for mid in valid_claimed:

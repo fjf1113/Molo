@@ -464,6 +464,38 @@ def _classify_provisional_category(
 # 短事务快照拉取（连接内只做 SQL，内存做所有逻辑）
 # ---------------------------------------------------------------------------
 
+def _query_personas_rows(sc: sqlite3.Connection, rt: dict[str, Any]) -> list[dict[str, Any]]:
+    """读取 speaker_personas；兼容旧库缺 aliases_json 列，强制 work 模式下缺表时 fail-closed。"""
+    try:
+        return [
+            dict(r)
+            for r in sc.execute(
+                "SELECT speaker_id, display_name, relation, persona_note, aliases_json, voice_enrolled "
+                "FROM speaker_personas ORDER BY speaker_id"
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError as exc:
+        if "no such column" in str(exc).lower():
+            try:
+                rows = [
+                    dict(r)
+                    for r in sc.execute(
+                        "SELECT speaker_id, display_name, relation, persona_note, voice_enrolled "
+                        "FROM speaker_personas ORDER BY speaker_id"
+                    ).fetchall()
+                ]
+                for r in rows:
+                    r["aliases_json"] = "[]"
+                return rows
+            except sqlite3.OperationalError as exc2:
+                if rt.get("force_scope") == "work":
+                    raise _PrivacyDependencyError(f"强制工作模式下关键依赖表 speaker_personas 不可用（{exc2}），已拒绝返回数据") from exc2
+                return []
+        if rt.get("force_scope") == "work":
+            raise _PrivacyDependencyError(f"强制工作模式下关键依赖表 speaker_personas 不可用（{exc}），已拒绝返回数据") from exc
+        return []
+
+
 def _fetch_privacy_and_utterance_snapshot(
     rt: dict[str, Any],
     *,
@@ -492,11 +524,7 @@ def _fetch_privacy_and_utterance_snapshot(
             "WHERE start_ms <= ? AND (coalesce(end_ms, start_ms + ?) >= ?) ORDER BY start_ms ASC",
             (end_ms, POINT_MARK_WINDOW_MS, start_ms),
         )
-        persona_rows = _query_optional(
-            sc,
-            "SELECT speaker_id, display_name, relation, persona_note, aliases_json, voice_enrolled "
-            "FROM speaker_personas ORDER BY speaker_id",
-        )
+        persona_rows = _query_personas_rows(sc, rt)
         # 强依赖 utterance_ledger（缺表时 fail-closed，杜绝隐藏句借由实时补查复活！）
         ledger_rows = _query_required(
             sc,
@@ -547,6 +575,32 @@ def _fetch_privacy_and_utterance_snapshot(
     }
 
 
+def _split_partner_personas(
+    personas: dict[str, dict[str, Any]],
+    rt: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], set[str], set[str]]:
+    """在强制 work 模式下彻底剥离伴侣人物并返回其 ID/称呼集合，用于输出侧统一脱敏并消除存在性探测。"""
+    if rt.get("force_scope") != "work":
+        return personas, set(), set()
+    visible: dict[str, dict[str, Any]] = {}
+    partner_ids: set[str] = set()
+    partner_tokens: set[str] = set()
+    for pid, p in personas.items():
+        if p.get("relation") == "partner":
+            partner_ids.add(pid)
+            partner_tokens.add(pid.lower())
+            dn = str(p.get("display_name") or "").strip().lower()
+            if dn:
+                partner_tokens.add(dn)
+            for a in p.get("aliases") or []:
+                al = str(a or "").strip().lower()
+                if al:
+                    partner_tokens.add(al)
+        else:
+            visible[pid] = p
+    return visible, partner_ids, partner_tokens
+
+
 def _build_merged_utterances(
     snap: dict[str, Any],
     *,
@@ -560,7 +614,7 @@ def _build_merged_utterances(
     tz = rt["tz"]
     today_str = dt.datetime.now(tz).date().isoformat()
     match_other = float(rt["match_other"])
-    personas = snap["personas"]
+    personas, partner_ids, partner_tokens = _split_partner_personas(snap["personas"], rt)
     ex_spans = _build_exclusion_spans(snap["private_labels"], snap["exclude_marks"])
     marks = snap["all_marks"]
 
@@ -608,6 +662,11 @@ def _build_merged_utterances(
             raw_score = live_meta["raw_score"]
         else:
             who = raw_who or "other"
+            raw_score = None
+
+        # 强制 work 模式下仅按精确 partner speaker_id 脱敏，绝不用伴侣别名覆盖同名/重名合法同事
+        if partner_ids and who in partner_ids:
+            who = "other"
             raw_score = None
 
         is_third_party = who not in ("", "me", "other")
@@ -731,29 +790,52 @@ def _query_private_labels(dc: sqlite3.Connection, where_sql: str = "", params: t
         raise _PrivacyDependencyError(f"关键依赖表 labels 不可用（{exc}），已拒绝返回数据") from exc
 
 
-def _collect_card_source_keys(row: dict[str, Any], card_sk_map: dict[str, str]) -> list[str]:
-    """收集 Playbook 卡片自身及 evidence_json 中通过 source_key 或子 card_id 关联的全部来源键。"""
+def _collect_card_source_keys(
+    row: dict[str, Any],
+    card_sk_map: dict[str, str],
+) -> tuple[list[str], bool]:
+    """收集 Playbook 卡片自身及 evidence_json 中全部来源键，并返回是否存在无法核验的截断/缺失来源（fail-closed）。"""
     keys: list[str] = []
+    unverifiable = False
     sk = str(row.get("source_key") or "").strip()
     if sk:
         keys.append(sk)
     raw_ev = row.get("evidence_json")
-    if raw_ev:
+    ev_list: list[Any] = []
+    if raw_ev not in (None, "", "[]"):
         try:
-            ev_list = json.loads(raw_ev) if isinstance(raw_ev, str) else raw_ev
+            parsed = json.loads(raw_ev) if isinstance(raw_ev, str) else raw_ev
         except ValueError:
-            ev_list = []
-        if isinstance(ev_list, list):
-            for ev in ev_list:
-                if not isinstance(ev, dict):
-                    continue
-                esk = str(ev.get("source_key") or "").strip()
-                if esk:
-                    keys.append(esk)
-                cid = str(ev.get("card_id") or "").strip()
-                if cid and cid in card_sk_map and card_sk_map[cid]:
+            return keys, True
+        if not isinstance(parsed, list):
+            return keys, True
+        ev_list = parsed
+        for ev in ev_list:
+            if not isinstance(ev, dict):
+                unverifiable = True
+                continue
+            found_one = False
+            esk = str(ev.get("source_key") or "").strip()
+            if esk:
+                keys.append(esk)
+                found_one = True
+            cid = str(ev.get("card_id") or "").strip()
+            if cid:
+                if cid not in card_sk_map or not card_sk_map[cid]:
+                    unverifiable = True
+                else:
                     keys.append(card_sk_map[cid])
-    return keys
+                    found_one = True
+            if not found_one:
+                unverifiable = True
+
+    ev_cnt = int(row.get("evidence_count") or 1)
+    if ev_list:
+        if ev_cnt > len(ev_list):
+            unverifiable = True
+    elif ev_cnt > 1:
+        unverifiable = True
+    return keys, unverifiable
 
 
 def _playbook_card_excluded(
@@ -761,10 +843,16 @@ def _playbook_card_excluded(
     ex_spans: list[tuple[int, int]],
     card_sk_map: dict[str, str],
     hidden_sks: Optional[set[str]] = None,
+    ledger_cat_by_sk: Optional[dict[str, str]] = None,
 ) -> bool:
-    """检查 Playbook 卡片自身及精炼合并卡所有原始子卡片是否落入隐私/排除区间或已被隐藏。"""
-    for sk in _collect_card_source_keys(row, card_sk_map):
+    """检查 Playbook 卡片自身及精炼合并卡所有原始子卡片是否落入隐私/排除区间、已隐藏或来源缺失/截断（fail-closed）。"""
+    keys, unverifiable = _collect_card_source_keys(row, card_sk_map)
+    if unverifiable:
+        return True
+    for sk in keys:
         if hidden_sks and sk in hidden_sks:
+            return True
+        if ledger_cat_by_sk is not None and sk not in ledger_cat_by_sk:
             return True
         ta, tb = _source_key_span(sk)
         if ta and _is_excluded(ta, tb, ex_spans):
@@ -778,7 +866,10 @@ def _playbook_card_is_life_sourced(
     ledger_cat_by_sk: dict[str, str],
 ) -> bool:
     """判断一张 Playbook 卡片的原始来源（含精炼合并子卡）是否来自 life 对话，防止 work 范围混入生活内容。"""
-    for sk in _collect_card_source_keys(row, card_sk_map):
+    keys, unverifiable = _collect_card_source_keys(row, card_sk_map)
+    if unverifiable:
+        return True
+    for sk in keys:
         cat = ledger_cat_by_sk.get(sk)
         if cat == "life":
             return True
@@ -909,10 +1000,7 @@ def get_reviews(
                 "SELECT date, start_ms, end_ms FROM context_marks WHERE exclude_from_review = 1",
                 dep_name="context_marks",
             )
-            persona_rows = _query_optional(
-                state_conn,
-                "SELECT speaker_id, display_name, relation, persona_note, aliases_json, voice_enrolled FROM speaker_personas",
-            )
+            persona_rows = _query_personas_rows(state_conn, rt)
             stage_rows = _query_optional(
                 state_conn,
                 "SELECT date, stage, status, primary_hash, primary_json, second_opinion_json, updated_ms "
@@ -951,7 +1039,8 @@ def get_reviews(
     except _PrivacyDependencyError as exc:
         return {"error": str(exc), "scope": sc, "start_date": s_date, "end_date": e_date, "days": []}
 
-    personas = _build_personas(persona_rows)
+    raw_personas = _build_personas(persona_rows)
+    personas, partner_ids, partner_tokens = _split_partner_personas(raw_personas, rt)
     ex_spans = _build_exclusion_spans(private_labels, exclude_marks)
     excluded_days: set[str] = set()
 
@@ -1044,13 +1133,32 @@ def get_reviews(
         if sc == "life" and is_work_card:
             continue
         day_obj = by_day.setdefault(d, {"date": d})
+        raw_qw = str(r.get("quote_who") or "").strip()
+        if not raw_qw:
+            qw_out = ""
+        elif rt.get("force_scope") == "work":
+            # 强制 work 模式下 scene_cards.quote_who 仅白名单放行「我/别人」与当前非伴侣人物（消除改名/截断/重名后缀绕过及伴侣别名干扰同事）
+            if raw_qw in ("me", "我"):
+                qw_out = "我"
+            elif raw_qw in ("other", "别人"):
+                qw_out = "别人"
+            elif raw_qw in personas:
+                qw_out = personas[raw_qw]["display_name"]
+            else:
+                matched_non_partner = next(
+                    (p["display_name"] for p in personas.values() if p["display_name"] == raw_qw),
+                    None,
+                )
+                qw_out = matched_non_partner if matched_non_partner is not None else "别人"
+        else:
+            qw_out = _speaker_display(raw_qw, personas)
         day_obj.setdefault("scene_cards", []).append({
             "time": f"{_fmt_time(a_ms, tz)}-{_fmt_time(b_ms, tz)}",
             "scene": str(r.get("scene_name") or ""),
             "title": _trim_text(r.get("title"), 100),
             "gist": _trim_text(r.get("gist"), 200),
             "quote": _trim_text(r.get("quote_text"), 160),
-            "quote_who": _speaker_display(r.get("quote_who"), personas) if r.get("quote_who") else "",
+            "quote_who": qw_out,
             "quote_time": _fmt_time(r.get("quote_t_ms"), tz) if r.get("quote_t_ms") else "",
         })
 
@@ -1298,25 +1406,14 @@ def search_transcripts(
     except _PrivacyDependencyError as exc:
         return {"error": str(exc), "scope": sc, "hits": []}
 
-    personas = snap["personas"]
-    raw_matched = _match_persona(spk_q, personas) if spk_q else None
-    if raw_matched and sc == "work" and raw_matched["relation"] == "partner":
-        if rt.get("force_scope") == "work":
-            return {
-                "scope": sc,
-                "start_date": s_date,
-                "end_date": e_date,
-                "query": query,
-                "speaker_resolved": spk_q,
-                "skipped_low_confidence_speaker_matches": 0,
-                "hits": [],
-                "returned_count": 0,
-                "total_matched": 0,
-                "truncated": False,
-            }
-        matched_persona = None
-    else:
-        matched_persona = raw_matched
+    raw_personas = snap["personas"]
+    # work 模式下从检索人物表彻底剥离伴侣人物，确保模糊查询与普通不存在称呼路径完全一致（消除存在性探测与同事遮蔽）
+    search_personas = (
+        {pid: p for pid, p in raw_personas.items() if p.get("relation") != "partner"}
+        if sc == "work"
+        else raw_personas
+    )
+    matched_persona = _match_persona(spk_q, search_personas) if spk_q else None
     utts, _, _ = _build_merged_utterances(
         snap, start_ms=s_ms, end_ms=e_ms, scope=sc, include_provisional=include_provisional, rt=rt
     )
@@ -1595,7 +1692,7 @@ def get_person_brief(
             pb_rows, card_sk_map = _query_playbook_rows(state_conn)
             all_ledger_rows = _query_required(
                 state_conn,
-                "SELECT source_key, category, hide, status FROM utterance_ledger",
+                "SELECT source_key, category, hide, low, status FROM utterance_ledger",
                 dep_name="utterance_ledger",
             )
             all_ex_marks = _query_required(
@@ -1612,7 +1709,7 @@ def get_person_brief(
     except _PrivacyDependencyError as exc:
         return {"error": str(exc), "found": False}
 
-    personas = snap["personas"]
+    personas, _, _ = _split_partner_personas(snap["personas"], rt)
     all_ex_spans = _build_exclusion_spans(all_priv_labels, all_ex_marks)
 
     if not str(person or "").strip():
@@ -1646,15 +1743,8 @@ def get_person_brief(
             "hint": "人物库中未找到该称呼，可使用 search_transcripts 按文本关键词搜索。",
         }
 
-    # 严格 work 隔离：伴侣画像与亲密关系信息在 work 下不暴露；强制 work 模式下不泄露存在性与显示名
+    # 严格 work 隔离：伴侣画像与亲密关系信息在 work 下不暴露（强制 work 已提前剥离 partner，绝不干扰同名同事匹配）
     if sc == "work" and target["relation"] == "partner":
-        if rt.get("force_scope") == "work":
-            return {
-                "found": False,
-                "query": person,
-                "available_personas": [p["display_name"] for p in personas.values() if p["relation"] != "partner"],
-                "hint": "人物库中未找到该称呼，可使用 search_transcripts 按文本关键词搜索。",
-            }
         return {
             "found": True,
             "scope": sc,
@@ -1778,7 +1868,7 @@ def get_person_brief(
     ledger_hidden_sks = {
         str(x["source_key"])
         for x in all_ledger_rows
-        if int(x.get("hide") or 0) != 0 or str(x.get("status") or "active") != "active"
+        if int(x.get("hide") or 0) != 0 or int(x.get("low") or 0) != 0 or str(x.get("status") or "active") != "active"
     }
     pb_cats = {"work", "social"} if sc == "work" else ({"social", "relationship"} if sc == "life" else {"work", "social", "relationship"})
     pb_tips: list[dict[str, Any]] = []
@@ -1789,7 +1879,7 @@ def get_person_brief(
             continue
         if cat == "relationship" and rel != "partner":
             continue
-        if _playbook_card_excluded(r, all_ex_spans, card_sk_map, ledger_hidden_sks):
+        if _playbook_card_excluded(r, all_ex_spans, card_sk_map, ledger_hidden_sks, ledger_cat_by_sk):
             continue
         if sc == "work" and _playbook_card_is_life_sourced(r, card_sk_map, ledger_cat_by_sk):
             continue
@@ -1867,7 +1957,7 @@ def query_playbook(
             rows, card_sk_map = _query_playbook_rows(state_conn)
             all_ledger_rows = _query_required(
                 state_conn,
-                "SELECT source_key, category, hide, status FROM utterance_ledger",
+                "SELECT source_key, category, hide, low, status FROM utterance_ledger",
                 dep_name="utterance_ledger",
             )
         with _open_ro(rt["data_db"], required_name="molo.db") as data_conn:
@@ -1884,7 +1974,7 @@ def query_playbook(
     ledger_hidden_sks = {
         str(x["source_key"])
         for x in all_ledger_rows
-        if int(x.get("hide") or 0) != 0 or str(x.get("status") or "active") != "active"
+        if int(x.get("hide") or 0) != 0 or int(x.get("low") or 0) != 0 or str(x.get("status") or "active") != "active"
     }
     allowed_cats = {
         "work": {"work"},
@@ -1899,7 +1989,7 @@ def query_playbook(
         dc = str(r["display_category"])
         if dc not in allowed_cats:
             continue
-        if _playbook_card_excluded(r, ex_spans, card_sk_map, ledger_hidden_sks):
+        if _playbook_card_excluded(r, ex_spans, card_sk_map, ledger_hidden_sks, ledger_cat_by_sk):
             continue
         if (rt.get("force_scope") == "work" or cat == "work") and _playbook_card_is_life_sourced(r, card_sk_map, ledger_cat_by_sk):
             continue
