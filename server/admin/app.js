@@ -586,8 +586,10 @@
       const b = await api(blockQuery(l, blockOpts));
       if (state.blockKey !== baseKey || state.blockReqTag !== reqTag) return;
       if (blockOpts.offset > 0 && state.block?.samples) {
-        const seen = new Set(state.block.samples.map(x => x.id));
-        const mergedSamples = [...state.block.samples, ...(b.samples || []).filter(x => !seen.has(x.id))];
+        const incomingById = new Map((b.samples || []).map(x => [x.id, x]));
+        const updatedPrev = state.block.samples.map(x => incomingById.get(x.id) || x);
+        const prevIds = new Set(state.block.samples.map(x => x.id));
+        const mergedSamples = [...updatedPrev, ...(b.samples || []).filter(x => !prevIds.has(x.id))];
         state.block = { ...b, samples: mergedSamples };
       } else {
         state.block = b;

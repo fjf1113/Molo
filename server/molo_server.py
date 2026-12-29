@@ -89,7 +89,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.3.7"
+VERSION = "1.3.8"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -148,6 +148,8 @@ for col in ("engine text", "flags text", "agree real", "alt text", "emotion text
         db.execute(f"alter table utt add column {col}")
     except sqlite3.OperationalError:
         pass                                            # 这一列已经有了
+for (uid,) in db.execute("select id from utt where ver is null or ver=''").fetchall():
+    db.execute("update utt set ver=? where id=?", (secrets.token_hex(8), uid))
 db.commit()
 
 db.executescript("""
@@ -1394,6 +1396,7 @@ async def post_teach(req: web.Request):
     pcm = np.concatenate([p for p in parts if len(p)]) if parts else np.zeros(0, np.int16)
     if len(pcm) < RATE * 10:
         return web.json_response({"error": f"确认是你的句子一共只有 {len(pcm) / RATE:.0f} 秒，至少要 10 秒"}, status=400)
+    _bump_voiceprint_epoch()
     async with req.app["http"].post(f"{ASR}/v1/speakers/{ME}?sr={RATE}", data=pcm[:RATE * 120].tobytes(), headers={"Content-Type": "application/octet-stream"}) as r:
         out = await r.json()
         if r.status != 200:
@@ -5125,6 +5128,7 @@ async def finalizer(app):
 async def redo(app, dev, a_ms: int, b_ms: int):
     """用留着的原始声音把 [a, b] 重新转一遍（走现在的整套流程：拉音量 → 切句 → 判是不是说话 → 转写），转完一次换掉原来的，再整理成定稿。
     回新的句子数；原始声音不在了或损坏回 0（原来的文字不动）；转写服务不通回 None。"""
+    start_epoch = _VOICEPRINT_EPOCH
     streams = load_streams(a_ms, b_ms, dev, strict=True)
     if streams is None:
         return 0
@@ -5154,6 +5158,22 @@ async def redo(app, dev, a_ms: int, b_ms: int):
             if not out and existing_n > 0:
                 log(f"严格重转保底：[{a_ms}, {b_ms}) 整理后最终结果为空，保留原有 {existing_n} 条记录不覆盖")
                 return 0
+            # 提交前复核最新人工锁定与声纹代际号，绝不写回已清空/删除或已被人工改过的身份
+            latest_manual = {
+                s_ms: fw
+                for s_ms, fw in db.execute(
+                    "select start_ms, fixed_who from checks where device=? and start_ms>=? and start_ms<? and fixed_who!=''",
+                    (dev, a_ms, b_ms),
+                ).fetchall()
+            }
+            vp_stale = (_VOICEPRINT_EPOCH != start_epoch)
+            for r in out:
+                if r["start_ms"] in latest_manual:
+                    r["who"] = latest_manual[r["start_ms"]]
+                    r["score"] = None
+                elif vp_stale and r.get("who") not in (None, "", "other"):
+                    r["who"] = "other"
+                    r["score"] = None
             db.execute("delete from utt where device=? and start_ms>=? and start_ms<?", (dev, a_ms, b_ms))
             db.executemany(INSERT_UTT, [(dev, r["start_ms"], r["end_ms"], r["text"], r["lang"], r["engine"], r["flags"], r["agree"], r["alt"], r["emotion"], r["event"],
                                          r["spk"], r["who"], r["score"], 2, r["conf"], r["alt2"], new_utt_ver()) for r in out])
@@ -5472,6 +5492,7 @@ async def post_voice_enroll(req: web.Request):
         out = await r.json()
         if r.status != 200:
             return web.json_response(out, status=r.status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+    _bump_voiceprint_epoch()
     STATE["me"] = True
     req.app["tasks"].add(t := asyncio.create_task(relabel(req.app, 0, int(time.time() * 1000))))
     t.add_done_callback(req.app["tasks"].discard)

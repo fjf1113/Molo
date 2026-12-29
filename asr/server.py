@@ -441,22 +441,26 @@ async def spk_add(req):
     async with LOCK:
         sp = await asyncio.get_running_loop().run_in_executor(None, speech_only, x)
         e = await asyncio.get_running_loop().run_in_executor(None, embed, sp)
-    secs = len(sp) / 16000
-    if e is None or secs < 2:
-        return web.json_response(dumps=dumps, data={"error": "人声太少了（不到 2 秒），再多说几句", "speech_s": round(secs, 1)}, status=400)
-    old = None if req.query.get("replace") == "1" else KNOWN.get(name)
-    match = round(float(old["vec"] @ e), 3) if old else None
-    v = e * secs + (old["vec"] * old["seconds"] if old else 0)
-    KNOWN[name] = {"vec": (v / np.linalg.norm(v)).astype(np.float32), "samples": (old["samples"] if old else 0) + 1,
-                   "seconds": (old["seconds"] if old else 0) + secs, "updated": int(time.time())}
-    save_known(name); log(f"教了一份 {name} 的声音：{secs:.1f}s，和原来的像 {match}")
-    return web.json_response(dumps=dumps, data={**public(name), "added_s": round(secs, 1), "match": match})
+        secs = len(sp) / 16000
+        if e is None or secs < 2:
+            return web.json_response(dumps=dumps, data={"error": "人声太少了（不到 2 秒），再多说几句", "speech_s": round(secs, 1)}, status=400)
+        old = None if req.query.get("replace") == "1" else KNOWN.get(name)
+        match = round(float(old["vec"] @ e), 3) if old else None
+        v = e * secs + (old["vec"] * old["seconds"] if old else 0)
+        KNOWN[name] = {"vec": (v / np.linalg.norm(v)).astype(np.float32), "samples": (old["samples"] if old else 0) + 1,
+                       "seconds": (old["seconds"] if old else 0) + secs, "updated": int(time.time())}
+        save_known(name); log(f"教了一份 {name} 的声音：{secs:.1f}s，和原来的像 {match}")
+        return web.json_response(dumps=dumps, data={**public(name), "added_s": round(secs, 1), "match": match})
 
 async def spk_del(req):
     name = req.match_info["name"]
-    if KNOWN.pop(name, None) is None:
-        return web.json_response({"error": "没有这个人"}, status=404)
-    os.remove(os.path.join(SPK_DIR, name + ".json")); log(f"忘掉了 {name} 的声音")
+    async with LOCK:
+        if KNOWN.pop(name, None) is None:
+            return web.json_response({"error": "没有这个人"}, status=404)
+        p = os.path.join(SPK_DIR, name + ".json")
+        if os.path.exists(p):
+            os.remove(p)
+        log(f"忘掉了 {name} 的声音")
     return web.json_response({"ok": True})
 
 async def spk_identify(req):
