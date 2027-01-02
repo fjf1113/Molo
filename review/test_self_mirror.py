@@ -7,8 +7,11 @@ import datetime as dt
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -324,12 +327,12 @@ class TestSelfMirrorV144(unittest.TestCase):
         async def _spawn_check():
             def _fake_spawn(kind, label, cli_args, meta, dedup_key=""):
                 job = {"job_id": "job_mirror_test_01", "kind": kind, "label": label, "status": "running", "meta": meta}
-                return 200, {"ok": True, "already_running": False, "job": job}
+                return 202, {"ok": True, "already_running": False, "job": job}
 
             with mock.patch.object(molo_review_api, "_resolve_paths_and_cfg", return_value=(self.cfg, self.state_dir, self.output_dir)), \
                  mock.patch.object(molo_review_api, "_spawn_engine_job", side_effect=_fake_spawn):
                 r_ok = await molo_server.post_molo_mirrors_generate(_JsonReq({"kind": "snapshot", "provider": "codex"}))
-                self.assertEqual(r_ok.status, 200)
+                self.assertEqual(r_ok.status, 202)
                 body = json.loads(r_ok.text)
                 self.assertEqual(body["job"]["job_id"], "job_mirror_test_01")
                 self.assertEqual(body["job"]["kind"], "self_mirror")
@@ -802,6 +805,601 @@ class TestSelfMirrorV144(unittest.TestCase):
         )
         self.assertEqual([a for a in rep_idem["actions"] if a.get("kind") == "self_mirror_monthly"], [], rep_idem)
         self.assertEqual(len(captured), 1)
+
+    def test_06_physical_quota_lifecycle_privacy_and_recovery(self) -> None:
+        import auto_review
+        from molo_state import now_ms
+
+        self._seed_month(2026, 12, days=20, work_min_per_day=30, life_min_per_day=30, explicit_todos=5)
+        cfg_p = json.loads(json.dumps(self.cfg))
+        cfg_p["llm"]["quotas"] = {
+            "codex_daily_logical_limit": 6,
+            "codex_daily_physical_limit": 6,
+            "gemini_daily_logical_limit": 6,
+            "gemini_daily_physical_limit": 6,
+        }
+        ref_d = dt.date(2027, 1, 2)
+        day_k = ref_d.isoformat()
+
+        # 1) 物理额度到达 auto_mode limit-2 (4) 时：直接返回 deferred_quota，不调模型，不泄漏逻辑预留
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "insert into quota_ledger(provider, day_key, logical_used, logical_reserved, physical_attempted, physical_succeeded, reserved, updated_ms) "
+                "values('codex', ?, 0, 0, 3, 3, 1, 1000)",
+                (day_k,),
+            )
+        calls: list[int] = []
+        base_runner = self._make_fake_runner([])
+
+        def _count_runner(prov, cmd, stdin_payload, timeout_sec, env):
+            calls.append(1)
+            return base_runner(prov, cmd, stdin_payload, timeout_sec, env)
+
+        r_auto_lim = molo_mirror.run_self_mirror(
+            store=self.store, cfg=cfg_p, output_dir=self.output_dir,
+            kind="monthly", month_key="2026-12", provider="codex", auto_mode=True,
+            ref_date=ref_d, dry_run=False, runner_fn=_count_runner,
+        )
+        self.assertFalse(r_auto_lim["ok"])
+        self.assertEqual(r_auto_lim["status"], "deferred_quota")
+        self.assertEqual(r_auto_lim["reason"], "daily_physical_limit_reached")
+        self.assertEqual(calls, [])
+        q0 = self.store.get_quota_snapshot("codex", day_k)
+        self.assertEqual(q0["logical_reserved"], 0)
+        self.assertEqual(q0["reserved"], 1)  # 原先预置的 1，未增加也未多扣
+
+        # auto_review 预检看到 reserved 占满物理槽 (3+1 >= 6-2) 同样直接安静跳过
+        tz = dt.timezone(dt.timedelta(hours=8))
+
+        def _fake_fetch(_cfg, path: str) -> dict:
+            if path.startswith("/v1/overview"):
+                return {"status": {"asr_ok": True, "pending_ms": 0}, "days": []}
+            if path == "/v1/status":
+                return {"ok": True, "asr_ok": True, "rebuild": {"running": False}}
+            if path.startswith("/v1/day"):
+                return {"utterances": [], "labels": [], "context_marks": [], "rev": 1, "fp": "empty"}
+            if path.startswith("/v1/track"):
+                return {"points": []}
+            if path.startswith("/v1/molo/readiness"):
+                return {"audio_ready": False, "reason": "no_audio"}
+            raise AssertionError(path)
+
+        rep_phys = auto_review.evaluate_and_run(
+            cfg_p, self.state_dir, self.output_dir,
+            now_dt=dt.datetime(2027, 1, 2, 10, 0, tzinfo=tz),
+            dry_run=False, force_mock_llm=False, fetcher=_fake_fetch,
+            llm_runner_fn=lambda cmd, p, s, t, e: _count_runner("codex", cmd, p, t, e),
+        )
+        self.assertEqual([a for a in rep_phys["actions"] if a.get("kind") == "self_mirror_monthly"], [])
+        self.assertEqual(calls, [])
+
+        # 清零配额后验证全状态机
+        with self.store.write_tx() as conn:
+            conn.execute("delete from quota_ledger")
+
+        # 2) 正常两次相同输入：都真实调用，两条独立 attempt，无正文残留在 model_jobs/model_job_attempts
+        cfg_p["llm"]["quotas"]["codex_daily_physical_limit"] = 10
+        for expected_n in (1, 2):
+            r_ok = molo_mirror.run_self_mirror(
+                store=self.store, cfg=cfg_p, output_dir=self.output_dir,
+                kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False, runner_fn=_count_runner,
+            )
+            self.assertTrue(r_ok["ok"], r_ok)
+            q = self.store.get_quota_snapshot("codex", day_k)
+            self.assertEqual(q["logical_used"], expected_n)
+            self.assertEqual(q["logical_reserved"], 0)
+            self.assertEqual(q["physical_attempted"], expected_n)
+            self.assertEqual(q["physical_succeeded"], expected_n)
+            self.assertEqual(q["reserved"], 0)
+        self.assertEqual(len(calls), 2)
+        with self.store.read_tx() as conn:
+            mj_rows = conn.execute("select raw_output, parsed_json from model_jobs").fetchall()
+            ma_rows = conn.execute("select raw_output, error_msg from model_job_attempts").fetchall()
+            self.assertEqual(len(mj_rows), 2)
+            self.assertEqual(len(ma_rows), 2)
+            for row in mj_rows:
+                self.assertNotIn("UNIQUE_MARKER_codex", str(row["raw_output"] or ""))
+                self.assertIsNone(row["parsed_json"])
+            for row in ma_rows:
+                self.assertNotIn("UNIQUE_MARKER_codex", str(row["raw_output"] or ""))
+
+        # 3) CLI 已退出（PID 死亡）但在 save_attempt_raw_result 前触发 recover_stale_attempts：
+        #    因 mirror_lease 仍有效，不得误回收该 attempt！
+        def _recover_midrun(_prov, _cmd, _payload):
+            with self.store.write_tx() as conn:
+                conn.execute("update model_job_attempts set pid=999999 where state='running'")
+            rec = self.store.recover_stale_attempts()
+            self.assertEqual(rec, [], f"active mirror lease attempt should not be reaped: {rec}")
+
+        r_midrec = molo_mirror.run_self_mirror(
+            store=self.store, cfg=cfg_p, output_dir=self.output_dir,
+            kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False,
+            runner_fn=self._make_fake_runner([], on_call=_recover_midrun),
+        )
+        self.assertTrue(r_midrec["ok"], r_midrec)
+        q = self.store.get_quota_snapshot("codex", day_k)
+        self.assertEqual(q["physical_attempted"], 3)
+        self.assertEqual(q["physical_succeeded"], 3)
+
+        # 4) 启动前 Popen OSError：reserved 归零，physical_attempted 不增
+        with mock.patch.object(molo_mirror, "_probe_mirror_subscription_auth", return_value=(True, "ok")), \
+             mock.patch.object(molo_mirror.os.path, "exists", return_value=True), \
+             mock.patch.object(molo_mirror.subprocess, "Popen", side_effect=OSError("enoent")):
+            r_os = molo_mirror.run_self_mirror(
+                store=self.store, cfg=cfg_p, output_dir=self.output_dir,
+                kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False,
+            )
+        self.assertFalse(r_os["ok"])
+        self.assertEqual(r_os["status"], "failed_retryable")
+        q = self.store.get_quota_snapshot("codex", day_k)
+        self.assertEqual(q["physical_attempted"], 3)
+        self.assertEqual(q["physical_succeeded"], 3)
+        self.assertEqual(q["reserved"], 0)
+        self.assertEqual(q["logical_reserved"], 0)
+
+        # 5) 启动后超时 / 非零 / 解析失败 / 限流：attempted 各 +1，succeeded 不增，且隐私哨兵不落库
+        class _TimeoutProc:
+            pid = os.getpid()
+            returncode = None
+            stdin = stdout = stderr = None
+
+            def communicate(self, input=None, timeout=None):
+                raise subprocess.TimeoutExpired(cmd="codex", timeout=1)
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return -9
+
+        with mock.patch.object(molo_mirror, "_probe_mirror_subscription_auth", return_value=(True, "ok")), \
+             mock.patch.object(molo_mirror.os.path, "exists", return_value=True), \
+             mock.patch.object(molo_mirror, "_kill_proc_group"), \
+             mock.patch.object(molo_mirror.subprocess, "Popen", return_value=_TimeoutProc()):
+            r_to = molo_mirror.run_self_mirror(
+                store=self.store, cfg=cfg_p, output_dir=self.output_dir,
+                kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False,
+            )
+        self.assertFalse(r_to["ok"])
+        self.assertEqual(r_to["status"], "unknown_outcome")
+        q = self.store.get_quota_snapshot("codex", day_k)
+        self.assertEqual(q["physical_attempted"], 4)
+        self.assertEqual(q["physical_succeeded"], 3)
+        self.assertEqual(q["reserved"], 0)
+
+        r_bad_json = molo_mirror.run_self_mirror(
+            store=self.store, cfg=cfg_p, output_dir=self.output_dir,
+            kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False,
+            runner_fn=lambda p, c, s, t, e: (0, "SECRET_RAW_SENTINEL_NEVER_STORE not json", ""),
+        )
+        self.assertFalse(r_bad_json["ok"])
+        self.assertEqual(r_bad_json["status"], "parse_failed")
+        q = self.store.get_quota_snapshot("codex", day_k)
+        self.assertEqual(q["physical_attempted"], 5)
+        self.assertEqual(q["physical_succeeded"], 3)
+
+        r_rl = molo_mirror.run_self_mirror(
+            store=self.store, cfg=cfg_p, output_dir=self.output_dir,
+            kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False,
+            runner_fn=lambda p, c, s, t, e: (1, "", "SECRET_ERR_SENTINEL 429 rate limit exceeded"),
+        )
+        self.assertFalse(r_rl["ok"])
+        self.assertEqual(r_rl["status"], "deferred_quota")
+        self.assertEqual(r_rl["reason"], "provider_rate_limited")
+        q = self.store.get_quota_snapshot("codex", day_k)
+        self.assertEqual(q["physical_attempted"], 6)
+        self.assertEqual(q["physical_succeeded"], 3)
+        ph = self.store.get_provider_health("codex")
+        self.assertEqual(ph["consecutive_rate_limits"], 1)
+        self.assertGreater(ph["retry_after_ts"], time.time())
+        self.assertNotIn("SECRET_ERR_SENTINEL", str(ph.get("last_error") or ""))
+        with self.store.read_tx() as conn:
+            for row in conn.execute("select raw_output, error_msg from model_job_attempts").fetchall():
+                self.assertNotIn("SECRET_RAW_SENTINEL", str(row["raw_output"] or ""))
+                self.assertNotIn("SECRET_ERR_SENTINEL", str(row["error_msg"] or ""))
+
+        # 6) 并发限流保护：任务 A 启动后，并发任务 B 写入新限流，A 成功后不得抹掉 B 的新限流
+        self.store.update_provider_health("codex", reset_on_success=True)
+        future_retry = time.time() + 3600.0
+
+        def _concurrent_rate_limit(_prov, _cmd, _payload):
+            time.sleep(0.01)
+            self.store.update_provider_health(
+                "codex", retry_after_ts=future_retry, increment_rate_limit=True, last_error="other_task_rl"
+            )
+
+        r_conc = molo_mirror.run_self_mirror(
+            store=self.store, cfg=cfg_p, output_dir=self.output_dir,
+            kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False,
+            runner_fn=self._make_fake_runner([], on_call=_concurrent_rate_limit),
+        )
+        self.assertTrue(r_conc["ok"], r_conc)
+        ph_after = self.store.get_provider_health("codex")
+        self.assertGreaterEqual(ph_after["retry_after_ts"], future_retry - 1.0)
+        self.assertEqual(ph_after["consecutive_rate_limits"], 1)
+
+    def test_07_mirror_claim_lock_concurrency_fencing_and_http_contract(self) -> None:
+        import auto_review
+        import molo_review_api
+        import molo_server
+
+        self._seed_month(2026, 12, days=20, work_min_per_day=30, life_min_per_day=30, explicit_todos=5)
+        ref_d = dt.date(2027, 1, 2)
+        day_k = ref_d.isoformat()
+
+        # 1) 同 mirror_key 双线程并发：仅调用一次 runner，另一方立即返回 in_progress 不耗额度
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[int] = []
+        base_runner = self._make_fake_runner([])
+
+        def _gated_runner(prov, cmd, stdin_payload, timeout_sec, env):
+            calls.append(1)
+            entered.set()
+            release.wait(timeout=5.0)
+            return base_runner(prov, cmd, stdin_payload, timeout_sec, env)
+
+        res_holder: dict[str, dict] = {}
+
+        def _run_t1():
+            res_holder["t1"] = molo_mirror.run_self_mirror(
+                store=self.store, cfg=self.cfg, output_dir=self.output_dir,
+                kind="monthly", month_key="2026-12", provider="codex",
+                ref_date=ref_d, dry_run=False, runner_fn=_gated_runner,
+            )
+
+        t1 = threading.Thread(target=_run_t1)
+        t1.start()
+        self.assertTrue(entered.wait(timeout=5.0))
+
+        # 线程 2（自动调度 / 另一请求）撞上同一 mirror_key -> 立即 in_progress
+        r_t2 = molo_mirror.run_self_mirror(
+            store=self.store, cfg=self.cfg, output_dir=self.output_dir,
+            kind="monthly", month_key="2026-12", provider="codex", auto_mode=True,
+            ref_date=ref_d, dry_run=False, runner_fn=_gated_runner,
+        )
+        self.assertFalse(r_t2["ok"])
+        self.assertEqual(r_t2["status"], "in_progress")
+        self.assertEqual(r_t2["reason"], "mirror_already_running")
+
+        # 同时测试 auto_review 撞上在途手动任务：安静跳过，不写 6h 失败冷却
+        tz = dt.timezone(dt.timedelta(hours=8))
+
+        def _fake_fetch(_cfg, path: str) -> dict:
+            if path.startswith("/v1/overview"):
+                return {"status": {"asr_ok": True, "pending_ms": 0}, "days": []}
+            if path == "/v1/status":
+                return {"ok": True, "asr_ok": True, "rebuild": {"running": False}}
+            if path.startswith("/v1/day"):
+                return {"utterances": [], "labels": [], "context_marks": [], "rev": 1, "fp": "empty"}
+            if path.startswith("/v1/track"):
+                return {"points": []}
+            if path.startswith("/v1/molo/readiness"):
+                return {"audio_ready": False, "reason": "no_audio"}
+            raise AssertionError(path)
+
+        rep_busy = auto_review.evaluate_and_run(
+            self.cfg, self.state_dir, self.output_dir,
+            now_dt=dt.datetime(2027, 1, 2, 10, 0, tzinfo=tz),
+            dry_run=False, force_mock_llm=False, fetcher=_fake_fetch,
+        )
+        self.assertEqual([a for a in rep_busy["actions"] if a.get("kind") == "self_mirror_monthly"], [])
+        with self.store.read_tx() as conn:
+            self.assertIsNone(conn.execute("select 1 from day_events where event_key='mirror_auto_fail:2026-12'").fetchone())
+
+        release.set()
+        t1.join(timeout=5.0)
+        self.assertTrue(res_holder["t1"]["ok"], res_holder["t1"])
+        self.assertEqual(len(calls), 1)
+        q1 = self.store.get_quota_snapshot("codex", day_k)
+        self.assertEqual(q1["physical_attempted"], 1)
+        self.assertEqual(q1["logical_used"], 1)
+
+        # 2) 手动刚完成释放锁后，auto_mode 进入 -> claim_mirror_lock(skip_if_exists=True) 原子返回 already_exists 零扣账
+        r_after = molo_mirror.run_self_mirror(
+            store=self.store, cfg=self.cfg, output_dir=self.output_dir,
+            kind="monthly", month_key="2026-12", provider="codex", auto_mode=True,
+            ref_date=ref_d, dry_run=False, runner_fn=_gated_runner,
+        )
+        self.assertFalse(r_after["ok"])
+        self.assertEqual(r_after["status"], "already_exists")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.store.get_quota_snapshot("codex", day_k)["physical_attempted"], 1)
+
+        # 3) 同 mirror_key 主视角与 alt_view 互斥
+        entered.clear()
+        release.clear()
+
+        def _run_alt():
+            res_holder["alt"] = molo_mirror.run_self_mirror(
+                store=self.store, cfg=self.cfg, output_dir=self.output_dir,
+                kind="monthly", month_key="2026-12", provider="gemini", alt_view=True,
+                ref_date=ref_d, dry_run=False, runner_fn=_gated_runner,
+            )
+
+        t_alt = threading.Thread(target=_run_alt)
+        t_alt.start()
+        self.assertTrue(entered.wait(timeout=5.0))
+        r_prim_collide = molo_mirror.run_self_mirror(
+            store=self.store, cfg=self.cfg, output_dir=self.output_dir,
+            kind="monthly", month_key="2026-12", provider="codex", alt_view=False,
+            ref_date=ref_d, dry_run=False, runner_fn=_gated_runner,
+        )
+        self.assertFalse(r_prim_collide["ok"])
+        self.assertEqual(r_prim_collide["status"], "in_progress")
+        release.set()
+        t_alt.join(timeout=5.0)
+        self.assertTrue(res_holder["alt"]["ok"], res_holder["alt"])
+
+        # 4) mirror 失租（但 auto 租约仍有效）-> 阻止提交、不覆盖新结果、旧 owner finally 不释放新一代锁
+        auto_fence = self.store.acquire_lease("auto_review", "auto-owner-x", ttl_ms=300_000)
+        self.assertIsNotNone(auto_fence)
+
+        def _steal_mirror_lease(_prov, _cmd, _payload):
+            with self.store.write_tx() as conn:
+                conn.execute(
+                    "update scheduler_lease set owner='newer-owner', fence_token=fence_token+1, expires_ms=? "
+                    "where lease_name='self_mirror:snapshot:latest'",
+                    (int(time.time() * 1000) + 600_000,),
+                )
+
+        r_fenced = molo_mirror.run_self_mirror(
+            store=self.store, cfg=self.cfg, output_dir=self.output_dir,
+            kind="snapshot", provider="codex",
+            fence_token=int(auto_fence), lease_owner="auto-owner-x",
+            ref_date=ref_d, dry_run=False,
+            runner_fn=self._make_fake_runner([], on_call=_steal_mirror_lease),
+        )
+        self.assertFalse(r_fenced["ok"])
+        self.assertEqual(r_fenced["status"], "lease_fenced")
+        self.assertIsNone(self.store.get_self_mirror("snapshot:latest"))
+        # 新一代锁必须仍有效（未被旧 owner 的 finally 误释放）
+        self.assertTrue(self.store.is_lease_active("self_mirror:snapshot:latest"))
+        with self.store.write_tx() as conn:
+            conn.execute("delete from scheduler_lease where lease_name in ('self_mirror:snapshot:latest', 'auto_review')")
+
+        # 5) 异常退出后锁正确释放，后续可正常认领并生成
+        def _boom_runner(prov, cmd, stdin_payload, timeout_sec, env):
+            raise RuntimeError("boom_mid_runner")
+
+        with self.assertRaises(RuntimeError):
+            molo_mirror.run_self_mirror(
+                store=self.store, cfg=self.cfg, output_dir=self.output_dir,
+                kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False,
+                runner_fn=_boom_runner,
+            )
+        self.assertFalse(self.store.is_lease_active("self_mirror:snapshot:latest"))
+        r_recover = molo_mirror.run_self_mirror(
+            store=self.store, cfg=self.cfg, output_dir=self.output_dir,
+            kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False,
+            runner_fn=base_runner,
+        )
+        self.assertTrue(r_recover["ok"], r_recover)
+
+        # 6) HTTP 契约：同请求复用 202 + 原 job_id；不同 provider/alt 或外部锁占用 -> 409 mirror_already_running；错误码白名单提取
+        self.assertEqual(
+            molo_review_api._format_mirror_job_error({"ok": False, "status": "in_progress", "reason": "mirror_already_running"}),
+            "in_progress",
+        )
+        self.assertEqual(
+            molo_review_api._format_mirror_job_error({"raw": "SECRET_PROSE\n}"}),
+            "self_mirror_failed",
+        )
+
+        class _JsonReq:
+            def __init__(self, payload):
+                self._payload = payload
+
+            async def json(self):
+                return self._payload
+
+        async def _http_concurrency_check():
+            with molo_review_api._JOBS_LOCK:
+                molo_review_api._JOBS.clear()
+                molo_review_api._JOBS["job-running-m1"] = {
+                    "job_id": "job-running-m1",
+                    "dedup": "self_mirror:monthly:2026-12:primary:codex",
+                    "kind": "self_mirror",
+                    "mirror_key": "monthly:2026-12",
+                    "status": "running",
+                    "started_ms": int(time.time() * 1000),
+                }
+            # 即使此时 DB 中 mirror lease 也处于活跃态，同一手动请求仍必须返回 202 + 原 job_id
+            lk_f = self.store.acquire_lease("self_mirror:monthly:2026-12", "manual-worker-1", ttl_ms=300_000)
+            self.assertIsNotNone(lk_f)
+            try:
+                with mock.patch.object(molo_review_api, "_resolve_paths_and_cfg", return_value=(self.cfg, self.state_dir, self.output_dir)):
+                    r_same = await molo_server.post_molo_mirrors_generate(
+                        _JsonReq({"kind": "monthly", "month": "2026-12", "provider": "codex", "alt_view": False})
+                    )
+                    self.assertEqual(r_same.status, 202)
+                    b_same = json.loads(r_same.text)
+                    self.assertTrue(b_same["already_running"])
+                    self.assertEqual(b_same["job"]["job_id"], "job-running-m1")
+
+                    # 同月不同 provider -> 409 mirror_already_running
+                    r_diff_p = await molo_server.post_molo_mirrors_generate(
+                        _JsonReq({"kind": "monthly", "month": "2026-12", "provider": "gemini", "alt_view": False})
+                    )
+                    self.assertEqual(r_diff_p.status, 409)
+                    self.assertEqual(json.loads(r_diff_p.text)["error"], "mirror_already_running")
+
+                    # 同月 alt_view -> 409 mirror_already_running
+                    r_alt_c = await molo_server.post_molo_mirrors_generate(
+                        _JsonReq({"kind": "monthly", "month": "2026-12", "provider": "gemini", "alt_view": True})
+                    )
+                    self.assertEqual(r_alt_c.status, 409)
+                    self.assertEqual(json.loads(r_alt_c.text)["error"], "mirror_already_running")
+
+                    # 清空 _JOBS（模拟外部 auto_review 占锁）-> 409 mirror_already_running
+                    with molo_review_api._JOBS_LOCK:
+                        molo_review_api._JOBS.clear()
+                    r_auto_lk = await molo_server.post_molo_mirrors_generate(
+                        _JsonReq({"kind": "monthly", "month": "2026-12", "provider": "codex", "alt_view": False})
+                    )
+                    self.assertEqual(r_auto_lk.status, 409)
+                    self.assertEqual(json.loads(r_auto_lk.text)["error"], "mirror_already_running")
+            finally:
+                with molo_review_api._JOBS_LOCK:
+                    molo_review_api._JOBS.clear()
+                self.store.release_lease("self_mirror:monthly:2026-12", "manual-worker-1", int(lk_f))
+
+        asyncio.run(_http_concurrency_check())
+
+    def test_08_codex_post_review_p1_p2_regressions(self) -> None:
+        import auto_review
+        import molo_review_api
+        import molo_server
+        from molo_state import now_ms
+
+        self._seed_month(2026, 12, days=20, work_min_per_day=30, life_min_per_day=30, explicit_todos=5)
+        ref_d = dt.date(2027, 1, 2)
+        day_k = ref_d.isoformat()
+
+        # P1-1: Popen 成功后 mark_attempt_running 抛 SQLite 异常 -> 必须清理进程组且补计 physical_attempted=1
+        class _DummyProc:
+            pid = os.getpid()
+            returncode = 0
+            stdin = stdout = stderr = None
+
+        kill_calls: list[int] = []
+        with mock.patch.object(molo_mirror, "_probe_mirror_subscription_auth", return_value=(True, "ok")), \
+             mock.patch.object(molo_mirror.os.path, "exists", return_value=True), \
+             mock.patch.object(molo_mirror.subprocess, "Popen", return_value=_DummyProc()), \
+             mock.patch.object(molo_mirror, "_kill_proc_group", side_effect=lambda *a, **kw: kill_calls.append(1)), \
+             mock.patch.object(self.store, "mark_attempt_running", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                molo_mirror.run_self_mirror(
+                    store=self.store, cfg=self.cfg, output_dir=self.output_dir,
+                    kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False,
+                )
+        self.assertEqual(len(kill_calls), 1)
+        q_p1 = self.store.get_quota_snapshot("codex", day_k)
+        self.assertEqual(q_p1["physical_attempted"], 1)
+        self.assertEqual(q_p1["reserved"], 0)
+        self.assertEqual(q_p1["logical_reserved"], 0)
+
+        # P1-2: 长超时任务（timeout_sec=580）在第 541 秒触发 recover_stale_attempts 不得误回收逻辑预留
+        with self.store.write_tx() as conn:
+            conn.execute("delete from quota_ledger")
+        cfg_long = json.loads(json.dumps(self.cfg))
+        cfg_long["llm"]["timeout_sec"] = 580
+
+        def _recover_at_541s(_prov, _cmd, _payload):
+            rec = self.store.recover_stale_attempts(now=now_ms() + 541_000)
+            self.assertEqual(rec, [], f"long-timeout mirror logical/physical reservation reaped early: {rec}")
+
+        r_long = molo_mirror.run_self_mirror(
+            store=self.store, cfg=cfg_long, output_dir=self.output_dir,
+            kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False,
+            runner_fn=self._make_fake_runner([], on_call=_recover_at_541s),
+        )
+        self.assertTrue(r_long["ok"], r_long)
+        q_long = self.store.get_quota_snapshot("codex", day_k)
+        self.assertEqual(q_long["logical_used"], 1)
+        self.assertEqual(q_long["physical_succeeded"], 1)
+
+        # P1-3: 采集完成后、CLI 启动前新增排除标记 -> 启动前隐私复核直接拦截，零模型调用、零物理扣账
+        pre_spawn_calls: list[int] = []
+        orig_build_prompt = molo_mirror._build_mirror_prompt
+
+        def _build_prompt_and_mutate(**kwargs):
+            p = orig_build_prompt(**kwargs)
+            with self.store.write_tx() as conn:
+                conn.execute(
+                    "insert into context_marks(mark_id,date,start_ms,end_ms,tag,title,note,exclude_from_review,source,created_ms,updated_ms) "
+                    "values('mk_pre_spawn','2026-12-05',?,?,'entertainment','启动前排除','',1,'ios',2000,2000)",
+                    (_ms("2026-12-05", 9, 55), _ms("2026-12-05", 10, 30)),
+                )
+            return p
+
+        with mock.patch.object(molo_mirror, "_build_mirror_prompt", side_effect=_build_prompt_and_mutate):
+            r_pre = molo_mirror.run_self_mirror(
+                store=self.store, cfg=self.cfg, output_dir=self.output_dir,
+                kind="snapshot", provider="codex", ref_date=ref_d, dry_run=False,
+                runner_fn=lambda *a: (pre_spawn_calls.append(1) or (0, "{}", "")),
+            )
+        self.assertFalse(r_pre["ok"])
+        self.assertEqual(r_pre["status"], "superseded_privacy_changed")
+        self.assertEqual(pre_spawn_calls, [])
+        self.assertEqual(self.store.get_quota_snapshot("codex", day_k)["physical_attempted"], 1)
+        with self.store.write_tx() as conn:
+            conn.execute("delete from context_marks where mark_id='mk_pre_spawn'")
+
+        # P1-4: Codex auth_broken=1 后，旧 auth.json 未更新时 auto_review 不得清除 auth_broken 循环重试
+        self.store.update_provider_health("codex", auth_broken=1, last_error="mirror_auth_expired")
+        tz = dt.timezone(dt.timedelta(hours=8))
+
+        def _fake_fetch(_cfg, path: str) -> dict:
+            if path.startswith("/v1/overview"):
+                return {"status": {"asr_ok": True, "pending_ms": 0}, "days": []}
+            if path == "/v1/status":
+                return {"ok": True, "asr_ok": True, "rebuild": {"running": False}}
+            if path.startswith("/v1/day"):
+                return {"utterances": [], "labels": [], "context_marks": [], "rev": 1, "fp": "empty"}
+            if path.startswith("/v1/track"):
+                return {"points": []}
+            if path.startswith("/v1/molo/readiness"):
+                return {"audio_ready": False, "reason": "no_audio"}
+            raise AssertionError(path)
+
+        rep_ab = auto_review.evaluate_and_run(
+            self.cfg, self.state_dir, self.output_dir,
+            now_dt=dt.datetime(2027, 1, 2, 10, 0, tzinfo=tz),
+            dry_run=False, force_mock_llm=False, fetcher=_fake_fetch,
+        )
+        self.assertEqual([a for a in rep_ab["actions"] if a.get("kind") == "self_mirror_monthly"], [])
+        self.assertEqual(self.store.get_provider_health("codex")["auth_broken"], 1)
+        # molo_llm 普通复盘路径同样不得仅凭旧 auth.json 清除 401 后的 auth_broken
+        import molo_llm
+        stale_codex_home = self.root / "stale_codex_home"
+        stale_codex_home.mkdir(exist_ok=True)
+        auth_f = stale_codex_home / "auth.json"
+        auth_f.write_text('{"auth_mode":"chatgpt","tokens":{"access_token":"old"}}', encoding="utf-8")
+        os.utime(auth_f, (1000, 1000))
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(stale_codex_home)}, clear=False):
+            self.assertFalse(molo_llm._codex_can_clear_auth_broken(self.store.get_provider_health("codex")))
+        self.store.update_provider_health("codex", reset_on_success=True)
+
+        # P2-6 & P2-8: 路径脱敏 + 限流与配额耗尽错误码区分
+        self.assertEqual(
+            molo_mirror._sanitize_mirror_reason("cli_binary_missing:/Users/secret_user/.local/bin/agy"),
+            "cli_binary_missing",
+        )
+        self.assertEqual(
+            molo_review_api._format_mirror_job_error({"ok": False, "status": "deferred_quota", "reason": "provider_rate_limited"}),
+            "provider_rate_limited",
+        )
+        self.assertEqual(
+            molo_review_api._format_mirror_job_error({"ok": False, "status": "deferred_quota", "reason": "daily_physical_limit_reached"}),
+            "deferred_quota",
+        )
+
+        # P2-7: 首次生成主视角期间（尚无 self_mirrors 记录）请求 alt_view -> 返回 409 mirror_already_running 而非 400 base_mirror_missing
+        class _JsonReq:
+            def __init__(self, payload):
+                self._payload = payload
+
+            async def json(self):
+                return self._payload
+
+        async def _first_gen_alt_check():
+            lk = self.store.acquire_lease("self_mirror:monthly:2026-12", "primary-first-gen", ttl_ms=300_000)
+            self.assertIsNotNone(lk)
+            try:
+                with mock.patch.object(molo_review_api, "_resolve_paths_and_cfg", return_value=(self.cfg, self.state_dir, self.output_dir)):
+                    r_alt_409 = await molo_server.post_molo_mirrors_generate(
+                        _JsonReq({"kind": "monthly", "month": "2026-12", "provider": "gemini", "alt_view": True})
+                    )
+                    self.assertEqual(r_alt_409.status, 409)
+                    self.assertEqual(json.loads(r_alt_409.text)["error"], "mirror_already_running")
+            finally:
+                self.store.release_lease("self_mirror:monthly:2026-12", "primary-first-gen", int(lk))
+
+        asyncio.run(_first_gen_alt_check())
 
 
 if __name__ == "__main__":

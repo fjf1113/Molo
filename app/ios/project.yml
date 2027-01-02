@@ -29,8 +29,8 @@ targets:
       path: Molo/Info.plist
       properties:
         CFBundleDisplayName: Molo
-        CFBundleShortVersionString: "1.4.8"
-        CFBundleVersion: "148"
+        CFBundleShortVersionString: "1.4.9"
+        CFBundleVersion: "149"
         UIAppFonts:
           - MaShanZheng-Regular.ttf
           - ZCOOLKuaiLe-Regular.ttf

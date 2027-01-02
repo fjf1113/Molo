@@ -1067,6 +1067,7 @@ def _execute_cli_with_job(
         return {"ok": False, "status": resv["status"], "reason": resv.get("reason", resv["status"])}
 
     attempt_id = resv["attempt_id"]
+    call_started_ms = now_ms()
     env = build_clean_cli_env()
     expanded_cmd = [os.path.expanduser(cmd[0]), *cmd[1:]]
     if not pass_via_stdin:
@@ -1192,7 +1193,13 @@ def _execute_cli_with_job(
     )
     if not saved:
         return {"ok": False, "status": "lease_fenced", "reason": "attempt_state_lost"}
-    store.update_provider_health(provider, reset_on_success=True, fence_token=fence_token, lease_owner=lease_owner)
+    store.update_provider_health(
+        provider,
+        reset_on_success=True,
+        reset_if_updated_before_ms=call_started_ms,
+        fence_token=fence_token,
+        lease_owner=lease_owner,
+    )
     return {"ok": True, "cached": False, "data": parsed, "cli_session_id": cli_sid}
 
 
@@ -1450,6 +1457,23 @@ def _run_primary_stage_with_provider(
         raise
 
 
+def _codex_can_clear_auth_broken(ph: dict[str, Any]) -> bool:
+    """仅允许在本地缺凭据修复或 auth.json 确实于服务端 401 之后更新时清除 Codex auth_broken，防止旧凭据无限重试。"""
+    if not int(ph.get("auth_broken") or 0):
+        return False
+    last_err = str(ph.get("last_error") or "").strip().lower()
+    if last_err.startswith(("auth_expired", "mirror_auth_expired")):
+        codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+        auth_file = codex_home / "auth.json"
+        try:
+            if not auth_file.exists():
+                return False
+            return int(auth_file.stat().st_mtime * 1000) > int(ph.get("updated_ms") or 0)
+        except OSError:
+            return False
+    return True
+
+
 def run_primary_stage_codex(
     *,
     store: MoloStateStore,
@@ -1505,7 +1529,7 @@ def run_primary_stage_codex(
             store.update_provider_health(
                 "codex", auth_broken=1, last_error=codex_auth_msg, fence_token=fence_token, lease_owner=lease_owner
             )
-        elif store.get_provider_health("codex").get("auth_broken"):
+        elif _codex_can_clear_auth_broken(store.get_provider_health("codex")):
             store.update_provider_health(
                 "codex", auth_broken=0, last_error=None, fence_token=fence_token, lease_owner=lease_owner
             )
@@ -2095,7 +2119,8 @@ def run_scene_cards_backfill_codex(
             if not ok:
                 store.update_provider_health(provider, auth_broken=1, last_error=reason)
                 return {"ok": False, "status": "blocked", "reason": reason}
-            if store.get_provider_health(provider).get("auth_broken"):
+            ph_p = store.get_provider_health(provider)
+            if ph_p.get("auth_broken") and (provider != "codex" or _codex_can_clear_auth_broken(ph_p)):
                 store.update_provider_health(provider, auth_broken=0)
         prompt, ids = _backfill_prompt(
             date_str, candidates, scene_transcripts, user_profile, user_context_prefix, tz_off,

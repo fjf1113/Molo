@@ -17,12 +17,13 @@ import datetime as dt
 import hashlib
 import json
 import os
+import random
 import sqlite3
 import time
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 SCHEMA_SQL = """
 create table if not exists day_plans (
@@ -117,6 +118,10 @@ create table if not exists model_job_attempts (
     quota_day_key text not null,
     is_logical_start integer not null default 0,
     fence_token integer not null default 0,
+    lease_name text not null default '',
+    lease_owner text not null default '',
+    lease_fence_token integer not null default 0,
+    stale_after_ms integer not null default 0,
     state text not null,
     pid integer,
     quota_charged integer not null default 0,
@@ -139,6 +144,10 @@ create table if not exists logical_stage_reservations (
     date text not null,
     stage text not null,
     fence_token integer not null default 0,
+    lease_name text not null default '',
+    lease_owner text not null default '',
+    lease_fence_token integer not null default 0,
+    stale_after_ms integer not null default 0,
     state text not null default 'active',
     created_ms integer not null default 0,
     updated_ms integer not null default 0
@@ -525,6 +534,14 @@ class MoloStateStore:
                 ("playbook_cards", "evidence_count integer not null default 1"),
                 ("playbook_cards", "evidence_json text not null default '[]'"),
                 ("model_jobs", "cli_session_id text not null default ''"),
+                ("model_job_attempts", "lease_name text not null default ''"),
+                ("model_job_attempts", "lease_owner text not null default ''"),
+                ("model_job_attempts", "lease_fence_token integer not null default 0"),
+                ("model_job_attempts", "stale_after_ms integer not null default 0"),
+                ("logical_stage_reservations", "lease_name text not null default ''"),
+                ("logical_stage_reservations", "lease_owner text not null default ''"),
+                ("logical_stage_reservations", "lease_fence_token integer not null default 0"),
+                ("logical_stage_reservations", "stale_after_ms integer not null default 0"),
                 ("context_marks", "location text not null default ''"),
                 ("scene_cards", "spans_json text not null default '[]'"),
             )
@@ -572,8 +589,8 @@ class MoloStateStore:
     def acquire_lease(
         self, lease_name: str, owner: str, ttl_ms: int = 300_000, now: Optional[int] = None
     ) -> Optional[int]:
-        ts = now if now is not None else now_ms()
         with self.write_tx() as conn:
+            ts = now if now is not None else now_ms()
             row = conn.execute(
                 "select owner, fence_token, expires_ms from scheduler_lease where lease_name=?",
                 (lease_name,),
@@ -592,8 +609,8 @@ class MoloStateStore:
         self, lease_name: str, owner: str, fence_token: int, ttl_ms: int = 300_000, now: Optional[int] = None
     ) -> bool:
         """Always renews relative to real wall clock now_ms() unless explicitly injected in tests (P0-08)."""
-        ts = now if now is not None else now_ms()
         with self.write_tx() as conn:
+            ts = now if now is not None else now_ms()
             cur = conn.execute(
                 "update scheduler_lease set expires_ms=?, updated_ms=? "
                 "where lease_name=? and owner=? and fence_token=? and expires_ms>?",
@@ -608,6 +625,15 @@ class MoloStateStore:
                 "where lease_name=? and owner=? and fence_token=?",
                 (now_ms(), lease_name, owner, fence_token),
             )
+
+    def is_lease_active(self, lease_name: str, now: Optional[int] = None) -> bool:
+        with self.read_tx() as conn:
+            ts = now if now is not None else now_ms()
+            row = conn.execute(
+                "select 1 from scheduler_lease where lease_name=? and expires_ms>?",
+                (lease_name, ts),
+            ).fetchone()
+            return row is not None
 
     def assert_lease_in_tx(
         self, conn: sqlite3.Connection, lease_name: str, owner: str, fence_token: int, now: Optional[int] = None
@@ -626,6 +652,85 @@ class MoloStateStore:
                 (lease_name, fence_token, ts),
             ).fetchone()
         return row is not None
+
+    def require_lease_in_tx(
+        self, conn: sqlite3.Connection, lease_name: str, owner: str, fence_token: int, now: Optional[int] = None
+    ) -> bool:
+        """Strict lease check: rejects missing lease_name/owner or non-positive fence_token."""
+        if not lease_name or not owner or fence_token <= 0:
+            return False
+        ts = now if now is not None else now_ms()
+        row = conn.execute(
+            "select 1 from scheduler_lease where lease_name=? and owner=? and fence_token=? and expires_ms>?",
+            (lease_name, owner, fence_token, ts),
+        ).fetchone()
+        return row is not None
+
+    def _assert_leases_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        auto_fence_token: int = 0,
+        auto_lease_owner: str = "",
+        extra_lease_name: str = "",
+        extra_lease_owner: str = "",
+        extra_fence_token: int = 0,
+        now: Optional[int] = None,
+    ) -> bool:
+        if auto_fence_token > 0 and not self.assert_lease_in_tx(
+            conn, "auto_review", auto_lease_owner, auto_fence_token, now=now
+        ):
+            return False
+        if extra_lease_name:
+            if not self.require_lease_in_tx(
+                conn, extra_lease_name, extra_lease_owner, extra_fence_token, now=now
+            ):
+                return False
+        return True
+
+    def claim_mirror_lock(
+        self,
+        mirror_key: str,
+        owner: str,
+        ttl_ms: int = 360_000,
+        *,
+        skip_if_exists: bool = False,
+        auto_fence_token: int = 0,
+        auto_lease_owner: str = "",
+        now: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Atomically claim per-mirror_key lease (+ optional skip_if_exists check) in a single write_tx."""
+        lease_name = f"self_mirror:{mirror_key}"
+        with self.write_tx() as conn:
+            ts = now if now is not None else now_ms()
+            if auto_fence_token > 0 and not self.assert_lease_in_tx(
+                conn, "auto_review", auto_lease_owner, auto_fence_token, now=ts
+            ):
+                return {"status": "lease_fenced", "reason": "auto_lease_fenced"}
+            row = conn.execute(
+                "select owner, fence_token, expires_ms from scheduler_lease where lease_name=?",
+                (lease_name,),
+            ).fetchone()
+            if row is not None and row["owner"] != owner and int(row["expires_ms"]) > ts:
+                return {"status": "in_progress", "reason": "mirror_already_running"}
+            if skip_if_exists:
+                ex = conn.execute(
+                    "select status from self_mirrors where mirror_key=?", (mirror_key,)
+                ).fetchone()
+                if ex and str(ex["status"] or "") == "done":
+                    return {"status": "already_exists", "reason": "monthly_mirror_already_exists"}
+            new_fence = (int(row["fence_token"]) + 1) if row is not None else 1
+            conn.execute(
+                "insert or replace into scheduler_lease(lease_name, owner, fence_token, expires_ms, updated_ms) "
+                "values(?,?,?,?,?)",
+                (lease_name, owner, new_fence, ts + ttl_ms, ts),
+            )
+            return {
+                "status": "claimed",
+                "lease_name": lease_name,
+                "owner": owner,
+                "fence_token": new_fence,
+            }
 
     # ---------- Provider Health & Quota Ledger ----------
 
@@ -653,18 +758,31 @@ class MoloStateStore:
         *,
         retry_after_ts: Optional[float] = None,
         consecutive_rate_limits: Optional[int] = None,
+        increment_rate_limit: bool = False,
         auth_broken: Optional[int] = None,
         last_error: Optional[str] = None,
         reset_on_success: bool = False,
+        reset_if_updated_before_ms: Optional[int] = None,
         fence_token: int = 0,
         lease_owner: str = "",
+        extra_lease_name: str = "",
+        extra_lease_owner: str = "",
+        extra_fence_token: int = 0,
     ) -> bool:
-        ts = now_ms()
         with self.write_tx() as conn:
-            if fence_token > 0 and not self.assert_lease_in_tx(conn, "auto_review", lease_owner, fence_token, now=ts):
+            ts = now_ms()
+            if not self._assert_leases_in_tx(
+                conn,
+                auto_fence_token=fence_token,
+                auto_lease_owner=lease_owner,
+                extra_lease_name=extra_lease_name,
+                extra_lease_owner=extra_lease_owner,
+                extra_fence_token=extra_fence_token,
+                now=ts,
+            ):
                 return False
             cur = conn.execute(
-                "select retry_after_ts, consecutive_rate_limits, auth_broken, last_error "
+                "select retry_after_ts, consecutive_rate_limits, auth_broken, last_error, updated_ms "
                 "from provider_health where provider=?",
                 (provider,),
             ).fetchone()
@@ -672,13 +790,22 @@ class MoloStateStore:
             crl = int(cur["consecutive_rate_limits"]) if cur else 0
             ab = int(cur["auth_broken"]) if cur else 0
             le = cur["last_error"] if cur else None
+            cur_upd = int(cur["updated_ms"] or 0) if cur else 0
             if reset_on_success:
+                # Version guard: never wipe newer rate-limit/auth failures recorded by a concurrent task!
+                if reset_if_updated_before_ms is not None and cur_upd > int(reset_if_updated_before_ms):
+                    return True
                 ra, crl, ab, le = 0.0, 0, 0, None
             else:
+                if increment_rate_limit:
+                    crl += 1
+                    if retry_after_ts is None:
+                        backoff = min(7200.0, (300.0 * (2 ** min(crl - 1, 4))) + random.uniform(15.0, 90.0))
+                        retry_after_ts = (ts / 1000.0) + backoff
+                elif consecutive_rate_limits is not None:
+                    crl = int(consecutive_rate_limits)
                 if retry_after_ts is not None:
                     ra = max(ra, float(retry_after_ts))
-                if consecutive_rate_limits is not None:
-                    crl = int(consecutive_rate_limits)
                 if auth_broken is not None:
                     ab = int(auth_broken)
                     if not ab:
@@ -722,13 +849,25 @@ class MoloStateStore:
         daily_logical_limit: int,
         fence_token: int = 0,
         lease_owner: str = "",
+        extra_lease_name: str = "",
+        extra_lease_owner: str = "",
+        extra_fence_token: int = 0,
+        stale_after_ms: int = 0,
         now_ts: Optional[float] = None,
     ) -> dict[str, Any]:
-        ts_sec = now_ts if now_ts is not None else time.time()
-        ts = int(ts_sec * 1000)
         with self.write_tx() as conn:
-            if fence_token > 0 and not self.assert_lease_in_tx(conn, "auto_review", lease_owner, fence_token, now=ts):
-                return {"status": "lease_fenced"}
+            ts_sec = now_ts if now_ts is not None else time.time()
+            ts = int(ts_sec * 1000)
+            if not self._assert_leases_in_tx(
+                conn,
+                auto_fence_token=fence_token,
+                auto_lease_owner=lease_owner,
+                extra_lease_name=extra_lease_name,
+                extra_lease_owner=extra_lease_owner,
+                extra_fence_token=extra_fence_token,
+                now=ts,
+            ):
+                return {"status": "lease_fenced", "reason": "lease_fenced"}
             ph = conn.execute(
                 "select retry_after_ts, auth_broken from provider_health where provider=?",
                 (provider,),
@@ -756,20 +895,33 @@ class MoloStateStore:
             )
             conn.execute(
                 "insert into logical_stage_reservations("
-                "res_id, provider, quota_day_key, date, stage, fence_token, state, created_ms, updated_ms"
-                ") values(?,?,?,?,?,?,'active',?,?)",
-                (res_id, provider, quota_day_key, date_str, stage, fence_token, ts, ts),
+                "res_id, provider, quota_day_key, date, stage, fence_token, "
+                "lease_name, lease_owner, lease_fence_token, stale_after_ms, state, created_ms, updated_ms"
+                ") values(?,?,?,?,?,?,?,?,?,?,'active',?,?)",
+                (
+                    res_id, provider, quota_day_key, date_str, stage, fence_token,
+                    extra_lease_name, extra_lease_owner, int(extra_fence_token or 0), int(stale_after_ms or 0),
+                    ts, ts,
+                ),
             )
             return {"status": "reserved", "res_id": res_id}
 
     def settle_logical_stage_by_id(
-        self, res_id: str, *, succeeded: bool, fence_token: int = 0, lease_owner: str = ""
+        self,
+        res_id: str,
+        *,
+        succeeded: bool,
+        fence_token: int = 0,
+        lease_owner: str = "",
+        extra_lease_name: str = "",
+        extra_lease_owner: str = "",
+        extra_fence_token: int = 0,
     ) -> bool:
         """Idempotent & lease-fenced settlement of a logical stage reservation (P0-08)."""
         if not res_id:
             return False
-        ts = now_ms()
         with self.write_tx() as conn:
+            ts = now_ms()
             row = conn.execute(
                 "select provider, quota_day_key, fence_token, state from logical_stage_reservations where res_id=?",
                 (res_id,),
@@ -777,9 +929,15 @@ class MoloStateStore:
             if not row or row["state"] != "active":
                 return False
             eff_fence = fence_token if fence_token > 0 else int(row["fence_token"] or 0)
-            lease_ok = True
-            if eff_fence > 0:
-                lease_ok = self.assert_lease_in_tx(conn, "auto_review", lease_owner, eff_fence, now=ts)
+            lease_ok = self._assert_leases_in_tx(
+                conn,
+                auto_fence_token=eff_fence,
+                auto_lease_owner=lease_owner,
+                extra_lease_name=extra_lease_name,
+                extra_lease_owner=extra_lease_owner,
+                extra_fence_token=extra_fence_token,
+                now=ts,
+            )
             if not lease_ok:
                 # Fenced actor: release logical_reserved safely without crediting logical_used, and reject!
                 cur = conn.execute(
@@ -809,24 +967,40 @@ class MoloStateStore:
 
     def recover_stale_attempts(self, timeout_ms: int = 270_000, now: Optional[int] = None) -> list[dict[str, Any]]:
         """Crash recovery for model_job_attempts, model_jobs, AND logical_stage_reservations (P1-02, P0-07)."""
-        ts = now if now is not None else now_ms()
         recovered: list[dict[str, Any]] = []
         with self.write_tx() as conn:
+            ts = now if now is not None else now_ms()
             # 1. Recover physical attempts & corresponding model_jobs
             rows = conn.execute(
                 "select * from model_job_attempts where state in ('reserved', 'spawning', 'running')"
             ).fetchall()
             for r in rows:
                 state = r["state"]
-                age = ts - int(r["updated_ms"] or r["started_ms"] or 0)
+                started = int(r["started_ms"] or 0)
+                age = ts - int(r["updated_ms"] or started)
+                stale_after = int(r["stale_after_ms"] or 0) if "stale_after_ms" in r.keys() else 0
+                eff_timeout_ms = max(timeout_ms, stale_after - started) if (stale_after > 0 and started > 0) else timeout_ms
+                bound_lease = str(r["lease_name"] or "") if "lease_name" in r.keys() else ""
+                bound_owner = str(r["lease_owner"] or "") if "lease_owner" in r.keys() else ""
+                bound_fence = int(r["lease_fence_token"] or 0) if "lease_fence_token" in r.keys() else 0
                 pid = r["pid"]
                 stale = False
-                if state == "reserved":
+                if bound_lease:
+                    # Lease-bound attempt (e.g. self_mirror): while the exact lease generation is active,
+                    # do NOT falsely reap just because the child CLI pid exited before save_attempt_raw_result!
+                    lease_alive = self.require_lease_in_tx(conn, bound_lease, bound_owner, bound_fence, now=ts)
+                    if not lease_alive:
+                        stale = True
+                    elif stale_after > 0:
+                        stale = ts > stale_after
+                    else:
+                        stale = age > eff_timeout_ms
+                elif state == "reserved":
                     stale = age > 60_000
                 elif state == "spawning":
-                    stale = age > timeout_ms
+                    stale = age > eff_timeout_ms
                 elif state == "running":
-                    stale = (pid is not None and not _pid_alive(int(pid))) or age > timeout_ms
+                    stale = (pid is not None and not _pid_alive(int(pid))) or age > eff_timeout_ms
                 if not stale:
                     continue
 
@@ -909,12 +1083,27 @@ class MoloStateStore:
             for lr in lrows:
                 lf = int(lr["fence_token"] or 0)
                 age = ts - int(lr["updated_ms"] or lr["created_ms"] or 0)
+                bound_l_lease = str(lr["lease_name"] or "") if "lease_name" in lr.keys() else ""
+                bound_l_owner = str(lr["lease_owner"] or "") if "lease_owner" in lr.keys() else ""
+                bound_l_fence = int(lr["lease_fence_token"] or 0) if "lease_fence_token" in lr.keys() else 0
+                l_stale_after = int(lr["stale_after_ms"] or 0) if "stale_after_ms" in lr.keys() else 0
                 orphaned = False
                 if lf > 0:
                     if lf < cur_fence or (lf == cur_fence and cur_exp <= ts):
                         orphaned = True
-                if age > timeout_ms * 2:
-                    orphaned = True
+                if not orphaned and bound_l_lease:
+                    lease_alive = self.require_lease_in_tx(conn, bound_l_lease, bound_l_owner, bound_l_fence, now=ts)
+                    if not lease_alive:
+                        orphaned = True
+                    elif l_stale_after > 0:
+                        orphaned = ts > l_stale_after
+                    else:
+                        orphaned = age > timeout_ms * 2
+                elif not orphaned:
+                    if l_stale_after > 0:
+                        orphaned = ts > l_stale_after
+                    elif age > timeout_ms * 2:
+                        orphaned = True
                 if not orphaned:
                     continue
                 conn.execute(
@@ -947,14 +1136,26 @@ class MoloStateStore:
         is_logical_start: bool,
         fence_token: int = 0,
         lease_owner: str = "",
+        extra_lease_name: str = "",
+        extra_lease_owner: str = "",
+        extra_fence_token: int = 0,
+        stale_after_ms: int = 0,
         now_ts: Optional[float] = None,
         count_quota: bool = True,
     ) -> dict[str, Any]:
         """Atomic check-BEFORE-reserve for physical (& optional inline logical) quotas with strict fencing (P0-08)."""
-        ts_sec = now_ts if now_ts is not None else time.time()
-        ts = int(ts_sec * 1000)
         with self.write_tx() as conn:
-            if fence_token > 0 and not self.assert_lease_in_tx(conn, "auto_review", lease_owner, fence_token, now=ts):
+            ts_sec = now_ts if now_ts is not None else time.time()
+            ts = int(ts_sec * 1000)
+            if not self._assert_leases_in_tx(
+                conn,
+                auto_fence_token=fence_token,
+                auto_lease_owner=lease_owner,
+                extra_lease_name=extra_lease_name,
+                extra_lease_owner=extra_lease_owner,
+                extra_fence_token=extra_fence_token,
+                now=ts,
+            ):
                 return {"status": "lease_fenced", "reason": "lease_fenced"}
 
             existing = conn.execute("select * from model_jobs where job_key=?", (job_key,)).fetchone()
@@ -1015,17 +1216,108 @@ class MoloStateStore:
             conn.execute(
                 "insert into model_job_attempts("
                 "attempt_id, job_key, attempt_no, provider, quota_day_key, is_logical_start, fence_token, "
+                "lease_name, lease_owner, lease_fence_token, stale_after_ms, "
                 "state, pid, quota_charged, logical_settled, started_ms, updated_ms"
-                ") values(?,?,?,?,?,?,?,'reserved',null,0,0,?,?)",
-                (attempt_id, job_key, attempt_no, provider, quota_day_key, 1 if is_logical_start else 0, fence_token, ts, ts),
+                ") values(?,?,?,?,?,?,?,?,?,?,?,'reserved',null,0,0,?,?)",
+                (
+                    attempt_id, job_key, attempt_no, provider, quota_day_key,
+                    1 if is_logical_start else 0, fence_token,
+                    extra_lease_name, extra_lease_owner, int(extra_fence_token or 0), int(stale_after_ms or 0),
+                    ts, ts,
+                ),
             )
             return {"status": "reserved", "attempt_id": attempt_id, "attempt_no": attempt_no}
 
-    def mark_attempt_spawning(self, attempt_id: str, job_key: str, *, fence_token: int = 0, lease_owner: str = "") -> bool:
-        ts = now_ms()
+    def mark_attempt_spawning(
+        self,
+        attempt_id: str,
+        job_key: str,
+        *,
+        count_quota: bool = True,
+        fence_token: int = 0,
+        lease_owner: str = "",
+        extra_lease_name: str = "",
+        extra_lease_owner: str = "",
+        extra_fence_token: int = 0,
+        verify_in_tx: Optional[Callable[[sqlite3.Connection], Optional[tuple[str, str]]]] = None,
+        result_meta: Optional[dict[str, Any]] = None,
+    ) -> bool:
         with self.write_tx() as conn:
-            if fence_token > 0 and not self.assert_lease_in_tx(conn, "auto_review", lease_owner, fence_token, now=ts):
+            ts = now_ms()
+            row = conn.execute(
+                "select provider, quota_day_key, quota_charged, is_logical_start, logical_settled, state, "
+                "fence_token, lease_name, lease_owner, lease_fence_token "
+                "from model_job_attempts where attempt_id=? and fence_token=?",
+                (attempt_id, fence_token),
+            ).fetchone()
+            if not row or row["state"] != "reserved":
                 return False
+            eff_fence = fence_token if fence_token > 0 else int(row["fence_token"] or 0)
+            eff_extra_name = extra_lease_name or str(row["lease_name"] or "")
+            eff_extra_owner = extra_lease_owner or str(row["lease_owner"] or "")
+            eff_extra_fence = extra_fence_token if extra_fence_token > 0 else int(row["lease_fence_token"] or 0)
+            if not self._assert_leases_in_tx(
+                conn,
+                auto_fence_token=eff_fence,
+                auto_lease_owner=lease_owner,
+                extra_lease_name=eff_extra_name,
+                extra_lease_owner=eff_extra_owner,
+                extra_fence_token=eff_extra_fence,
+                now=ts,
+            ):
+                if count_quota and int(row["quota_charged"] or 0) == 0:
+                    conn.execute(
+                        "update quota_ledger set reserved=max(0, reserved-1), "
+                        "logical_reserved=max(0, logical_reserved-?), updated_ms=? where provider=? and day_key=?",
+                        (
+                            1 if (int(row["is_logical_start"] or 0) and not int(row["logical_settled"] or 0)) else 0,
+                            ts,
+                            row["provider"],
+                            row["quota_day_key"],
+                        ),
+                    )
+                conn.execute(
+                    "update model_job_attempts set state='fenced_stale', logical_settled=1, "
+                    "finished_ms=?, error_kind='lease_fenced', updated_ms=? where attempt_id=? and state='reserved'",
+                    (ts, ts, attempt_id),
+                )
+                conn.execute(
+                    "update model_jobs set status='aborted_fenced', error_kind='lease_fenced', updated_ms=? "
+                    "where job_key=? and status='reserved'",
+                    (ts, job_key),
+                )
+                if isinstance(result_meta, dict):
+                    result_meta["failure_status"] = "lease_fenced"
+                    result_meta["failure_reason"] = "lease_fenced"
+                return False
+            if verify_in_tx is not None:
+                v_err = verify_in_tx(conn)
+                if v_err is not None:
+                    if count_quota and int(row["quota_charged"] or 0) == 0:
+                        conn.execute(
+                            "update quota_ledger set reserved=max(0, reserved-1), "
+                            "logical_reserved=max(0, logical_reserved-?), updated_ms=? where provider=? and day_key=?",
+                            (
+                                1 if (int(row["is_logical_start"] or 0) and not int(row["logical_settled"] or 0)) else 0,
+                                ts,
+                                row["provider"],
+                                row["quota_day_key"],
+                            ),
+                        )
+                    conn.execute(
+                        "update model_job_attempts set state='aborted_before_spawn', logical_settled=1, "
+                        "finished_ms=?, error_kind=?, error_msg=?, updated_ms=? where attempt_id=? and state='reserved'",
+                        (ts, str(v_err[1])[:80], str(v_err[1])[:80], ts, attempt_id),
+                    )
+                    conn.execute(
+                        "update model_jobs set status='aborted_before_spawn', error_kind=?, error_msg=?, updated_ms=? "
+                        "where job_key=? and status='reserved'",
+                        (str(v_err[1])[:80], str(v_err[1])[:80], ts, job_key),
+                    )
+                    if isinstance(result_meta, dict):
+                        result_meta["failure_status"] = v_err[0]
+                        result_meta["failure_reason"] = v_err[1]
+                    return False
             cur = conn.execute(
                 "update model_job_attempts set state='spawning', updated_ms=? "
                 "where attempt_id=? and state='reserved' and fence_token=?",
@@ -1045,19 +1337,34 @@ class MoloStateStore:
         count_quota: bool = True,
         fence_token: int = 0,
         lease_owner: str = "",
+        extra_lease_name: str = "",
+        extra_lease_owner: str = "",
+        extra_fence_token: int = 0,
     ) -> bool:
-        """P0-08: Verify active scheduler_lease before transitioning attempt to running!"""
-        ts = now_ms()
+        """P0-08: Verify active scheduler_lease (and optional extra lease) before transitioning attempt to running!"""
         with self.write_tx() as conn:
+            ts = now_ms()
             row = conn.execute(
-                "select provider, quota_day_key, quota_charged, is_logical_start, logical_settled, state, fence_token "
+                "select provider, quota_day_key, quota_charged, is_logical_start, logical_settled, state, "
+                "fence_token, lease_name, lease_owner, lease_fence_token "
                 "from model_job_attempts where attempt_id=? and fence_token=?",
                 (attempt_id, fence_token),
             ).fetchone()
             if not row or row["state"] not in ("reserved", "spawning"):
                 return False
             eff_fence = fence_token if fence_token > 0 else int(row["fence_token"] or 0)
-            if eff_fence > 0 and not self.assert_lease_in_tx(conn, "auto_review", lease_owner, eff_fence, now=ts):
+            eff_extra_name = extra_lease_name or str(row["lease_name"] or "")
+            eff_extra_owner = extra_lease_owner or str(row["lease_owner"] or "")
+            eff_extra_fence = extra_fence_token if extra_fence_token > 0 else int(row["lease_fence_token"] or 0)
+            if not self._assert_leases_in_tx(
+                conn,
+                auto_fence_token=eff_fence,
+                auto_lease_owner=lease_owner,
+                extra_lease_name=eff_extra_name,
+                extra_lease_owner=eff_extra_owner,
+                extra_fence_token=eff_extra_fence,
+                now=ts,
+            ):
                 # Fenced actor: account for physical spawn if pid > 0, release reservation, never mark job running!
                 if count_quota and int(row["quota_charged"] or 0) == 0:
                     conn.execute(
@@ -1114,14 +1421,18 @@ class MoloStateStore:
         settle_logical_success: bool = False,
         fence_token: int = 0,
         lease_owner: str = "",
+        extra_lease_name: str = "",
+        extra_lease_owner: str = "",
+        extra_fence_token: int = 0,
         cli_session_id: Optional[str] = None,
     ) -> bool:
-        """P0-08: Verify active scheduler_lease; fenced actors archive audit-only and NEVER pollute model_jobs cache!"""
-        ts = now_ms()
+        """P0-08: Verify active leases; fenced actors archive audit-only and NEVER pollute model_jobs cache!"""
         parsed_str = json.dumps(parsed_json, ensure_ascii=False) if parsed_json is not None else None
         with self.write_tx() as conn:
+            ts = now_ms()
             row = conn.execute(
-                "select provider, quota_day_key, quota_charged, is_logical_start, logical_settled, state, fence_token "
+                "select provider, quota_day_key, quota_charged, is_logical_start, logical_settled, state, "
+                "fence_token, lease_name, lease_owner, lease_fence_token "
                 "from model_job_attempts where attempt_id=? and fence_token=?",
                 (attempt_id, fence_token),
             ).fetchone()
@@ -1129,8 +1440,19 @@ class MoloStateStore:
                 return False
 
             eff_fence = fence_token if fence_token > 0 else int(row["fence_token"] or 0)
-            if eff_fence > 0 and not self.assert_lease_in_tx(conn, "auto_review", lease_owner, eff_fence, now=ts):
-                # Fenced actor: account physical quota if uncharged, archive raw output on attempt ONLY, NEVER touch model_jobs cache!
+            eff_extra_name = extra_lease_name or str(row["lease_name"] or "")
+            eff_extra_owner = extra_lease_owner or str(row["lease_owner"] or "")
+            eff_extra_fence = extra_fence_token if extra_fence_token > 0 else int(row["lease_fence_token"] or 0)
+            if not self._assert_leases_in_tx(
+                conn,
+                auto_fence_token=eff_fence,
+                auto_lease_owner=lease_owner,
+                extra_lease_name=eff_extra_name,
+                extra_lease_owner=eff_extra_owner,
+                extra_fence_token=eff_extra_fence,
+                now=ts,
+            ):
+                # Fenced actor: account physical quota if uncharged, archive audit ONLY, NEVER touch model_jobs cache!
                 if count_quota:
                     prov, dkey = row["provider"], row["quota_day_key"]
                     charged = int(row["quota_charged"] or 0)
@@ -1967,30 +2289,54 @@ class MoloStateStore:
         expected_window: Optional[tuple[str, str]] = None,
         fence_token: int = 0,
         lease_owner: str = "",
+        extra_lease_name: str = "",
+        extra_lease_owner: str = "",
+        extra_fence_token: int = 0,
         skip_if_exists: bool = False,
         outbox_rel_path: str = "",
+        verify_in_tx: Optional[Callable[[sqlite3.Connection], Optional[tuple[str, str]]]] = None,
+        result_meta: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[dict[str, Any]], Optional[int]]:
-        """原子写入人物志（支持第二视角 CAS 防跨期污染、自动调度租约 fencing 及同事务出箱登记）。"""
-        ts = now_ms()
+        """原子写入人物志（支持第二视角 CAS 防跨期污染、双租约 fencing、事务内隐私复核及同事务出箱登记）。"""
         m_json = json.dumps(metrics or {}, ensure_ascii=False)
         p_json = json.dumps(portrait, ensure_ascii=False) if portrait is not None else None
         outbox_rev: Optional[int] = None
+
+        def _fail(st: str, rsn: str) -> tuple[None, None]:
+            if isinstance(result_meta, dict):
+                result_meta["failure_status"] = st
+                result_meta["failure_reason"] = rsn
+            return None, None
+
         with self.write_tx() as conn:
-            if fence_token > 0 and not self.assert_lease_in_tx(conn, "auto_review", lease_owner, fence_token, now=ts):
-                return None, None
+            ts = now_ms()
+            if not self._assert_leases_in_tx(
+                conn,
+                auto_fence_token=fence_token,
+                auto_lease_owner=lease_owner,
+                extra_lease_name=extra_lease_name,
+                extra_lease_owner=extra_lease_owner,
+                extra_fence_token=extra_fence_token,
+                now=ts,
+            ):
+                return _fail("lease_fenced", "lease_fenced")
+            if verify_in_tx is not None:
+                v_err = verify_in_tx(conn)
+                if v_err is not None:
+                    return _fail(v_err[0], v_err[1])
             if as_alt:
                 existing = conn.execute(
                     "select mirror_key, provider, start_date, end_date, updated_ms from self_mirrors where mirror_key=?",
                     (mirror_key,),
                 ).fetchone()
                 if not existing:
-                    return None, None
+                    return _fail("conflict_or_fenced", "base_mirror_missing")
                 if expected_updated_ms is not None and int(existing["updated_ms"] or 0) != int(expected_updated_ms):
-                    return None, None
+                    return _fail("conflict_or_fenced", "primary_changed")
                 if expected_provider is not None and str(existing["provider"] or "") != str(expected_provider):
-                    return None, None
+                    return _fail("conflict_or_fenced", "primary_provider_changed")
                 if expected_window is not None and (str(existing["start_date"]), str(existing["end_date"])) != expected_window:
-                    return None, None
+                    return _fail("conflict_or_fenced", "primary_window_changed")
                 conn.execute(
                     "update self_mirrors set alt_provider=?, alt_model=?, alt_portrait_json=?, updated_ms=? "
                     "where mirror_key=?",
@@ -2004,7 +2350,7 @@ class MoloStateStore:
                     "select status from self_mirrors where mirror_key=?", (mirror_key,)
                 ).fetchone()
                 if ex and str(ex["status"] or "") == "done":
-                    return None, None
+                    return _fail("already_exists", "monthly_mirror_already_exists")
 
             conn.execute(
                 """

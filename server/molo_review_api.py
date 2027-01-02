@@ -791,6 +791,50 @@ def _format_rerun_error(parsed: Any, stderr: str, stdout: str, returncode: int) 
     return (lines[-1] if lines else f"exit_{returncode}")[:240]
 
 
+_MIRROR_SAFE_ERROR_STATUSES = frozenset({
+    "in_progress",
+    "already_exists",
+    "deferred_quota",
+    "provider_rate_limited",
+    "provider_cooldown",
+    "insufficient_data",
+    "month_not_finished",
+    "base_mirror_missing",
+    "same_provider",
+    "gemini_disabled",
+    "conflict_or_fenced",
+    "lease_fenced",
+    "superseded_privacy_changed",
+    "privacy_changed",
+    "privacy_check_failed",
+    "parse_failed",
+    "blocked",
+    "unknown_outcome",
+    "failed_retryable",
+    "failed_permanent",
+})
+
+
+def _sanitize_mirror_reason_code(raw: Any) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    if "/" in txt or "\\" in txt or " " in txt:
+        txt = txt.split(":", 1)[0].strip()
+    return txt[:80] if re.fullmatch(r"[A-Za-z0-9_.:-]+", txt) else "mirror_error"
+
+
+def _format_mirror_job_error(parsed: Any) -> str:
+    if isinstance(parsed, dict):
+        st = str(parsed.get("status") or "").strip()
+        rsn = _sanitize_mirror_reason_code(parsed.get("reason"))
+        if st == "deferred_quota" and rsn in ("provider_rate_limited", "provider_cooldown"):
+            return rsn
+        if st in _MIRROR_SAFE_ERROR_STATUSES:
+            return st
+    return "self_mirror_failed"
+
+
 def _spawn_engine_job(
     kind: str, label: str, args: list[str], meta: dict[str, Any], dedup_key: Optional[str] = None
 ) -> tuple[int, dict[str, Any]]:
@@ -846,7 +890,11 @@ def _spawn_engine_job(
                     parsed = json.loads(p.stdout)
                 except ValueError:
                     parsed = {"raw": p.stdout.strip()[-500:]}
-            err = None if ok else _format_rerun_error(parsed, p.stderr, p.stdout, p.returncode)
+            err = None if ok else (
+                _format_mirror_job_error(parsed)
+                if kind == "self_mirror"
+                else _format_rerun_error(parsed, p.stderr, p.stdout, p.returncode)
+            )
         except subprocess.TimeoutExpired:
             ok, parsed, err = False, None, "补跑超时（超过 10 分钟），请稍后重试"
         except Exception as exc:  # noqa: BLE001
@@ -894,9 +942,12 @@ async def handle_list_jobs(req: web.Request) -> web.Response:
             # P1-05 FIX: /jobs 仅返回任务状态与精简元数据，剔除人物志等敏感正文/路径
             if item.get("kind") == "self_mirror" and isinstance(item.get("result"), dict):
                 r0 = item["result"]
-                item["result"] = {
-                    k: r0.get(k) for k in ("ok", "mirror_key", "kind", "alt_view", "status", "reason") if k in r0
+                clean_res = {
+                    k: r0.get(k) for k in ("ok", "mirror_key", "kind", "alt_view", "status") if k in r0
                 }
+                if "reason" in r0 and r0.get("reason"):
+                    clean_res["reason"] = _sanitize_mirror_reason_code(r0.get("reason"))
+                item["result"] = clean_res
             jobs.append(item)
     return web.json_response({"ok": True, "jobs": jobs}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
@@ -1310,10 +1361,21 @@ def _sync_validate_mirror_request(
         min_days = molo_mirror.MIN_SNAPSHOT_DAYS
         check_s, check_e = str(rd["snapshot_start_date"]), str(rd["snapshot_end_date"])
 
-    # P2-05 + P1-04 FIX: 第二视角先加载原记录并校验其保存的时间窗，且绝不静默切到被禁用的模型
+    lease_active = store.is_lease_active(f"self_mirror:{mirror_key}")
+    # P2-05 + P1-04 FIX: 第二视角先加载原记录并校验其保存的时间窗，且绝不静默切到被禁用的模型；
+    # 若该 mirror_key 正在首次生成主视角（lease_active 或同 key 内存任务在途），返回 409 而非误报 base_mirror_missing
     if alt_view:
         base = store.get_self_mirror(mirror_key)
         if not base or not base.get("portrait"):
+            with _JOBS_LOCK:
+                job_busy = any(
+                    j.get("status") == "running"
+                    and j.get("kind") == "self_mirror"
+                    and j.get("mirror_key") == mirror_key
+                    for j in _JOBS.values()
+                )
+            if lease_active or job_busy:
+                return 409, {"error": "mirror_already_running"}
             return 400, {"error": "base_mirror_missing"}
         if provider == base.get("provider"):
             provider = "gemini" if base.get("provider") == "codex" else "codex"
@@ -1332,7 +1394,12 @@ def _sync_validate_mirror_request(
     if act < min_days:
         return 400, {"error": "insufficient_data", "active_days": act, "min_days": min_days}
 
-    return 200, {"mirror_key": mirror_key, "month_key": mk, "provider": provider}
+    return 200, {
+        "mirror_key": mirror_key,
+        "month_key": mk,
+        "provider": provider,
+        "lease_active": lease_active,
+    }
 
 
 async def handle_list_mirrors(req: web.Request) -> web.Response:
@@ -1376,7 +1443,29 @@ async def handle_generate_mirror(req: web.Request) -> web.Response:
     if alt_view:
         cli_args.append("--mirror-alt")
     label = f"{'换视角 · ' if alt_view else ''}{mirror_key} ({eff_prov})"
-    dedup = f"self_mirror:{mirror_key}:{'alt:' + eff_prov if alt_view else 'primary'}"
+    dedup = f"self_mirror:{mirror_key}:{'alt' if alt_view else 'primary'}:{eff_prov}"
+    with _JOBS_LOCK:
+        for j in _JOBS.values():
+            if j.get("status") != "running":
+                continue
+            if j.get("dedup") == dedup:
+                return web.json_response(
+                    {"ok": True, "already_running": True, "job": dict(j)},
+                    status=202,
+                    dumps=lambda x: json.dumps(x, ensure_ascii=False),
+                )
+            if j.get("kind") == "self_mirror" and j.get("mirror_key") == mirror_key:
+                return web.json_response(
+                    {"error": "mirror_already_running"},
+                    status=409,
+                    dumps=lambda x: json.dumps(x, ensure_ascii=False),
+                )
+    if v_body.get("lease_active"):
+        return web.json_response(
+            {"error": "mirror_already_running"},
+            status=409,
+            dumps=lambda x: json.dumps(x, ensure_ascii=False),
+        )
     # P1-01 FIX: 元数据键使用 mirror_kind，避免覆盖 job.kind == 'self_mirror'
     status, body = _spawn_engine_job(
         "self_mirror",

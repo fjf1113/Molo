@@ -282,6 +282,12 @@ final class MoloMirrorVM: ObservableObject {
         case "base_mirror_missing": return "请先生成主视角人物志，再切换第二视角"
         case "gemini_disabled": return "家里 Mac 未启用 Gemini 第二视角，请先在服务端开启后再试"
         case "quota_exhausted", "deferred_quota": return "今日模型配额已用完，明天再生成人物志"
+        case "provider_rate_limited", "provider_cooldown": return "模型当前触发临时限流，请稍等几分钟后再试"
+        case "mirror_already_running", "in_progress": return "人物志正在生成中，请稍后刷新查看"
+        case "already_exists": return "该月人物志已生成，请刷新查看"
+        case "lease_fenced": return "本次生成任务已失效，请稍后重试"
+        case "blocked": return "模型订阅登录态异常，请先在家里 Mac 恢复登录"
+        case "parse_failed", "unknown_outcome", "self_mirror_failed": return "人物志生成未完成，请稍后重试"
         case "alt_view_stale", "conflict_or_fenced": return "主视角人物志已更新，请重新点击「换个视角读我」"
         case "privacy_changed", "superseded_privacy_changed": return "期间隐私或排除标记发生了变更，请重试生成"
         default: return raw

@@ -25,6 +25,7 @@ import json
 import os
 import sys
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -375,8 +376,8 @@ def evaluate_and_run(
     eff_state_dir = (state_dir / "dry_run") if dry_run else state_dir
     store = MoloStateStore(eff_state_dir)
 
-    # P0-08 FIX: Lease timestamps ALWAYS use real wall-clock now_ms()!
-    lease_owner = f"pid-{os.getpid()}"
+    # P0-08 FIX: Lease timestamps ALWAYS use real wall-clock now_ms(); unique owner prevents same-PID steal!
+    lease_owner = f"pid-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     fence_token = store.acquire_lease("auto_review", lease_owner, ttl_ms=300_000)
     if fence_token is None:
         return {"checked_at": now.isoformat(), "dry_run": dry_run, "skipped": "lease_held", "actions": []}
@@ -863,16 +864,27 @@ def evaluate_and_run(
                     ).fetchone()
                     if fr and (now_ms_val - int(fr["created_ms"] or 0)) < 6 * 3_600_000:
                         cooldown_ok = False
-                c_quotas = (cfg.get("llm") or {}).get("quotas") or {}
-                c_lim_m = max(1, min(10, int(c_quotas.get("codex_daily_logical_limit", 5))))
+                _, _, c_eff_log, c_eff_phys = molo_mirror.resolve_quota_limits(cfg, "codex", auto_mode=True)
                 q_c = store.get_quota_snapshot("codex", today_str)
-                quota_headroom = (q_c["logical_used"] + q_c["logical_reserved"]) < max(0, c_lim_m - 2)
+                ph_c = store.get_provider_health("codex")
+                codex_health_ok = (
+                    not int(ph_c.get("auth_broken") or 0)
+                    and float(ph_c.get("retry_after_ts") or 0) <= now_ts
+                )
+                quota_headroom = (
+                    codex_health_ok
+                    and (q_c["logical_used"] + q_c["logical_reserved"]) < c_eff_log
+                    and (q_c["physical_attempted"] + q_c["reserved"]) < c_eff_phys
+                )
+                mirror_lease_busy = store.is_lease_active(f"self_mirror:monthly:{prev_mk}")
+                mirror_ttl_ms = max(360_000, (molo_mirror._mirror_timeout_sec(cfg, "codex") + 120) * 1000)
                 if (
                     cooldown_ok
                     and quota_headroom
+                    and not mirror_lease_busy
                     and not rd_m.get("has_prev_monthly")
                     and int(rd_m.get("prev_month_active_days") or 0) >= molo_mirror.MIN_MONTHLY_AUTO_DAYS
-                    and store.renew_lease("auto_review", lease_owner, fence_token, ttl_ms=300_000)
+                    and store.renew_lease("auto_review", lease_owner, fence_token, ttl_ms=mirror_ttl_ms)
                 ):
                     wrapped_runner = None
                     if llm_runner_fn is not None:
@@ -902,7 +914,16 @@ def evaluate_and_run(
                             "status": "error",
                             "reason": type(m_call_exc).__name__,
                         }
-                    if not m_res.get("ok") and m_res.get("status") != "deferred_quota":
+                    _non_cooldown_statuses = frozenset({
+                        "deferred_quota",
+                        "in_progress",
+                        "already_exists",
+                        "lease_fenced",
+                        "insufficient_data",
+                        "superseded_privacy_changed",
+                        "blocked",
+                    })
+                    if not m_res.get("ok") and str(m_res.get("status") or "") not in _non_cooldown_statuses:
                         fail_ms_val = int(now_ts * 1000) if now_dt is not None else now_ms()
                         with store.write_tx() as conn:
                             if store.assert_lease_in_tx(conn, "auto_review", lease_owner, fence_token):

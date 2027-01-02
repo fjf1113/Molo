@@ -33,6 +33,7 @@ import subprocess
 import tempfile
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -981,25 +982,110 @@ def _verify_codex_dir_subscription(codex_home: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _run_mirror_cli(
+def resolve_quota_limits(
+    cfg: dict[str, Any], provider: str, *, auto_mode: bool = False
+) -> tuple[int, int, int, int]:
+    """统一解析逻辑与物理配额上限，返回 (logical_lim, physical_lim, eff_logical_lim, eff_physical_lim)。"""
+    quotas = ((cfg.get("llm") or {}).get("quotas") or {})
+    if provider == "codex":
+        log_lim = max(1, min(10, int(quotas.get("codex_daily_logical_limit", 5))))
+        phys_lim = max(log_lim, int(quotas.get("codex_daily_physical_limit", 24)))
+    else:
+        log_lim = max(1, min(10, int(quotas.get("gemini_daily_logical_limit", 5))))
+        phys_lim = max(log_lim, int(quotas.get("gemini_daily_physical_limit", 16)))
+    eff_log = max(0, log_lim - 2) if auto_mode else log_lim
+    eff_phys = max(0, phys_lim - 2) if auto_mode else phys_lim
+    return log_lim, phys_lim, eff_log, eff_phys
+
+
+def _mirror_timeout_sec(cfg: dict[str, Any], provider: str) -> int:
+    llm_cfg = cfg.get("llm") or {}
+    so_cfg = llm_cfg.get("second_opinion") or {}
+    if provider == "codex":
+        return max(30, int(llm_cfg.get("timeout_sec", 240)))
+    return max(30, int(so_cfg.get("timeout_sec", 210)))
+
+
+def _mirror_model_name(cfg: dict[str, Any], provider: str) -> str:
+    llm_cfg = cfg.get("llm") or {}
+    so_cfg = llm_cfg.get("second_opinion") or {}
+    if provider == "codex":
+        return str(llm_cfg.get("codex_model") or "gpt-6.3-astra")
+    return str(so_cfg.get("model") or "gemini-4-neon-high")
+
+
+def _sanitize_mirror_reason(raw: Any) -> str:
+    """脱敏错误码：严禁把本机路径、用户名或模型输出片段写入数据库或返回外部。"""
+    txt = str(raw or "").strip()
+    if not txt:
+        return "mirror_error"
+    if "/" in txt or "\\" in txt or any(ch.isspace() for ch in txt):
+        txt = txt.split(":", 1)[0].strip()
+    if not txt or not re.fullmatch(r"[A-Za-z0-9_.:-]+", txt):
+        return "mirror_error"
+    return txt[:80]
+
+
+def _probe_mirror_subscription_auth(provider: str, cfg: dict[str, Any], env: dict[str, str]) -> tuple[bool, str]:
+    """核验订阅 CLI 鉴权（只返回脱敏状态码，绝不暴露本机路径或输出正文）。"""
+    llm_cfg = cfg.get("llm") or {}
+    so_cfg = llm_cfg.get("second_opinion") or {}
+    if provider == "codex":
+        codex_bin = os.path.expanduser(
+            str((llm_cfg.get("codex_cmd") or ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"])[0])
+        )
+        exe = Path(codex_bin)
+        if not exe.is_absolute() or not exe.exists() or not os.access(exe, os.X_OK):
+            return False, "codex_binary_invalid"
+        ok_c, msg_c = _verify_codex_dir_subscription(Path(env["CODEX_HOME"]))
+        return ok_c, ("ok" if ok_c else _sanitize_mirror_reason(msg_c))
+    agy_bin = os.path.expanduser(str((so_cfg.get("agy_cmd") or ["~/.local/antigravity-cli/bin/agy"])[0]))
+    def _probe(pcmd: list[str], _env: dict[str, str]) -> tuple[int, str, str]:
+        p = subprocess.run(pcmd, text=True, capture_output=True, timeout=20, env=env)
+        return p.returncode, p.stdout, p.stderr
+    ok_g, msg_g = molo_llm.verify_subscription_auth("gemini", [agy_bin], cfg, probe_fn=_probe)
+    return ok_g, ("ok" if ok_g else _sanitize_mirror_reason(msg_g))
+
+
+def _classify_mirror_cli_failure(
+    rc: int, stdout_txt: str, stderr_txt: str, stream_err: str = ""
+) -> tuple[str, str, Optional[float]]:
+    """对 CLI 失败进行脱敏分类，绝不把原始 stdout/stderr/stream_err 写入状态库或返回给外部。"""
+    combined_err = "\n".join(x for x in (stderr_txt or "", stream_err or "") if x)
+    err_kind, retry_ts = molo_llm.classify_cli_error(rc if rc != 0 else 1, combined_err, stdout_txt or "")
+    if err_kind == "provider_rate_limited":
+        return "deferred_quota", "provider_rate_limited", retry_ts
+    if err_kind == "auth_expired":
+        return "blocked", "auth_expired", None
+    if err_kind == "model_unavailable":
+        return "failed_permanent", "model_unavailable", None
+    safe_code = f"cli_rc_{rc}" if rc != 0 else "empty_or_invalid_stream"
+    return "failed_retryable", safe_code, None
+
+
+def _run_mirror_cli_managed(
     provider: str,
     prompt: str,
     cfg: dict[str, Any],
     *,
     extra_denied_paths: Optional[list[Path]] = None,
     runner_fn: Optional[Callable[[str, list[str], str, int, dict[str, str]], tuple[int, str, str]]] = None,
-) -> tuple[bool, str, str, str]:
-    """调用本地订阅 CLI（零付费 API 回退；双模型均强制 sandbox-exec + 最小环境白名单 + stdin + 进程组超时清理）。"""
+    on_before_spawn: Optional[Callable[[], bool]] = None,
+    on_spawned: Optional[Callable[[int], bool]] = None,
+) -> dict[str, Any]:
+    """结构化执行人物志本地订阅 CLI，严格区分启动前/启动后失败并配合 attempt 状态机。"""
     llm_cfg = cfg.get("llm") or {}
+    model = _mirror_model_name(cfg, provider)
     if llm_cfg.get("allow_paid_api_fallback", False):
-        return False, "", "", "allow_paid_api_fallback_forbidden"
+        return {"ok": False, "spawned": False, "status": "blocked", "reason": "allow_paid_api_fallback_forbidden", "model": model, "rc": -1}
     so_cfg = llm_cfg.get("second_opinion") or {}
     if provider == "gemini" and not bool(so_cfg.get("enabled", True)):
-        return False, "", "", "gemini_disabled"
+        return {"ok": False, "spawned": False, "status": "gemini_disabled", "reason": "gemini_disabled", "model": model, "rc": -1}
     if runner_fn is None and not os.path.exists("/usr/bin/sandbox-exec"):
-        return False, "", "", "sandbox_exec_unavailable"
+        return {"ok": False, "spawned": False, "status": "failed_retryable", "reason": "sandbox_exec_unavailable", "model": model, "rc": -1}
 
     env = _build_clean_mirror_env(provider)
+    timeout_sec = _mirror_timeout_sec(cfg, provider)
     with tempfile.TemporaryDirectory(prefix="molo_mirror_iso_") as raw_root:
         root = os.path.realpath(raw_root)
         cwd = os.path.join(root, "empty")
@@ -1009,16 +1095,19 @@ def _run_mirror_cli(
         _write_mirror_sandbox_profile(sb_file, cwd, provider, cfg=cfg, extra_denied_paths=extra_denied_paths)
 
         if provider == "codex":
-            codex_bin = os.path.expanduser(str((llm_cfg.get("codex_cmd") or ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"])[0]))
-            model = str(llm_cfg.get("codex_model") or "gpt-6.3-astra")
-            timeout_sec = int(llm_cfg.get("timeout_sec", 240))
+            codex_bin = os.path.expanduser(
+                str((llm_cfg.get("codex_cmd") or ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"])[0])
+            )
             if runner_fn is None:
-                exe = Path(codex_bin)
-                if not exe.is_absolute() or not exe.exists() or not os.access(exe, os.X_OK):
-                    return False, "", model, "codex_binary_invalid"
-                ok_a, msg_a = _verify_codex_dir_subscription(Path(env["CODEX_HOME"]))
+                ok_a, msg_a = _probe_mirror_subscription_auth("codex", cfg, env)
                 if not ok_a:
-                    return False, "", model, msg_a
+                    is_auth = msg_a != "codex_binary_invalid"
+                    return {
+                        "ok": False, "spawned": False,
+                        "status": "blocked" if is_auth else "failed_retryable",
+                        "reason": msg_a, "model": model, "rc": -1,
+                        "auth_broken": is_auth,
+                    }
             cmd = [
                 "/usr/bin/sandbox-exec", "-f", sb_file,
                 codex_bin, "exec", "-m", model,
@@ -1040,16 +1129,16 @@ def _run_mirror_cli(
             stdin_payload = prompt
         else:
             agy_bin = os.path.expanduser(str((so_cfg.get("agy_cmd") or ["~/.local/antigravity-cli/bin/agy"])[0]))
-            model = str(so_cfg.get("model") or "gemini-4-neon-high")
-            timeout_sec = int(so_cfg.get("timeout_sec", 210))
-            auth_cmd = [agy_bin]
             if runner_fn is None:
-                def _probe(pcmd: list[str], _env: dict[str, str]) -> tuple[int, str, str]:
-                    p = subprocess.run(pcmd, text=True, capture_output=True, timeout=20, env=env)
-                    return p.returncode, p.stdout, p.stderr
-                ok_a, msg_a = molo_llm.verify_subscription_auth("gemini", auth_cmd, cfg, probe_fn=_probe)
+                ok_a, msg_a = _probe_mirror_subscription_auth("gemini", cfg, env)
                 if not ok_a:
-                    return False, "", model, msg_a
+                    is_auth = not msg_a.startswith("cli_binary_missing")
+                    return {
+                        "ok": False, "spawned": False,
+                        "status": "blocked" if is_auth else "failed_retryable",
+                        "reason": msg_a, "model": model, "rc": -1,
+                        "auth_broken": is_auth,
+                    }
             cmd = [
                 "/usr/bin/sandbox-exec", "-f", sb_file,
                 agy_bin,
@@ -1067,10 +1156,23 @@ def _run_mirror_cli(
                 ensure_ascii=False,
             ) + "\n"
 
-        try:
-            if runner_fn is not None:
-                rc, out, err = runner_fn(provider, cmd, stdin_payload, timeout_sec, env)
-            else:
+        # 紧邻实际启动前在同一写事务内完成双租约 + 隐私复核 + spawning 推进（零中间事务间隙）
+        if on_before_spawn is not None and not on_before_spawn():
+            return {
+                "ok": False, "spawned": False, "fenced": True,
+                "status": "lease_fenced", "reason": "lease_fenced", "model": model, "rc": -1,
+            }
+
+        if runner_fn is not None:
+            if on_spawned is not None and not on_spawned(os.getpid()):
+                return {
+                    "ok": False, "spawned": False, "fenced": True,
+                    "status": "lease_fenced", "reason": "lease_fenced", "model": model, "rc": -1,
+                }
+            rc, out, err = runner_fn(provider, cmd, stdin_payload, timeout_sec, env)
+        else:
+            # 仅围绕 Popen 捕获 OSError，严格区分启动前失败（aborted_before_spawn）与启动后异常
+            try:
                 proc = subprocess.Popen(
                     cmd,
                     stdin=subprocess.PIPE,
@@ -1081,32 +1183,90 @@ def _run_mirror_cli(
                     env=env,
                     start_new_session=True,
                 )
-                pgid: Optional[int] = None
+            except OSError as exc:
+                return {
+                    "ok": False, "spawned": False,
+                    "status": "failed_retryable",
+                    "reason": f"spawn_os_error:{type(exc).__name__}",
+                    "model": model, "rc": -1,
+                }
+            pgid: Optional[int] = None
+            try:
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = None
+            try:
+                spawn_ok = True if on_spawned is None else bool(on_spawned(proc.pid))
+            except Exception:
+                _kill_proc_group(proc, pgid=pgid)
+                raise
+            if not spawn_ok:
+                _kill_proc_group(proc, pgid=pgid)
+                return {
+                    "ok": False, "spawned": True, "fenced": True,
+                    "status": "lease_fenced", "reason": "lease_fenced", "model": model, "rc": -9,
+                }
+            try:
+                out, err = proc.communicate(input=stdin_payload, timeout=timeout_sec + 15)
+            except subprocess.TimeoutExpired:
+                _kill_proc_group(proc, pgid=pgid)
+                return {
+                    "ok": False, "spawned": True,
+                    "status": "unknown_outcome", "reason": "timeout", "model": model, "rc": -9,
+                }
+            except Exception as exc:  # noqa: BLE001
+                _kill_proc_group(proc, pgid=pgid)
+                return {
+                    "ok": False, "spawned": True,
+                    "status": "unknown_outcome", "reason": f"post_spawn_io_error:{type(exc).__name__}",
+                    "model": model, "rc": -1,
+                }
+            rc = int(proc.returncode or 0)
+            if provider == "codex" and os.path.exists(out_file):
                 try:
-                    pgid = os.getpgid(proc.pid)
-                except OSError:
-                    pgid = None
-                try:
-                    out, err = proc.communicate(input=stdin_payload, timeout=timeout_sec + 15)
-                except subprocess.TimeoutExpired:
-                    _kill_proc_group(proc, pgid=pgid)
-                    return False, "", model, "timeout"
-                rc = int(proc.returncode or 0)
-                if provider == "codex" and os.path.exists(out_file):
                     file_reply = Path(out_file).read_text(encoding="utf-8", errors="replace").strip()
                     if file_reply:
                         out = file_reply
-        except Exception as exc:  # noqa: BLE001
-            return False, "", model, f"{type(exc).__name__}"
+                except OSError as exc:
+                    return {
+                        "ok": False, "spawned": True,
+                        "status": "unknown_outcome", "reason": f"post_spawn_read_error:{type(exc).__name__}",
+                        "model": model, "rc": rc,
+                    }
 
     if provider == "gemini":
         ok_s, text, s_err = _parse_agy_stream_json(out)
         if rc != 0 or not ok_s:
-            return False, "", model, (s_err or f"rc={rc}")
-        return True, text, model, "ok"
+            st, safe_code, retry_ts = _classify_mirror_cli_failure(rc, out, err, s_err)
+            return {
+                "ok": False, "spawned": True, "status": st, "reason": safe_code,
+                "model": model, "rc": rc if rc != 0 else 1, "retry_after_ts": retry_ts,
+            }
+        return {"ok": True, "spawned": True, "text": text, "model": model, "rc": 0}
     if rc != 0 or not (out or "").strip():
-        return False, "", model, f"rc={rc}"
-    return True, out.strip(), model, "ok"
+        st, safe_code, retry_ts = _classify_mirror_cli_failure(rc, out, err)
+        return {
+            "ok": False, "spawned": True, "status": st, "reason": safe_code,
+            "model": model, "rc": rc if rc != 0 else 1, "retry_after_ts": retry_ts,
+        }
+    return {"ok": True, "spawned": True, "text": out.strip(), "model": model, "rc": 0}
+
+
+def _run_mirror_cli(
+    provider: str,
+    prompt: str,
+    cfg: dict[str, Any],
+    *,
+    extra_denied_paths: Optional[list[Path]] = None,
+    runner_fn: Optional[Callable[[str, list[str], str, int, dict[str, str]], tuple[int, str, str]]] = None,
+) -> tuple[bool, str, str, str]:
+    """兼容旧四元组接口的轻量封装。"""
+    res = _run_mirror_cli_managed(
+        provider, prompt, cfg, extra_denied_paths=extra_denied_paths, runner_fn=runner_fn
+    )
+    if res.get("ok"):
+        return True, str(res.get("text") or ""), str(res.get("model") or ""), "ok"
+    return False, "", str(res.get("model") or ""), str(res.get("reason") or "failed")
 
 
 def render_mirror_markdown(
@@ -1286,213 +1446,576 @@ def run_self_mirror(
         mirror_key = "snapshot:latest"
         min_days = MIN_SNAPSHOT_DAYS
 
-    existing_rec = store.get_self_mirror(mirror_key)
-    base_updated_ms: Optional[int] = None
-    base_provider: Optional[str] = None
-    base_window: Optional[tuple[str, str]] = None
-    if alt_view:
-        if not existing_rec or not existing_rec.get("portrait"):
-            return {"ok": False, "status": "base_mirror_missing", "reason": "generate_primary_mirror_first"}
-        if prov == existing_rec.get("provider"):
-            return {"ok": False, "status": "same_provider", "reason": "alt_view_must_use_different_provider"}
-        start_d = str(existing_rec["start_date"])
-        end_d = str(existing_rec["end_date"])
-        base_updated_ms = int(existing_rec.get("updated_ms") or 0)
-        base_provider = str(existing_rec.get("provider") or "")
-        base_window = (start_d, end_d)
+    timeout_sec = _mirror_timeout_sec(cfg, prov)
+    mirror_ttl_ms = max(360_000, (timeout_sec + 120) * 1000)
+    if fence_token > 0:
+        if not store.renew_lease("auto_review", lease_owner, fence_token, ttl_ms=mirror_ttl_ms):
+            return {"ok": False, "status": "lease_fenced", "reason": "auto_lease_fenced", "mirror_key": mirror_key}
 
-    ydb, ydb_must_exist = _resolve_yuyin_db_path(cfg, yuyin_db_path)
-    win_s_ms, win_e_ms = _window_ms_bounds(start_d, end_d, tz)
+    skip_if_exists = bool(auto_mode and kind_norm == "monthly" and not alt_view)
+    mirror_lock_owner = f"mirror-pid-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    claim = store.claim_mirror_lock(
+        mirror_key,
+        mirror_lock_owner,
+        ttl_ms=mirror_ttl_ms,
+        skip_if_exists=skip_if_exists,
+        auto_fence_token=fence_token,
+        auto_lease_owner=lease_owner,
+    )
+    if claim.get("status") != "claimed":
+        return {
+            "ok": False,
+            "status": str(claim.get("status") or "in_progress"),
+            "reason": str(claim.get("reason") or "mirror_already_running"),
+            "mirror_key": mirror_key,
+        }
+    mirror_lease_name = str(claim["lease_name"])
+    mirror_fence = int(claim["fence_token"])
 
-    with store.read_tx() as conn:
-        ok_ex, excl_spans = _load_window_exclusion_spans(conn, win_s_ms, win_e_ms, ydb, must_exist=ydb_must_exist)
-        if not ok_ex:
-            return {"ok": False, "status": "privacy_check_failed", "reason": "yuyin_labels_unreadable", "mirror_key": mirror_key}
-        public_ledger = _load_public_ledger_map(conn, start_d, end_d, excl_spans)
-        privacy_fp_before = _compute_privacy_fp(excl_spans, public_ledger)
+    try:
+        existing_rec = store.get_self_mirror(mirror_key)
+        base_updated_ms: Optional[int] = None
+        base_provider: Optional[str] = None
+        base_window: Optional[tuple[str, str]] = None
+        if alt_view:
+            if not existing_rec or not existing_rec.get("portrait"):
+                return {"ok": False, "status": "base_mirror_missing", "reason": "generate_primary_mirror_first"}
+            if prov == existing_rec.get("provider"):
+                return {"ok": False, "status": "same_provider", "reason": "alt_view_must_use_different_provider"}
+            start_d = str(existing_rec["start_date"])
+            end_d = str(existing_rec["end_date"])
+            base_updated_ms = int(existing_rec.get("updated_ms") or 0)
+            base_provider = str(existing_rec.get("provider") or "")
+            base_window = (start_d, end_d)
 
-        active_days = _count_active_review_days(conn, start_d, end_d, excl_spans=excl_spans, public_ledger=public_ledger)
-        if active_days < min_days:
+        ydb, ydb_must_exist = _resolve_yuyin_db_path(cfg, yuyin_db_path)
+        win_s_ms, win_e_ms = _window_ms_bounds(start_d, end_d, tz)
+
+        with store.read_tx() as conn:
+            ok_ex, excl_spans = _load_window_exclusion_spans(conn, win_s_ms, win_e_ms, ydb, must_exist=ydb_must_exist)
+            if not ok_ex:
+                return {"ok": False, "status": "privacy_check_failed", "reason": "yuyin_labels_unreadable", "mirror_key": mirror_key}
+            public_ledger = _load_public_ledger_map(conn, start_d, end_d, excl_spans)
+            privacy_fp_before = _compute_privacy_fp(excl_spans, public_ledger)
+
+            active_days = _count_active_review_days(conn, start_d, end_d, excl_spans=excl_spans, public_ledger=public_ledger)
+            if active_days < min_days:
+                return {
+                    "ok": False,
+                    "status": "insufficient_data",
+                    "reason": f"need_at_least_{min_days}_active_days",
+                    "active_days": active_days,
+                    "min_days": min_days,
+                    "mirror_key": mirror_key,
+                }
+
+            prev_metrics: Optional[dict[str, Any]] = None
+            if kind_norm == "monthly" and not alt_view:
+                # P2-01 FIX: 严格精确查询相邻上一个自然月，无记录则不跨月伪造“较上月”环比
+                adj_prev_key = f"monthly:{_adjacent_prev_month_key(mk)}"
+                prev_row = conn.execute(
+                    "select metrics_json from self_mirrors where mirror_key=? and status='done'",
+                    (adj_prev_key,),
+                ).fetchone()
+                if prev_row and prev_row["metrics_json"]:
+                    try:
+                        pm = json.loads(prev_row["metrics_json"])
+                        if isinstance(pm, dict):
+                            prev_metrics = pm
+                    except ValueError:
+                        prev_metrics = None
+
+            metrics = (
+                dict(existing_rec["metrics"])
+                if (alt_view and existing_rec and isinstance(existing_rec.get("metrics"), dict))
+                else _compute_objective_metrics(
+                    conn, start_d, end_d, active_days,
+                    tz=tz, excl_spans=excl_spans, public_ledger=public_ledger, prev_monthly_metrics=prev_metrics,
+                )
+            )
+            source_digest, digest_days = _collect_mirror_evidence_digest(
+                conn, start_d, end_d, metrics, excl_spans=excl_spans, public_ledger=public_ledger
+            )
+
+        if digest_days < min_days:
             return {
                 "ok": False,
                 "status": "insufficient_data",
                 "reason": f"need_at_least_{min_days}_active_days",
-                "active_days": active_days,
+                "active_days": digest_days,
                 "min_days": min_days,
                 "mirror_key": mirror_key,
             }
 
-        prev_metrics: Optional[dict[str, Any]] = None
-        if kind_norm == "monthly" and not alt_view:
-            # P2-01 FIX: 严格精确查询相邻上一个自然月，无记录则不跨月伪造“较上月”环比
-            adj_prev_key = f"monthly:{_adjacent_prev_month_key(mk)}"
-            prev_row = conn.execute(
-                "select metrics_json from self_mirrors where mirror_key=? and status='done'",
-                (adj_prev_key,),
-            ).fetchone()
-            if prev_row and prev_row["metrics_json"]:
-                try:
-                    pm = json.loads(prev_row["metrics_json"])
-                    if isinstance(pm, dict):
-                        prev_metrics = pm
-                except ValueError:
-                    prev_metrics = None
-
-        metrics = (
-            dict(existing_rec["metrics"])
-            if (alt_view and existing_rec and isinstance(existing_rec.get("metrics"), dict))
-            else _compute_objective_metrics(
-                conn, start_d, end_d, active_days,
-                tz=tz, excl_spans=excl_spans, public_ledger=public_ledger, prev_monthly_metrics=prev_metrics,
-            )
+        # 先构建 prompt 再预留配额，彻底消除配额预留后到 try/finally 之间的异常泄漏窗口
+        max_b = 90_000 if prov == "codex" else 42_000
+        prompt = _build_mirror_prompt(
+            kind=kind_norm,
+            start_date=start_d,
+            end_date=end_d,
+            active_days=active_days,
+            source_digest=source_digest,
+            max_bytes=max_b,
         )
-        source_digest, digest_days = _collect_mirror_evidence_digest(
-            conn, start_d, end_d, metrics, excl_spans=excl_spans, public_ledger=public_ledger
-        )
+        extra_denied = [store.state_dir, output_dir]
+        if ydb is not None:
+            extra_denied.append(ydb.parent)
 
-    if digest_days < min_days:
-        return {
-            "ok": False,
-            "status": "insufficient_data",
-            "reason": f"need_at_least_{min_days}_active_days",
-            "active_days": digest_days,
-            "min_days": min_days,
-            "mirror_key": mirror_key,
-        }
-
-    # P1-02 FIX: 接入 MoloStateStore 逻辑配额管理（自动调度保留每日复盘所需额度）
-    lres_id: Optional[str] = None
-    if not force_mock_llm:
-        quotas = llm_cfg.get("quotas") or {}
-        if prov == "codex":
-            lim = max(1, min(10, int(quotas.get("codex_daily_logical_limit", 5))))
-            eff_lim = max(0, lim - 2) if auto_mode else lim
-        else:
-            lim = max(1, min(10, int(quotas.get("gemini_daily_logical_limit", 5))))
-            eff_lim = max(0, lim - 2) if auto_mode else lim
-        lres = store.reserve_logical_stage(
-            provider=prov,
-            quota_day_key=today_str,
-            date_str=end_d,
-            stage=f"self_mirror:{mirror_key}",
-            daily_logical_limit=eff_lim,
-            fence_token=fence_token,
-            lease_owner=lease_owner,
-        )
-        if lres.get("status") != "reserved":
-            return {
-                "ok": False,
-                "status": str(lres.get("status") or "deferred_quota"),
-                "reason": str(lres.get("reason") or "quota_exceeded"),
-                "mirror_key": mirror_key,
-            }
-        lres_id = str(lres["res_id"])
-
-    max_b = 90_000 if prov == "codex" else 42_000
-    prompt = _build_mirror_prompt(
-        kind=kind_norm,
-        start_date=start_d,
-        end_date=end_d,
-        active_days=active_days,
-        source_digest=source_digest,
-        max_bytes=max_b,
-    )
-
-    extra_denied = [store.state_dir, output_dir]
-    if ydb is not None:
-        extra_denied.append(ydb.parent)
-
-    cli_succeeded = False
-    try:
         if force_mock_llm:
             portrait = _mock_portrait(kind_norm, start_d, end_d, prov)
             model_name = "mock"
-            cli_succeeded = True
         else:
-            ok_cli, raw_out, model_name, err_msg = _run_mirror_cli(
-                prov, prompt, cfg, extra_denied_paths=extra_denied, runner_fn=runner_fn
-            )
-            if not ok_cli:
-                return {"ok": False, "status": "failed_retryable", "reason": err_msg, "mirror_key": mirror_key}
-            try:
-                portrait = _parse_and_validate_portrait(raw_out)
-            except Exception as exc:  # noqa: BLE001
-                return {
-                    "ok": False,
-                    "status": "parse_failed",
-                    "reason": f"invalid_portrait_json:{type(exc).__name__}",
-                    "mirror_key": mirror_key,
-                }
-            cli_succeeded = True
-    finally:
-        if lres_id is not None:
-            store.settle_logical_stage_by_id(
-                lres_id,
-                succeeded=cli_succeeded,
+            # 若 provider 之前标记了 auth_broken，仅在凭据实际更新（Codex）或真实在线探活通过（Gemini）后才自愈，
+            # 绝不因本地旧 auth.json 结构完整就反复清除 auth_broken 导致每 5 分钟空耗物理额度！
+            if runner_fn is None:
+                ph_now = store.get_provider_health(prov)
+                if int(ph_now.get("auth_broken") or 0):
+                    ph_upd = int(ph_now.get("updated_ms") or 0)
+                    should_probe = False
+                    env_probe = _build_clean_mirror_env(prov)
+                    if prov == "codex":
+                        auth_f = Path(env_probe["CODEX_HOME"]) / "auth.json"
+                        try:
+                            if auth_f.exists() and int(auth_f.stat().st_mtime * 1000) > ph_upd:
+                                should_probe = True
+                        except OSError:
+                            should_probe = False
+                    else:
+                        if (not auto_mode) or (now_ms() - ph_upd) >= 3_600_000:
+                            should_probe = True
+                    if should_probe:
+                        ok_re, _ = _probe_mirror_subscription_auth(prov, cfg, env_probe)
+                        if ok_re:
+                            store.update_provider_health(
+                                prov,
+                                auth_broken=0,
+                                last_error=None,
+                                fence_token=fence_token,
+                                lease_owner=lease_owner,
+                                extra_lease_name=mirror_lease_name,
+                                extra_lease_owner=mirror_lock_owner,
+                                extra_fence_token=mirror_fence,
+                            )
+
+            _, _, eff_lim, eff_phys_lim = resolve_quota_limits(cfg, prov, auto_mode=auto_mode)
+            logical_stale_after_ms = now_ms() + max(300_000, (timeout_sec + 90) * 1000)
+            lres = store.reserve_logical_stage(
+                provider=prov,
+                quota_day_key=today_str,
+                date_str=end_d,
+                stage=f"self_mirror:{mirror_key}",
+                daily_logical_limit=eff_lim,
                 fence_token=fence_token,
                 lease_owner=lease_owner,
+                extra_lease_name=mirror_lease_name,
+                extra_lease_owner=mirror_lock_owner,
+                extra_fence_token=mirror_fence,
+                stale_after_ms=logical_stale_after_ms,
             )
+            if lres.get("status") != "reserved":
+                return {
+                    "ok": False,
+                    "status": str(lres.get("status") or "deferred_quota"),
+                    "reason": str(lres.get("reason") or "quota_exceeded"),
+                    "mirror_key": mirror_key,
+                }
+            lres_id = str(lres["res_id"])
+            lres_settled = False
+            cli_succeeded = False
 
-    # P0-01 FIX: 提交前再次复核隐私指纹，若推理期间用户新增私密/排除标记或删除原话，直接丢弃本次结果
-    with store.read_tx() as conn:
-        ok_ex2, excl_spans2 = _load_window_exclusion_spans(conn, win_s_ms, win_e_ms, ydb, must_exist=ydb_must_exist)
-        if not ok_ex2:
-            return {"ok": False, "status": "privacy_changed", "reason": "privacy_recheck_failed", "mirror_key": mirror_key}
-        pub2 = _load_public_ledger_map(conn, start_d, end_d, excl_spans2)
-        if _compute_privacy_fp(excl_spans2, pub2) != privacy_fp_before:
-            return {"ok": False, "status": "superseded_privacy_changed", "reason": "privacy_changed_during_run", "mirror_key": mirror_key}
+            try:
+                # 启动慢 CLI 前同步续租 auto_review（若持有）与 mirror_lease，确保双租约余量充足
+                if fence_token > 0 and not store.renew_lease("auto_review", lease_owner, fence_token, ttl_ms=mirror_ttl_ms):
+                    return {"ok": False, "status": "lease_fenced", "reason": "auto_lease_fenced", "mirror_key": mirror_key}
+                if not store.renew_lease(mirror_lease_name, mirror_lock_owner, mirror_fence, ttl_ms=mirror_ttl_ms):
+                    return {"ok": False, "status": "lease_fenced", "reason": "mirror_lease_fenced", "mirror_key": mirror_key}
 
-    rel_path = f"mirrors/{mk}.md" if (kind_norm == "monthly" and not alt_view) else ""
-    md_path_str = (
-        str(((output_dir / "dry_run") if dry_run else output_dir) / rel_path)
-        if rel_path
-        else (str(existing_rec.get("markdown_path") or "") if (alt_view and existing_rec) else "")
-    )
+                # 每次运行使用唯一 job_key 且不持久化人物志正文（既防隐私残留，也避免手动重跑误命中 cached）
+                job_key = f"mirror:{molo_llm.sha256_short(f'{mirror_key}|{prov}|{uuid.uuid4().hex}', 20)}"
+                model_pre = _mirror_model_name(cfg, prov)
+                call_started_ms = now_ms()
+                stale_after_ms = call_started_ms + max(300_000, (timeout_sec + 60) * 1000)
+                resv = store.reserve_model_attempt(
+                    job_key=job_key,
+                    provider=prov,
+                    date_str=end_d,
+                    stage=f"self_mirror:{mirror_key}",
+                    level=0,
+                    batch_index=0,
+                    input_hash=molo_llm.sha256_short(prompt),
+                    prompt_version="mirror-v1",
+                    model=model_pre,
+                    quota_day_key=today_str,
+                    daily_logical_limit=eff_lim,
+                    daily_physical_limit=eff_phys_lim,
+                    is_logical_start=False,
+                    fence_token=fence_token,
+                    lease_owner=lease_owner,
+                    extra_lease_name=mirror_lease_name,
+                    extra_lease_owner=mirror_lock_owner,
+                    extra_fence_token=mirror_fence,
+                    stale_after_ms=stale_after_ms,
+                    count_quota=True,
+                )
+                if resv.get("status") != "reserved":
+                    return {
+                        "ok": False,
+                        "status": str(resv.get("status") or "deferred_quota"),
+                        "reason": str(resv.get("reason") or "daily_physical_limit_reached"),
+                        "mirror_key": mirror_key,
+                    }
 
-    # P1-03 + P1-06 FIX: 同事务写入 self_mirrors + bump_outbox（带第二视角 CAS 与自动调度 fence_token），再在统一发布锁下渲染与同步
-    saved, outbox_rev = store.upsert_self_mirror(
-        mirror_key=mirror_key,
-        kind=kind_norm,
-        month_key=mk,
-        start_date=start_d,
-        end_date=end_d,
-        active_days=active_days,
-        status="done",
-        provider=prov,
-        model=model_name,
-        metrics=metrics,
-        portrait=portrait,
-        markdown_path=md_path_str,
-        as_alt=alt_view,
-        expected_updated_ms=base_updated_ms if alt_view else None,
-        expected_provider=base_provider if alt_view else None,
-        expected_window=base_window if alt_view else None,
-        fence_token=fence_token,
-        lease_owner=lease_owner,
-        skip_if_exists=bool(auto_mode and kind_norm == "monthly" and not alt_view),
-        outbox_rel_path=(rel_path if (rel_path and not dry_run) else ""),
-    )
-    if saved is None:
+                attempt_id = str(resv["attempt_id"])
+                attempt_finalized = False
+                attempt_spawned = False
+
+                spawning_meta: dict[str, Any] = {}
+
+                def _verify_privacy_in_tx_pre(conn: sqlite3.Connection) -> Optional[tuple[str, str]]:
+                    ok_pre, ex_pre = _load_window_exclusion_spans(
+                        conn, win_s_ms, win_e_ms, ydb, must_exist=ydb_must_exist
+                    )
+                    if not ok_pre:
+                        return "privacy_changed", "privacy_recheck_failed"
+                    pub_pre = _load_public_ledger_map(conn, start_d, end_d, ex_pre)
+                    if _compute_privacy_fp(ex_pre, pub_pre) != privacy_fp_before:
+                        return "superseded_privacy_changed", "privacy_changed_before_spawn"
+                    return None
+
+                def _on_before_spawn() -> bool:
+                    nonlocal attempt_finalized
+                    ok_sp = store.mark_attempt_spawning(
+                        attempt_id,
+                        job_key,
+                        count_quota=True,
+                        fence_token=fence_token,
+                        lease_owner=lease_owner,
+                        extra_lease_name=mirror_lease_name,
+                        extra_lease_owner=mirror_lock_owner,
+                        extra_fence_token=mirror_fence,
+                        verify_in_tx=_verify_privacy_in_tx_pre,
+                        result_meta=spawning_meta,
+                    )
+                    if not ok_sp:
+                        attempt_finalized = True
+                    return ok_sp
+
+                def _on_spawned(pid: int) -> bool:
+                    nonlocal attempt_finalized, attempt_spawned
+                    # 若为真实 Popen（runner_fn is None），子进程此刻已启动：先标记 attempt_spawned=True，
+                    # 保证即便 mark_attempt_running 抛 SQLite 异常也能按 unknown_outcome 准确计入物理次数！
+                    if runner_fn is None:
+                        attempt_spawned = True
+                    ok_run = store.mark_attempt_running(
+                        attempt_id,
+                        job_key,
+                        pid,
+                        count_quota=True,
+                        fence_token=fence_token,
+                        lease_owner=lease_owner,
+                        extra_lease_name=mirror_lease_name,
+                        extra_lease_owner=mirror_lock_owner,
+                        extra_fence_token=mirror_fence,
+                    )
+                    if not ok_run:
+                        attempt_finalized = True
+                        return False
+                    attempt_spawned = True
+                    return True
+
+                try:
+                    cli_res = _run_mirror_cli_managed(
+                        prov,
+                        prompt,
+                        cfg,
+                        extra_denied_paths=extra_denied,
+                        runner_fn=runner_fn,
+                        on_before_spawn=_on_before_spawn,
+                        on_spawned=_on_spawned,
+                    )
+                    model_name = str(cli_res.get("model") or model_pre)
+
+                    if cli_res.get("fenced"):
+                        attempt_finalized = True
+                        f_st = str(spawning_meta.get("failure_status") or "lease_fenced")
+                        f_rsn = _sanitize_mirror_reason(spawning_meta.get("failure_reason") or cli_res.get("reason") or "lease_fenced")
+                        return {
+                            "ok": False,
+                            "status": f_st,
+                            "reason": f_rsn,
+                            "mirror_key": mirror_key,
+                        }
+
+                    if not cli_res.get("ok"):
+                        st_out = str(cli_res.get("status") or "failed_retryable")
+                        safe_reason = _sanitize_mirror_reason(cli_res.get("reason") or "cli_failed")
+                        if not cli_res.get("spawned"):
+                            saved_ok = store.save_attempt_raw_result(
+                                attempt_id,
+                                job_key,
+                                exit_code=-1,
+                                raw_output="",
+                                parsed_json=None,
+                                status="aborted_before_spawn",
+                                error_kind=safe_reason,
+                                error_msg=safe_reason,
+                                count_quota=True,
+                                fence_token=fence_token,
+                                lease_owner=lease_owner,
+                                extra_lease_name=mirror_lease_name,
+                                extra_lease_owner=mirror_lock_owner,
+                                extra_fence_token=mirror_fence,
+                            )
+                            attempt_finalized = True
+                            if not saved_ok:
+                                return {"ok": False, "status": "lease_fenced", "reason": "attempt_state_lost", "mirror_key": mirror_key}
+                            if cli_res.get("auth_broken"):
+                                store.update_provider_health(
+                                    prov,
+                                    auth_broken=1,
+                                    last_error=safe_reason,
+                                    fence_token=fence_token,
+                                    lease_owner=lease_owner,
+                                    extra_lease_name=mirror_lease_name,
+                                    extra_lease_owner=mirror_lock_owner,
+                                    extra_fence_token=mirror_fence,
+                                )
+                            return {"ok": False, "status": st_out, "reason": safe_reason, "mirror_key": mirror_key}
+
+                        saved_ok = store.save_attempt_raw_result(
+                            attempt_id,
+                            job_key,
+                            exit_code=int(cli_res.get("rc") or 1),
+                            raw_output="",
+                            parsed_json=None,
+                            status=st_out,
+                            error_kind=safe_reason,
+                            error_msg=safe_reason,
+                            count_quota=True,
+                            fence_token=fence_token,
+                            lease_owner=lease_owner,
+                            extra_lease_name=mirror_lease_name,
+                            extra_lease_owner=mirror_lock_owner,
+                            extra_fence_token=mirror_fence,
+                        )
+                        attempt_finalized = True
+                        if not saved_ok:
+                            return {"ok": False, "status": "lease_fenced", "reason": "attempt_state_lost", "mirror_key": mirror_key}
+                        if safe_reason == "provider_rate_limited":
+                            store.update_provider_health(
+                                prov,
+                                retry_after_ts=cli_res.get("retry_after_ts"),
+                                increment_rate_limit=True,
+                                last_error="mirror_rate_limited",
+                                fence_token=fence_token,
+                                lease_owner=lease_owner,
+                                extra_lease_name=mirror_lease_name,
+                                extra_lease_owner=mirror_lock_owner,
+                                extra_fence_token=mirror_fence,
+                            )
+                        elif safe_reason == "auth_expired":
+                            store.update_provider_health(
+                                prov,
+                                auth_broken=1,
+                                last_error="mirror_auth_expired",
+                                fence_token=fence_token,
+                                lease_owner=lease_owner,
+                                extra_lease_name=mirror_lease_name,
+                                extra_lease_owner=mirror_lock_owner,
+                                extra_fence_token=mirror_fence,
+                            )
+                        elif safe_reason == "model_unavailable":
+                            store.update_provider_health(
+                                prov,
+                                last_error="mirror_model_unavailable",
+                                fence_token=fence_token,
+                                lease_owner=lease_owner,
+                                extra_lease_name=mirror_lease_name,
+                                extra_lease_owner=mirror_lock_owner,
+                                extra_fence_token=mirror_fence,
+                            )
+                        return {"ok": False, "status": st_out, "reason": safe_reason, "mirror_key": mirror_key}
+
+                    try:
+                        portrait = _parse_and_validate_portrait(str(cli_res.get("text") or ""))
+                    except Exception as exc:  # noqa: BLE001
+                        parse_reason = f"invalid_portrait_json:{type(exc).__name__}"
+                        saved_ok = store.save_attempt_raw_result(
+                            attempt_id,
+                            job_key,
+                            exit_code=0,
+                            raw_output="",
+                            parsed_json=None,
+                            status="failed_retryable",
+                            error_kind="invalid_portrait_json",
+                            error_msg=parse_reason,
+                            count_quota=True,
+                            fence_token=fence_token,
+                            lease_owner=lease_owner,
+                            extra_lease_name=mirror_lease_name,
+                            extra_lease_owner=mirror_lock_owner,
+                            extra_fence_token=mirror_fence,
+                        )
+                        attempt_finalized = True
+                        if not saved_ok:
+                            return {"ok": False, "status": "lease_fenced", "reason": "attempt_state_lost", "mirror_key": mirror_key}
+                        return {
+                            "ok": False,
+                            "status": "parse_failed",
+                            "reason": parse_reason,
+                            "mirror_key": mirror_key,
+                        }
+
+                    saved_ok = store.save_attempt_raw_result(
+                        attempt_id,
+                        job_key,
+                        exit_code=0,
+                        raw_output="",
+                        parsed_json=None,
+                        status="result_saved",
+                        count_quota=True,
+                        fence_token=fence_token,
+                        lease_owner=lease_owner,
+                        extra_lease_name=mirror_lease_name,
+                        extra_lease_owner=mirror_lock_owner,
+                        extra_fence_token=mirror_fence,
+                    )
+                    attempt_finalized = True
+                    if not saved_ok:
+                        return {
+                            "ok": False,
+                            "status": "lease_fenced",
+                            "reason": "attempt_state_lost",
+                            "mirror_key": mirror_key,
+                        }
+                    store.update_provider_health(
+                        prov,
+                        reset_on_success=True,
+                        reset_if_updated_before_ms=call_started_ms,
+                        fence_token=fence_token,
+                        lease_owner=lease_owner,
+                        extra_lease_name=mirror_lease_name,
+                        extra_lease_owner=mirror_lock_owner,
+                        extra_fence_token=mirror_fence,
+                    )
+                    cli_succeeded = True
+                finally:
+                    if not attempt_finalized:
+                        store.save_attempt_raw_result(
+                            attempt_id,
+                            job_key,
+                            exit_code=-1,
+                            raw_output="",
+                            parsed_json=None,
+                            status="unknown_outcome" if attempt_spawned else "aborted_before_spawn",
+                            error_kind="unhandled_exception",
+                            error_msg="unhandled_exception",
+                            count_quota=True,
+                            fence_token=fence_token,
+                            lease_owner=lease_owner,
+                            extra_lease_name=mirror_lease_name,
+                            extra_lease_owner=mirror_lock_owner,
+                            extra_fence_token=mirror_fence,
+                        )
+
+                l_ok = store.settle_logical_stage_by_id(
+                    lres_id,
+                    succeeded=cli_succeeded,
+                    fence_token=fence_token,
+                    lease_owner=lease_owner,
+                    extra_lease_name=mirror_lease_name,
+                    extra_lease_owner=mirror_lock_owner,
+                    extra_fence_token=mirror_fence,
+                )
+                lres_settled = True
+                if cli_succeeded and not l_ok:
+                    return {
+                        "ok": False,
+                        "status": "lease_fenced",
+                        "reason": "logical_settle_fenced",
+                        "mirror_key": mirror_key,
+                    }
+            finally:
+                if not lres_settled:
+                    store.settle_logical_stage_by_id(
+                        lres_id,
+                        succeeded=False,
+                        fence_token=fence_token,
+                        lease_owner=lease_owner,
+                        extra_lease_name=mirror_lease_name,
+                        extra_lease_owner=mirror_lock_owner,
+                        extra_fence_token=mirror_fence,
+                    )
+
+        rel_path = f"mirrors/{mk}.md" if (kind_norm == "monthly" and not alt_view) else ""
+        md_path_str = (
+            str(((output_dir / "dry_run") if dry_run else output_dir) / rel_path)
+            if rel_path
+            else (str(existing_rec.get("markdown_path") or "") if (alt_view and existing_rec) else "")
+        )
+
+        # P0-01 FIX: 在 upsert_self_mirror 同一写事务内再次复核隐私指纹，关闭本地状态库提交前 TOCTOU 窗口
+        def _verify_privacy_in_tx(conn: sqlite3.Connection) -> Optional[tuple[str, str]]:
+            ok_ex2, excl_spans2 = _load_window_exclusion_spans(conn, win_s_ms, win_e_ms, ydb, must_exist=ydb_must_exist)
+            if not ok_ex2:
+                return "privacy_changed", "privacy_recheck_failed"
+            pub2 = _load_public_ledger_map(conn, start_d, end_d, excl_spans2)
+            if _compute_privacy_fp(excl_spans2, pub2) != privacy_fp_before:
+                return "superseded_privacy_changed", "privacy_changed_during_run"
+            return None
+
+        # P1-03 + P1-06 FIX: 同事务校验双租约 + 隐私复核 + 写入 self_mirrors + bump_outbox，再在统一发布锁下渲染与同步
+        upsert_meta: dict[str, Any] = {}
+        saved, outbox_rev = store.upsert_self_mirror(
+            mirror_key=mirror_key,
+            kind=kind_norm,
+            month_key=mk,
+            start_date=start_d,
+            end_date=end_d,
+            active_days=active_days,
+            status="done",
+            provider=prov,
+            model=model_name,
+            metrics=metrics,
+            portrait=portrait,
+            markdown_path=md_path_str,
+            as_alt=alt_view,
+            expected_updated_ms=base_updated_ms if alt_view else None,
+            expected_provider=base_provider if alt_view else None,
+            expected_window=base_window if alt_view else None,
+            fence_token=fence_token,
+            lease_owner=lease_owner,
+            extra_lease_name=mirror_lease_name,
+            extra_lease_owner=mirror_lock_owner,
+            extra_fence_token=mirror_fence,
+            skip_if_exists=skip_if_exists,
+            outbox_rel_path=(rel_path if (rel_path and not dry_run) else ""),
+            verify_in_tx=_verify_privacy_in_tx,
+            result_meta=upsert_meta,
+        )
+        if saved is None:
+            return {
+                "ok": False,
+                "status": str(upsert_meta.get("failure_status") or "conflict_or_fenced"),
+                "reason": str(upsert_meta.get("failure_reason") or "primary_changed_or_lease_fenced"),
+                "mirror_key": mirror_key,
+            }
+
+        if rel_path:
+            import review_engine as _re
+            with _re._publish_lock(store.state_dir):
+                render_single_mirror_unlocked(
+                    store, mk, output_dir, dry_run=dry_run, expected_rev=outbox_rev
+                )
+            if not dry_run:
+                _re.flush_delivery_outbox(store, cfg, output_dir, dry_run=False)
+
         return {
-            "ok": False,
-            "status": "conflict_or_fenced",
-            "reason": "primary_changed_or_lease_fenced",
+            "ok": True,
             "mirror_key": mirror_key,
+            "kind": kind_norm,
+            "alt_view": alt_view,
+            "mirror": saved,
         }
-
-    if rel_path:
-        import review_engine as _re
-        with _re._publish_lock(store.state_dir):
-            render_single_mirror_unlocked(
-                store, mk, output_dir, dry_run=dry_run, expected_rev=outbox_rev
-            )
-        if not dry_run:
-            _re.flush_delivery_outbox(store, cfg, output_dir, dry_run=False)
-
-    return {
-        "ok": True,
-        "mirror_key": mirror_key,
-        "kind": kind_norm,
-        "alt_view": alt_view,
-        "mirror": saved,
-    }
+    finally:
+        store.release_lease(mirror_lease_name, mirror_lock_owner, mirror_fence)
