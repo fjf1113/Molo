@@ -259,28 +259,42 @@ def snapshot_bounds(ref: dt.date) -> tuple[str, str]:
     return start_d.isoformat(), end_d.isoformat()
 
 
-def _resolve_yuyin_db_path(cfg: dict[str, Any], explicit_path: Optional[Path] = None) -> Optional[Path]:
+def _resolve_yuyin_db_path(
+    cfg: dict[str, Any], explicit_path: Optional[Path] = None
+) -> tuple[Optional[Path], bool]:
+    """解析主数据库路径及是否必须存在（fail-closed）：
+    - 显式传入、配置 paths.yuyin_db、或设置 MOLO_DATA/YUYIN_DATA/MOLO_HOME 时均 must_exist=True，
+      目录内找不到主库直接 fail-closed，绝不放行或跨目录回退；
+    - 均未指定时回退至默认 ~/.molo/data/{molo.db,yuyin.db}（若存在则强制校验）。
+    """
     if explicit_path is not None:
-        return Path(explicit_path)
+        return Path(explicit_path), True
     paths_cfg = cfg.get("paths") if isinstance(cfg.get("paths"), dict) else {}
     raw_cfg = str(paths_cfg.get("yuyin_db") or "").strip()
     if raw_cfg:
-        return Path(os.path.expanduser(raw_cfg))
-    data_env = os.environ.get("MOLO_DATA") or os.environ.get("YUYIN_DATA")
+        return Path(os.path.expanduser(raw_cfg)), True
+    data_env = (os.environ.get("MOLO_DATA") or os.environ.get("YUYIN_DATA") or "").strip()
     if data_env:
         base = Path(os.path.expanduser(data_env))
         for name in ("molo.db", "yuyin.db"):
             cand = base / name
             if cand.exists():
-                return cand
-    molo_home = os.environ.get("MOLO_HOME")
+                return cand, True
+        return None, True
+    molo_home = (os.environ.get("MOLO_HOME") or "").strip()
     if molo_home:
         base = Path(os.path.expanduser(molo_home)) / "data"
         for name in ("molo.db", "yuyin.db"):
             cand = base / name
             if cand.exists():
-                return cand
-    return None
+                return cand, True
+        return None, True
+    base = Path.home() / ".molo" / "data"
+    for name in ("molo.db", "yuyin.db"):
+        cand = base / name
+        if cand.exists():
+            return cand, True
+    return None, False
 
 
 def _load_window_exclusion_spans(
@@ -288,16 +302,21 @@ def _load_window_exclusion_spans(
     win_s_ms: int,
     win_e_ms: int,
     yuyin_db_path: Optional[Path] = None,
+    *,
+    must_exist: bool = False,
 ) -> tuple[bool, list[tuple[int, int]]]:
-    """P0-01 FIX: 合并读取 context_marks.exclude_from_review=1 与 yuyin.db labels.private=1。
-    yuyin.db 存在但 labels 读取失败时 fail-closed 返回 (False, [])。
+    """P0-01/P0-03/P0-04 FIX: 合并读取 context_marks.exclude_from_review=1 与 yuyin.db labels.private=1。
+    - 查询窗口前后各扩 1 天（±86_400_000ms），彻底覆盖跨午夜原话（23:59~00:01）落入次日私密标签的场景；
+    - 无二次 exists() TOCTOU 漏洞：只要路径非空或 must_exist=True，直接只读打开 SQLite，缺失或异常一律 fail-closed。
     """
+    pad_s = win_s_ms - 86_400_000
+    pad_e = win_e_ms + 86_400_000
     spans: list[tuple[int, int]] = []
     for cm in conn.execute(
         "select start_ms, end_ms from context_marks "
         "where exclude_from_review=1 and start_ms < ? "
         "and (case when end_ms is not null and end_ms > start_ms then end_ms else start_ms + ? end) > ?",
-        (win_e_ms, DEFAULT_EXCLUDE_DURATION_MS, win_s_ms),
+        (pad_e, DEFAULT_EXCLUDE_DURATION_MS, pad_s),
     ).fetchall():
         if cm["start_ms"] is None:
             continue
@@ -306,27 +325,32 @@ def _load_window_exclusion_spans(
         e0 = int(em) if (em is not None and int(em) > s0) else (s0 + DEFAULT_EXCLUDE_DURATION_MS)
         spans.append((s0, e0))
 
-    if yuyin_db_path is not None and yuyin_db_path.exists():
-        yconn: Optional[sqlite3.Connection] = None
-        try:
-            uri = f"file:{urllib.parse.quote(str(yuyin_db_path), safe='/:')}?mode=ro"
-            yconn = sqlite3.connect(uri, uri=True, timeout=0.5, isolation_level=None)
-            yconn.execute("pragma query_only=ON")
-            yconn.execute("pragma busy_timeout=500")
-            for la, lb in yconn.execute(
-                "select a_ms, b_ms from labels where private=1 and b_ms > ? and a_ms < ?",
-                (win_s_ms, win_e_ms),
-            ).fetchall():
-                if la is not None and lb is not None and int(lb) > int(la):
-                    spans.append((int(la), int(lb)))
-        except sqlite3.Error:
+    if yuyin_db_path is None:
+        if must_exist:
             return False, []
-        finally:
-            if yconn is not None:
-                try:
-                    yconn.close()
-                except Exception:
-                    pass
+        spans.sort()
+        return True, spans
+
+    yconn: Optional[sqlite3.Connection] = None
+    try:
+        uri = f"file:{urllib.parse.quote(str(yuyin_db_path), safe='/:')}?mode=ro"
+        yconn = sqlite3.connect(uri, uri=True, timeout=0.5, isolation_level=None)
+        yconn.execute("pragma query_only=ON")
+        yconn.execute("pragma busy_timeout=500")
+        for la, lb in yconn.execute(
+            "select a_ms, b_ms from labels where private=1 and b_ms > ? and a_ms < ?",
+            (pad_s, pad_e),
+        ).fetchall():
+            if la is not None and lb is not None and int(lb) > int(la):
+                spans.append((int(la), int(lb)))
+    except sqlite3.Error:
+        return False, []
+    finally:
+        if yconn is not None:
+            try:
+                yconn.close()
+            except Exception:
+                pass
     spans.sort()
     return True, spans
 
@@ -350,10 +374,12 @@ def _load_public_ledger_map(
     end_date: str,
     excl_spans: list[tuple[int, int]],
 ) -> dict[str, str]:
-    """返回区间内所有当前仍有效且不重叠任何排除/私密区间的 source_key -> content_hash 映射。"""
+    """返回区间内所有非草稿、未删除、未隐藏且不重叠任何排除/私密区间的 source_key -> content_hash 映射。
+    保留 low=1（与 review_engine._reviewable() 一致），恢复 draft=0 过滤（P0-2）。
+    """
     rows = conn.execute(
         "select source_key, start_ms, end_ms, content_hash from utterance_ledger "
-        "where date>=? and date<=? and status='active' and draft=0 and hide=0 and low=0",
+        "where date>=? and date<=? and status='active' and draft=0 and hide=0",
         (start_date, end_date),
     ).fetchall()
     out: dict[str, str] = {}
@@ -367,31 +393,91 @@ def _load_public_ledger_map(
 
 
 def _stage_run_sources_valid(row: sqlite3.Row, public_ledger: dict[str, str]) -> bool:
-    """P0-01 FIX: 校验 stage_run 覆盖的原话来源是否仍全部公开有效且内容哈希未变化。"""
+    """P0-01 FIX: 严格校验 stage_run 覆盖的原话来源非空、全部公开有效，且每条来源均具备非空且完全匹配的哈希。"""
     raw_keys = row["covered_source_keys_json"] if "covered_source_keys_json" in row.keys() else ""
     raw_hashes = row["covered_hashes_json"] if "covered_hashes_json" in row.keys() else ""
     try:
         cov_keys = json.loads(raw_keys) if raw_keys else []
+        cov_hashes = json.loads(raw_hashes) if raw_hashes else None
     except ValueError:
         return False
-    try:
-        cov_hashes = json.loads(raw_hashes) if raw_hashes else {}
-    except ValueError:
-        cov_hashes = {}
-    if not isinstance(cov_keys, list):
+    if not isinstance(cov_keys, list) or not cov_keys:
         return False
-    # 兼容仅用于单测/历史无 covered_source_keys 的最小记录；只要记录了 covered_source_keys 就强制 100% 校验！
+    if not isinstance(cov_hashes, dict):
+        return False
     for k in cov_keys:
         sk = str(k)
-        if sk not in public_ledger:
+        if sk not in public_ledger or sk not in cov_hashes:
             return False
-        if isinstance(cov_hashes, dict) and sk in cov_hashes:
-            expected_h = cov_hashes[sk]
-            if isinstance(expected_h, list) and expected_h:
-                expected_h = expected_h[0]
-            if expected_h and public_ledger[sk] and str(expected_h) != public_ledger[sk]:
-                return False
+        expected_h = cov_hashes[sk]
+        if isinstance(expected_h, list):
+            expected_h = expected_h[0] if expected_h else ""
+        exp_str = str(expected_h or "").strip()
+        cur_str = str(public_ledger[sk] or "").strip()
+        if not exp_str or not cur_str or exp_str != cur_str:
+            return False
     return True
+
+
+def _playbook_card_sources_valid(
+    conn,
+    card_row: sqlite3.Row,
+    public_ledger: dict[str, str],
+    *,
+    visited: Optional[set[str]] = None,
+) -> bool:
+    """P0-02/P0-03 FIX: 校验单张经验卡（含聚合精炼卡与附加证据的卡）来源全部公开有效。
+    - source_changed_note != 0 直接拒绝；
+    - 非空 source_key 必须在 public_ledger 内；
+    - 只要存在非空 evidence_json（哪怕带 source_key 或 manual_chat），一律递归核验全部子证据；
+    - 无 source_key 且非 manual_chat 时必须有可完整追溯的非空 evidence_json。
+    """
+    if int(card_row["source_changed_note"] or 0) != 0:
+        return False
+    cid = str(card_row["card_id"] or "").strip()
+    sk = str(card_row["source_key"] or "").strip()
+    model = str(card_row["model"] or "").strip()
+    if sk and sk not in public_ledger:
+        return False
+
+    raw_ev = card_row["evidence_json"] if "evidence_json" in card_row.keys() else ""
+    try:
+        evs = json.loads(raw_ev) if raw_ev else []
+    except ValueError:
+        return False
+    if not isinstance(evs, list):
+        return False
+
+    if evs:
+        seen = set(visited or ())
+        if cid:
+            if cid in seen:
+                return False
+            seen.add(cid)
+        for item in evs:
+            if not isinstance(item, dict):
+                return False
+            item_sk = str(item.get("source_key") or "").strip()
+            item_cid = str(item.get("card_id") or "").strip()
+            if item_sk and item_sk not in public_ledger:
+                return False
+            if item_cid:
+                child = conn.execute(
+                    "select card_id, model, source_key, evidence_json, source_changed_note "
+                    "from playbook_cards where card_id=?",
+                    (item_cid,),
+                ).fetchone()
+                if child is None:
+                    return False
+                if not _playbook_card_sources_valid(conn, child, public_ledger, visited=seen):
+                    return False
+            elif not item_sk:
+                return False
+        return True
+
+    if sk:
+        return True
+    return model == "manual_chat"
 
 
 def _count_active_review_days(
@@ -471,7 +557,7 @@ def _compute_objective_metrics(
     )
 
     td_rows = conn.execute(
-        "select status, source_key, source_time_ms from todos "
+        "select status, source_key, source_content_hash, source_time_ms from todos "
         "where date>=? and date<=? and owner='me' and commitment_level='explicit_me'",
         (start_date, end_date),
     ).fetchall()
@@ -480,8 +566,12 @@ def _compute_objective_metrics(
         if str(r["status"] or "").strip() not in VALID_TODO_STATUSES:
             continue
         sk = str(r["source_key"] or "").strip()
-        if sk and sk not in public_ledger:
-            continue
+        if sk:
+            if sk not in public_ledger:
+                continue
+            sch = str(r["source_content_hash"] or "").strip()
+            if sch and public_ledger[sk] and sch != public_ledger[sk]:
+                continue
         stm = int(r["source_time_ms"] or 0)
         if stm > 0 and excl_spans and any(ex_s <= stm < ex_e for ex_s, ex_e in excl_spans):
             continue
@@ -529,12 +619,12 @@ def compute_mirror_readiness(
     pm_s, pm_e = month_bounds(prev_ym)
     cur_ym = f"{today.year:04d}-{today.month:02d}"
     cm_s, cm_e = month_bounds(cur_ym)
-    ydb = _resolve_yuyin_db_path(cfg, yuyin_db_path)
+    ydb, ydb_must_exist = _resolve_yuyin_db_path(cfg, yuyin_db_path)
 
     with store.read_tx() as conn:
         def _count_for(s_d: str, e_d: str) -> int:
             ws, we = _window_ms_bounds(s_d, e_d, tz)
-            ok_ex, ex = _load_window_exclusion_spans(conn, ws, we, ydb)
+            ok_ex, ex = _load_window_exclusion_spans(conn, ws, we, ydb, must_exist=ydb_must_exist)
             if not ok_ex:
                 return 0
             pub = _load_public_ledger_map(conn, s_d, e_d, ex)
@@ -594,13 +684,14 @@ def _collect_mirror_evidence_digest(
     ).fetchall()
 
     td_rows = conn.execute(
-        "select date, category, owner, commitment_level, title, source_key, source_time_ms, source_quote, status "
+        "select date, category, owner, commitment_level, title, source_key, source_content_hash, source_time_ms, source_quote, status "
         "from todos where date>=? and date<=? order by date asc, todo_id asc limit 80",
         (start_date, end_date),
     ).fetchall()
 
     pb_rows = conn.execute(
-        "select date, display_category, title, insight, actionable_rule, evidence_count, source_changed_note "
+        "select card_id, date, display_category, title, insight, actionable_rule, evidence_count, "
+        "model, source_key, evidence_json, source_changed_note "
         "from playbook_cards "
         "where status in ('active','approved') and coalesce(source_changed_note, 0)=0 "
         "and date>=? and date<=? "
@@ -664,8 +755,12 @@ def _collect_mirror_evidence_digest(
         if str(t["status"] or "").strip() not in VALID_TODO_STATUSES:
             continue
         sk = str(t["source_key"] or "").strip()
-        if sk and sk not in public_ledger:
-            continue
+        if sk:
+            if sk not in public_ledger:
+                continue
+            sch = str(t["source_content_hash"] or "").strip()
+            if sch and public_ledger[sk] and sch != public_ledger[sk]:
+                continue
         stm = int(t["source_time_ms"] or 0)
         if stm > 0 and excl_spans and any(ex_s <= stm < ex_e for ex_s, ex_e in excl_spans):
             continue
@@ -679,9 +774,10 @@ def _collect_mirror_evidence_digest(
             t_lines.append(f"- [{t['date']}|{t['category']}|{lvl}|{t['status']}] {t['title']}{quote}")
         blocks.append("\n".join(t_lines))
 
-    if pb_rows:
+    clean_pbs = [p for p in pb_rows if _playbook_card_sources_valid(conn, p, public_ledger)]
+    if clean_pbs:
         p_lines = ["### 本区间沉淀的经验与习惯线索"]
-        for p in pb_rows:
+        for p in clean_pbs:
             cnt = int(p["evidence_count"] or 1)
             p_lines.append(f"- [{p['date']}|{p['display_category']}|印证{cnt}次] {p['title']}：{p['actionable_rule'] or p['insight']}")
         blocks.append("\n".join(p_lines))
@@ -1205,11 +1301,11 @@ def run_self_mirror(
         base_provider = str(existing_rec.get("provider") or "")
         base_window = (start_d, end_d)
 
-    ydb = _resolve_yuyin_db_path(cfg, yuyin_db_path)
+    ydb, ydb_must_exist = _resolve_yuyin_db_path(cfg, yuyin_db_path)
     win_s_ms, win_e_ms = _window_ms_bounds(start_d, end_d, tz)
 
     with store.read_tx() as conn:
-        ok_ex, excl_spans = _load_window_exclusion_spans(conn, win_s_ms, win_e_ms, ydb)
+        ok_ex, excl_spans = _load_window_exclusion_spans(conn, win_s_ms, win_e_ms, ydb, must_exist=ydb_must_exist)
         if not ok_ex:
             return {"ok": False, "status": "privacy_check_failed", "reason": "yuyin_labels_unreadable", "mirror_key": mirror_key}
         public_ledger = _load_public_ledger_map(conn, start_d, end_d, excl_spans)
@@ -1339,7 +1435,7 @@ def run_self_mirror(
 
     # P0-01 FIX: 提交前再次复核隐私指纹，若推理期间用户新增私密/排除标记或删除原话，直接丢弃本次结果
     with store.read_tx() as conn:
-        ok_ex2, excl_spans2 = _load_window_exclusion_spans(conn, win_s_ms, win_e_ms, ydb)
+        ok_ex2, excl_spans2 = _load_window_exclusion_spans(conn, win_s_ms, win_e_ms, ydb, must_exist=ydb_must_exist)
         if not ok_ex2:
             return {"ok": False, "status": "privacy_changed", "reason": "privacy_recheck_failed", "mirror_key": mirror_key}
         pub2 = _load_public_ledger_map(conn, start_d, end_d, excl_spans2)

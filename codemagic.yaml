@@ -27,11 +27,16 @@ workflows:
             -derivedDataPath build -clonedSourcePackagesDirPath build/SourcePackages \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build
-      - name: Package Molo.ipa
+      - name: Verify bundled custom fonts & Package Molo.ipa
         script: |
           cd app/ios
+          APP_DIR="build/Build/Products/Debug-iphoneos/Molo.app"
+          for f in MaShanZheng-Regular.ttf ZCOOLKuaiLe-Regular.ttf; do
+            test -f "$APP_DIR/$f" || { echo "Missing bundled font: $APP_DIR/$f"; exit 1; }
+            /usr/libexec/PlistBuddy -c "Print :UIAppFonts" "$APP_DIR/Info.plist" | grep -Fq "$f" || { echo "Font missing from UIAppFonts: $f"; exit 1; }
+          done
           mkdir -p build/Payload
-          cp -R build/Build/Products/Debug-iphoneos/Molo.app build/Payload/
+          cp -R "$APP_DIR" build/Payload/
           (cd build && zip -qry Molo.ipa Payload)
     artifacts:
       - app/ios/build/Molo.ipa

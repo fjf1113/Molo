@@ -423,6 +423,93 @@ class TestSelfMirrorV144(unittest.TestCase):
                 "insert into playbook_cards(card_id,initial_category,display_category,date,title,insight,actionable_rule,status,source_changed_note,created_ms) "
                 "values('pb_changed','work','work','2026-12-03','SECRET_CHANGED_PB','旧洞察','旧规则','active',1,1000)"
             )
+            # 4b) 空 source_key 且无法追溯证据的自动聚合卡不得通过；子卡指向私密来源的聚合卡不得通过；manual_chat 允许通过
+            conn.execute(
+                "insert into playbook_cards(card_id,initial_category,display_category,date,title,insight,actionable_rule,model,source_key,evidence_json,status,source_changed_note,created_ms) "
+                "values('pb_untraced','work','work','2026-12-03','SECRET_UNTRACED_DISTILL','未知来源','不可进画像','gpt-6.3-astra',NULL,'[]','active',0,1000)"
+            )
+            conn.execute(
+                "insert into playbook_cards(card_id,initial_category,display_category,date,title,insight,actionable_rule,model,source_key,evidence_json,status,source_changed_note,created_ms) "
+                "values('pb_priv_child','work','work','2026-12-09','SECRET_CHILD_PB','私密子卡','不可进画像','gpt-6.3-astra','priv:sk:1','[]','merged',0,1000)"
+            )
+            conn.execute(
+                "insert into playbook_cards(card_id,initial_category,display_category,date,title,insight,actionable_rule,model,source_key,evidence_json,status,source_changed_note,created_ms) "
+                "values('pb_distill_bad','work','work','2026-12-03','SECRET_DISTILL_WITH_PRIV_CHILD','聚合含私密子卡','不可进画像','gpt-6.3-astra',NULL,?,'active',0,1000)",
+                (json.dumps([{"card_id": "pb_priv_child"}]),),
+            )
+            conn.execute(
+                "insert into playbook_cards(card_id,initial_category,display_category,date,title,insight,actionable_rule,model,source_key,evidence_json,status,source_changed_note,created_ms) "
+                "values('pb_manual_ok','work','work','2026-12-03','ALLOWED_MANUAL_PB','人工录入洞察','先确认边界','manual_chat',NULL,'[]','active',0,1000)"
+            )
+            # 4c) 文本哈希变更（用户事后编辑原话）的 stage_run 必须被拦截（P0-1）
+            conn.execute(
+                "insert into utterance_ledger(date,source_key,device,start_ms,end_ms,ver,content_hash,who,text,draft,hide,low,category,bucket,status,updated_ms) "
+                "values('2026-12-12','edited:sk:1','d',?,?,'2','NEW_EDITED_HASH','me','编辑后普通话',0,0,0,'work','work_base','active',1000)",
+                (_ms("2026-12-12", 10, 0), _ms("2026-12-12", 10, 5)),
+            )
+            conn.execute(
+                "insert into stage_runs(run_key,date,stage,status,primary_hash,primary_json,covered_source_keys_json,covered_hashes_json,updated_ms) "
+                "values('2026-12-12:work_base','2026-12-12','work_base','done','ph_edit',?,?,?,1000)",
+                (
+                    json.dumps({"headline": "SECRET_BEFORE_TEXT_EDIT"}, ensure_ascii=False),
+                    json.dumps(["edited:sk:1"]),
+                    json.dumps({"edited:sk:1": ["OLD_SENSITIVE_HASH", "work", "work_base"]}),
+                ),
+            )
+            # 4d) draft=1 原话不得进入公开来源（P0-2）
+            conn.execute(
+                "insert into utterance_ledger(date,source_key,device,start_ms,end_ms,ver,content_hash,who,text,draft,hide,low,category,bucket,status,updated_ms) "
+                "values('2026-12-13','draft:sk:1','d',?,?,'1','hd','me','草稿句',1,0,0,'work','work_base','active',1000)",
+                (_ms("2026-12-13", 10, 0), _ms("2026-12-13", 10, 5)),
+            )
+            conn.execute(
+                "insert into stage_runs(run_key,date,stage,status,primary_hash,primary_json,covered_source_keys_json,covered_hashes_json,updated_ms) "
+                "values('2026-12-13:work_base','2026-12-13','work_base','done','ph_draft',?,?,?,1000)",
+                (
+                    json.dumps({"headline": "SECRET_DRAFT_HEADLINE"}, ensure_ascii=False),
+                    json.dumps(["draft:sk:1"]),
+                    json.dumps({"draft:sk:1": "hd"}),
+                ),
+            )
+            # 4e) 空 covered_hashes_json 或损坏哈希必须拒绝（P0-1）；manual_locked=1 但 source_content_hash 过期的待办必须拒绝（P0-2）
+            conn.execute(
+                "insert into stage_runs(run_key,date,stage,status,primary_hash,primary_json,covered_source_keys_json,covered_hashes_json,updated_ms) "
+                "values('2026-12-12:evening_base','2026-12-12','evening_base','done','ph_empty_h',?,?,?,1000)",
+                (
+                    json.dumps({"headline": "SECRET_EMPTY_HASH_BYPASS"}, ensure_ascii=False),
+                    json.dumps(["edited:sk:1"]),
+                    "{}",
+                ),
+            )
+            conn.execute(
+                "insert into todos(todo_id,date,stage,category,owner,commitment_level,title,due_date,source_key,source_content_hash,source_quote,manual_locked,status,updated_ms) "
+                "values('td_locked_stale','2026-12-12','work_base','work','me','explicit_me','SECRET_LOCKED_STALE_TODO','2027-02-01','edited:sk:1','OLD_SENSITIVE_HASH','SECRET_OLD_QUOTE',1,'synced',1000)"
+            )
+            # 4f) 跨午夜 23:59~00:01 (low=1) 原话与次日 00:00~00:01 私密标签重叠 -> 必须拦截（P0-4）
+            cross_priv_s = _ms("2026-12-14", 23, 59)
+            cross_priv_e = cross_priv_s + 120_000  # 2026-12-15 00:01
+            conn.execute(
+                "insert into utterance_ledger(date,source_key,device,start_ms,end_ms,ver,content_hash,who,text,draft,hide,low,category,bucket,status,updated_ms) "
+                "values('2026-12-14','cross_priv:1','d',?,?,'1','hcp','me','跨午夜句',0,0,1,'life','evening_base','active',1000)",
+                (cross_priv_s, cross_priv_e),
+            )
+            conn.execute(
+                "insert into stage_runs(run_key,date,stage,status,primary_hash,primary_json,covered_source_keys_json,covered_hashes_json,updated_ms) "
+                "values('2026-12-14:evening_base','2026-12-14','evening_base','done','ph_cp',?,?,?,1000)",
+                (
+                    json.dumps({"life_headline": "SECRET_CROSS_MIDNIGHT"}, ensure_ascii=False),
+                    json.dumps(["cross_priv:1"]),
+                    json.dumps({"cross_priv:1": "hcp"}),
+                ),
+            )
+
+        yconn2 = sqlite3.connect(str(self.yuyin_db))
+        yconn2.execute(
+            "insert into labels(a_ms, b_ms, private) values(?,?,1)",
+            (_ms("2026-12-15", 0, 0), _ms("2026-12-15", 0, 2)),
+        )
+        yconn2.commit()
+        yconn2.close()
 
         captured: list[tuple[str, str]] = []
         res = molo_mirror.run_self_mirror(
@@ -434,6 +521,7 @@ class TestSelfMirrorV144(unittest.TestCase):
         self.assertEqual(res["mirror"]["active_days"], 8)
         self.assertEqual(res["mirror"]["metrics"]["explicit_todos_count"], 8)
         prompt_text = captured[-1][1]
+        self.assertIn("ALLOWED_MANUAL_PB", prompt_text)
         for secret in (
             "SECRET_PRIVATE_HEADLINE",
             "SECRET_PRIVATE_TODO",
@@ -443,8 +531,39 @@ class TestSelfMirrorV144(unittest.TestCase):
             "SECRET_REVOKED_TODO",
             "SECRET_STALE_TODO",
             "SECRET_CHANGED_PB",
+            "SECRET_UNTRACED_DISTILL",
+            "SECRET_DISTILL_WITH_PRIV_CHILD",
+            "SECRET_BEFORE_TEXT_EDIT",
+            "SECRET_DRAFT_HEADLINE",
+            "SECRET_EMPTY_HASH_BYPASS",
+            "SECRET_LOCKED_STALE_TODO",
+            "SECRET_OLD_QUOTE",
+            "SECRET_CROSS_MIDNIGHT",
         ):
             self.assertNotIn(secret, prompt_text)
+
+        # 6b) 显式配置了 yuyin_db 却文件缺失，或仅设 MOLO_DATA 但目录无主库 -> 均必须 fail-closed（P0-3）
+        res_missing = molo_mirror.run_self_mirror(
+            store=self.store, cfg=self.cfg, output_dir=self.output_dir,
+            kind="snapshot", provider="codex", ref_date=dt.date(2026, 12, 15),
+            dry_run=True, yuyin_db_path=self.root / "nonexistent_yuyin.db",
+            runner_fn=self._make_fake_runner(captured),
+        )
+        self.assertFalse(res_missing["ok"])
+        self.assertEqual(res_missing["status"], "privacy_check_failed")
+
+        empty_data_dir = self.root / "empty_molo_data"
+        empty_data_dir.mkdir(exist_ok=True)
+        cfg_env_only = json.loads(json.dumps(self.cfg))
+        cfg_env_only.pop("paths", None)
+        with mock.patch.dict(os.environ, {"MOLO_DATA": str(empty_data_dir)}, clear=False):
+            res_env_miss = molo_mirror.run_self_mirror(
+                store=self.store, cfg=cfg_env_only, output_dir=self.output_dir,
+                kind="snapshot", provider="codex", ref_date=dt.date(2026, 12, 15),
+                dry_run=True, runner_fn=self._make_fake_runner(captured),
+            )
+            self.assertFalse(res_env_miss["ok"])
+            self.assertEqual(res_env_miss["status"], "privacy_check_failed")
 
         # 5) 推理期间用户新增排除标记 -> 提交前隐私指纹复核必须拦截（superseded_privacy_changed）
         def _mutate_privacy_midrun(_prov, _cmd, _payload):

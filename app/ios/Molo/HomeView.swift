@@ -29,9 +29,11 @@ struct HomeView: View {
     @AppStorage("finish") private var finish = "white"
     @AppStorage("pendantMode") private var pendantMode = "lanyard"
     @AppStorage("pendantName") private var pendantName = ""
+    @AppStorage("titleFontStyle") private var titleFontStyle = MoloTitleFont.serif.rawValue
+    @AppStorage("titleFontSize") private var titleFontSize = MoloTitleSize.medium.rawValue
+    @AppStorage("titleFontEffect") private var titleFontEffect = MoloTitleEffect.white.rawValue
     @Namespace private var modeNS
-    @State private var showRenameAlert = false
-    @State private var renameDraft = ""
+    @State private var showTitleEditor = false
 
     private var displayName: String {
         let s = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -72,17 +74,9 @@ struct HomeView: View {
         .sheet(isPresented: $showRhythm) { RhythmSheet(model: rhythm).presentationDetents([.large]) }
         .sheet(isPresented: $showMarks) { MarksSheet { a in showMarks = false; app.openScene = a; app.date = Date(); app.tab = 1 }.presentationDetents([.medium, .large]) }
         .sheet(isPresented: $showMarkEditor) { MoloMarkEditorSheet(defaultDate: Date()) { Task { await refreshTodayMarksCount(); await app.refreshToday() } }.presentationDetents([.large]) }
-        .alert("自定义吊坠名称", isPresented: $showRenameAlert) {
-            TextField("默认 Molo", text: $renameDraft)
-            Button("保存") {
-                pendantName = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            Button("恢复默认", role: .destructive) {
-                pendantName = ""
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("显示在设备页左上角，留空则显示 Molo。")
+        .sheet(isPresented: $showTitleEditor) {
+            MoloTitleStyleEditorSheet()
+                .presentationDetents([.large])
         }
         // 两个标签页可能同时存活，只有选中的页面轮询，避免慢请求相互作废。
         .task(id: app.tab) {
@@ -239,19 +233,17 @@ struct HomeView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center) {
                 Button {
-                    renameDraft = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    showRenameAlert = true
+                    showTitleEditor = true
                 } label: {
-                    let isASCII = displayName.unicodeScalars.allSatisfy { $0.isASCII }
-                    Text(verbatim: displayName)
-                        .font(.system(size: isASCII ? 26 : 22, weight: .semibold, design: isASCII ? .serif : .rounded))
-                        .tracking(isASCII ? 0.6 : 0.4)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.65)
-                        .shadow(color: Color(red: 0.06, green: 0.07, blue: 0.15).opacity(0.22), radius: 6, y: 2)
+                    MoloTitleBadgeView(
+                        text: displayName,
+                        fontStyle: MoloTitleFont.resolve(titleFontStyle),
+                        sizeTier: MoloTitleSize.resolve(titleFontSize),
+                        effect: MoloTitleEffect.resolve(titleFontEffect)
+                    )
                 }
                 .buttonStyle(.plain)
-                Spacer()
+                Spacer(minLength: 8)
                 Button { sheet = .link } label: {
                     HStack(spacing: 6) {
                         Circle().fill(r.dot ?? .white.opacity(0.5)).frame(width: 7, height: 7)
@@ -262,7 +254,9 @@ struct HomeView: View {
                     .background((bad ? Color.red.opacity(0.25) : Color.white.opacity(0.13)), in: Capsule())
                     .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 1))
                     .environment(\.colorScheme, .dark)
-                }.buttonStyle(.plain)
+                }
+                .buttonStyle(.plain)
+                .layoutPriority(1)
             }.padding(.bottom, 10)
             Button { sheet = .link } label: {
                 VStack(alignment: .leading, spacing: 0) {

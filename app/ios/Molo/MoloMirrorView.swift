@@ -109,6 +109,7 @@ final class MoloMirrorVM: ObservableObject {
 
     private let listPath = "/v1/molo/mirrors"
     private var loadGen: UInt64 = 0
+    private var sessionGen: UInt64 = 0
     private var pollTask: Task<Void, Never>?
 
     var allRecords: [MoloMirrorRecord] {
@@ -135,6 +136,7 @@ final class MoloMirrorVM: ObservableObject {
 
     func resetForModeChange() {
         loadGen &+= 1
+        sessionGen &+= 1
         pollTask?.cancel()
         pollTask = nil
         readiness = nil
@@ -187,6 +189,8 @@ final class MoloMirrorVM: ObservableObject {
         errorMsg = nil
         generating = true
         let startEpoch = MoloReviewCache.epoch
+        let startGen = sessionGen
+        let startedDemo = DemoV5.on
         var body: [String: Any] = ["kind": kind, "provider": provider, "alt_view": altView]
         if let month, !month.isEmpty { body["month"] = month }
         do {
@@ -196,9 +200,9 @@ final class MoloMirrorVM: ObservableObject {
                 as: MoloMirrorGenResp.self,
                 timeout: 15,
                 allowDemo: true,
-                markEpoch: DemoV5.on ? nil : startEpoch
+                markEpoch: startedDemo ? nil : startEpoch
             )
-            guard startEpoch == MoloReviewCache.epoch else { generating = false; return }
+            guard startEpoch == MoloReviewCache.epoch, startGen == sessionGen, DemoV5.on == startedDemo else { return }
             if DemoV5.on {
                 generating = false
                 statusNote = resp.message ?? "演示模式：人物志已更新"
@@ -210,25 +214,26 @@ final class MoloMirrorVM: ObservableObject {
                 ? "家里 Mac 正在用 \(modelLabel) 生成第二视角，约需 30–60 秒…"
                 : "家里 Mac 正在用 \(modelLabel) 整理你的人物志，约需 30–60 秒…"
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            startJobPolling(targetJobID: resp.job?.job_id ?? resp.job_id)
+            startJobPolling(targetJobID: resp.job?.job_id ?? resp.job_id, startGen: startGen)
         } catch {
-            guard startEpoch == MoloReviewCache.epoch else { return }
+            guard startEpoch == MoloReviewCache.epoch, startGen == sessionGen, DemoV5.on == startedDemo else { return }
             generating = false
             errorMsg = friendlyError(error.localizedDescription)
         }
     }
 
-    private func startJobPolling(targetJobID: String?) {
+    private func startJobPolling(targetJobID: String?, startGen: UInt64) {
         pollTask?.cancel()
         let startEpoch = MoloReviewCache.epoch
         pollTask = Task { @MainActor [weak self] in
             var ticks = 0
-            while let self, !Task.isCancelled, startEpoch == MoloReviewCache.epoch, !DemoV5.on, ticks < 135 {
+            while let self, !Task.isCancelled, startEpoch == MoloReviewCache.epoch, startGen == self.sessionGen, !DemoV5.on, ticks < 135 {
                 ticks += 1
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
-                guard !Task.isCancelled, startEpoch == MoloReviewCache.epoch else { return }
+                guard !Task.isCancelled, startEpoch == MoloReviewCache.epoch, startGen == self.sessionGen, !DemoV5.on else { return }
                 if let resp = try? await MoloAPI.get("/v1/molo/jobs", as: MoloJobsResp.self, timeout: 8, allowDemo: false, cacheResponse: false),
                    let jobs = resp.jobs {
+                    guard !Task.isCancelled, startEpoch == MoloReviewCache.epoch, startGen == self.sessionGen, !DemoV5.on else { return }
                     let match: MoloJobItem? = {
                         if let jid = targetJobID {
                             return jobs.first(where: { $0.job_id == jid })
@@ -254,13 +259,16 @@ final class MoloMirrorVM: ObservableObject {
                         await self.load()
                         return
                     }
-                } else if ServerLink.shared.active == nil {
-                    self.generating = false
-                    self.statusNote = "连接已断开，重连后自动同步最新人物志"
-                    return
+                } else {
+                    guard !Task.isCancelled, startEpoch == MoloReviewCache.epoch, startGen == self.sessionGen, !DemoV5.on else { return }
+                    if ServerLink.shared.active == nil {
+                        self.generating = false
+                        self.statusNote = "连接已断开，重连后自动同步最新人物志"
+                        return
+                    }
                 }
             }
-            if let self {
+            if let self, !Task.isCancelled, startEpoch == MoloReviewCache.epoch, startGen == self.sessionGen, !DemoV5.on {
                 self.generating = false
                 await self.load()
             }
@@ -281,162 +289,14 @@ final class MoloMirrorVM: ObservableObject {
     }
 }
 
-// MARK: - 「总结 → 周期」顶部独立入口卡片
+// MARK: - v1.4.5「总结 → 画像」平铺人物志主视图（封面 + 三客观刻度 + 连贯四段正文 + 底部统一折叠佐证）
 
 @MainActor
-struct MoloMirrorEntryCard: View {
+struct MoloMirrorTabView: View {
     @ObservedObject var vm: MoloMirrorVM
-    let onOpen: () -> Void
+    @Binding var selectedKey: String
+    @Binding var showAltView: Bool
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "person.crop.circle.badge.sparkles")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(V5.accent)
-                Text("AI 眼里的你")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(V5.ink)
-                if let rec = vm.featuredRecord, let p = rec.portrait {
-                    Text(p.rhythm_tag)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(V5.accent)
-                        .padding(.horizontal, 8).padding(.vertical, 2.5)
-                        .background(V5.accentSoft, in: Capsule())
-                }
-                Spacer()
-                if let rec = vm.featuredRecord {
-                    Text(rec.shortBadge)
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(V5.sub)
-                }
-            }
-
-            if vm.generating, let note = vm.statusNote {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(note).font(.system(size: 12.5)).foregroundStyle(V5.sub)
-                }
-                .padding(.vertical, 4)
-            } else if let rec = vm.featuredRecord, let p = rec.portrait {
-                Button(action: onOpen) {
-                    VStack(alignment: .leading, spacing: 9) {
-                        Text(p.one_liner)
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(V5.ink.opacity(0.9))
-                            .lineSpacing(3)
-                            .lineLimit(3)
-                            .multilineTextAlignment(.leading)
-
-                        if let m = rec.metrics {
-                            HStack(spacing: 12) {
-                                miniMetric(label: "工作占比", val: m.work_ratio_pct.map { "\($0)%" } ?? "—")
-                                miniMetric(label: "日均发言", val: m.avg_daily_speech_min.map { "\(Int($0.rounded()))分" } ?? "—")
-                                miniMetric(label: "周均承诺", val: m.weekly_explicit_todos.map { String(format: "%.1f项", $0) } ?? "—")
-                                Spacer()
-                                HStack(spacing: 2) {
-                                    Text("阅读人物志")
-                                    Image(systemName: "chevron.right").font(.system(size: 10.5, weight: .semibold))
-                                }
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(V5.accent)
-                            }
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            } else {
-                let rd = vm.readiness
-                let active30 = rd?.active_days_30d ?? 0
-                let autoNeed = rd?.min_monthly_auto_days ?? 20
-                let canSnap = rd?.can_generate_snapshot ?? false
-                let canPrev = rd?.can_generate_prev_monthly ?? false
-                VStack(alignment: .leading, spacing: 9) {
-                    Button(action: onOpen) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("每月一篇以「人」为中心的人物志：不打总分、不写工作流水账，连贯读完再展开日期原话核验。")
-                                .font(.system(size: 13)).foregroundStyle(V5.sub).lineSpacing(2.5)
-                                .multilineTextAlignment(.leading)
-                            HStack(spacing: 4) {
-                                Text("近 30 天已累计 \(active30)/\(autoNeed) 个有效复盘日")
-                                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                    .foregroundStyle(V5.sub)
-                                Spacer()
-                                Text("详情")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(V5.accent)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(V5.accent)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if canPrev || canSnap {
-                        HStack(spacing: 8) {
-                            if canPrev, let prevKey = rd?.prev_month_key {
-                                Button {
-                                    Task { await vm.generate(kind: "monthly", month: prevKey, provider: "codex") }
-                                } label: {
-                                    Text("生成上月正式篇")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 12).padding(.vertical, 6)
-                                        .background(V5.accent, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            if canSnap {
-                                Button {
-                                    Task { await vm.generate(kind: "snapshot", provider: "codex") }
-                                } label: {
-                                    Text("试看人物志")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(canPrev ? V5.accent : .white)
-                                        .padding(.horizontal, 12).padding(.vertical, 6)
-                                        .background(canPrev ? V5.accentSoft : V5.accent, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            Spacer()
-                        }
-                    } else {
-                        Text("满 \(rd?.min_snapshot_days ?? 7) 天解锁试看")
-                            .font(.system(size: 11.5)).foregroundStyle(V5.faint)
-                    }
-                }
-            }
-
-            if let err = vm.errorMsg {
-                Text(err).font(.system(size: 12)).foregroundStyle(V5.red)
-            }
-        }
-        .padding(15)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .porcelain(20)
-    }
-
-    private func miniMetric(label: String, val: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(val).font(.system(size: 13, weight: .bold).monospacedDigit()).foregroundStyle(V5.ink)
-            Text(label).font(.system(size: 10.5)).foregroundStyle(V5.faint)
-        }
-    }
-}
-
-// MARK: - 人物志完整阅读页（封面 + 三客观刻度 + 连贯四段正文 + 底部统一折叠佐证）
-
-@MainActor
-struct MoloMirrorSheet: View {
-    @ObservedObject var vm: MoloMirrorVM
-    @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var app: AppModel
-
-    @State private var selectedKey: String = ""
-    @State private var showAltView: Bool = false
     @State private var evidenceExpanded: Bool = false
     @State private var copiedShare: Bool = false
 
@@ -468,112 +328,130 @@ struct MoloMirrorSheet: View {
         alternateProviderCode == "gemini" ? "Gemini" : "Codex"
     }
 
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if vm.allRecords.count > 1 {
-                        periodSwitcher
-                    }
-                    if vm.generating, let note = vm.statusNote {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(note).font(.system(size: 13)).foregroundStyle(V5.sub)
-                        }
-                        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                        .porcelain(16)
-                    }
-                    if let err = vm.errorMsg {
-                        Button { vm.errorMsg = nil } label: {
-                            HStack {
-                                Text(err).font(.system(size: 12.5)).foregroundStyle(V5.red)
-                                Spacer()
-                                Image(systemName: "xmark").font(.system(size: 10.5, weight: .bold)).foregroundStyle(V5.red.opacity(0.7))
-                            }
-                            .padding(11).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(V5.redSoft, in: RoundedRectangle(cornerRadius: 12))
-                        }
-                        .buttonStyle(.plain)
-                    }
+    private var hasActionMenuItems: Bool {
+        (currentRecord?.portrait != nil)
+            || (vm.readiness?.can_generate_snapshot == true)
+            || (vm.readiness?.can_generate_prev_monthly == true)
+    }
 
-                    if let rec = currentRecord, let portrait = activePortrait {
-                        coverCard(rec: rec, portrait: portrait)
-                        if rec.alt_portrait != nil {
-                            Picker("观察视角", selection: $showAltView) {
-                                Text("\(rec.provider == "gemini" ? "Gemini" : "Codex") 主视角").tag(false)
-                                Text("\((rec.alt_provider ?? "gemini") == "gemini" ? "Gemini" : "Codex") 另一视角").tag(true)
-                            }
-                            .pickerStyle(.segmented)
-                        }
-                        proseCard(portrait: portrait)
-                        if !portrait.evidences.isEmpty {
-                            evidenceDrawer(portrait: portrait)
-                        }
-                        footerFootnote(rec: rec)
-                    } else {
-                        emptyCard
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            inlineHeader
+
+            if vm.allRecords.count > 1 {
+                periodSwitcher
+            }
+            if vm.generating, let note = vm.statusNote {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(note).font(.system(size: 13)).foregroundStyle(V5.sub)
+                }
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .porcelain(16)
+            }
+            if let err = vm.errorMsg {
+                Button { vm.errorMsg = nil } label: {
+                    HStack {
+                        Text(err).font(.system(size: 12.5)).foregroundStyle(V5.red)
+                        Spacer()
+                        Image(systemName: "xmark").font(.system(size: 10.5, weight: .bold)).foregroundStyle(V5.red.opacity(0.7))
                     }
+                    .padding(11).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(V5.redSoft, in: RoundedRectangle(cornerRadius: 12))
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .buttonStyle(.plain)
             }
-            .background(V5Background())
-            .navigationTitle("AI 眼里的你")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("完成") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        if let rec = currentRecord, rec.portrait != nil {
-                            Button {
-                                Task {
-                                    await vm.generate(
-                                        kind: rec.kind,
-                                        month: rec.isMonthly ? rec.month_key : nil,
-                                        provider: alternateProviderCode,
-                                        altView: true
-                                    )
-                                }
-                            } label: {
-                                Label("换个视角读我（\(alternateProviderLabel)）", systemImage: "sparkles.rectangle.stack")
-                            }
-                        }
-                        if vm.readiness?.can_generate_snapshot == true {
-                            Button {
-                                Task { await vm.generate(kind: "snapshot", provider: "codex") }
-                            } label: {
-                                Label("刷新近 30 天试看快照", systemImage: "arrow.clockwise")
-                            }
-                        }
-                        if let rd = vm.readiness, rd.can_generate_prev_monthly {
-                            Button {
-                                Task { await vm.generate(kind: "monthly", month: rd.prev_month_key, provider: "codex") }
-                            } label: {
-                                Label("生成 \(rd.prev_month_key) 正式人物志", systemImage: "calendar.badge.plus")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
+
+            if let rec = currentRecord, let portrait = activePortrait {
+                coverCard(rec: rec, portrait: portrait)
+                if rec.alt_portrait != nil {
+                    Picker("观察视角", selection: $showAltView) {
+                        Text("\(rec.provider == "gemini" ? "Gemini" : "Codex") 主视角").tag(false)
+                        Text("\((rec.alt_provider ?? "gemini") == "gemini" ? "Gemini" : "Codex") 另一视角").tag(true)
                     }
-                    .disabled(vm.generating)
+                    .pickerStyle(.segmented)
                 }
-            }
-            .onAppear {
-                if selectedKey.isEmpty, let first = vm.featuredRecord {
-                    selectedKey = first.mirror_key
+                proseCard(portrait: portrait)
+                if !portrait.evidences.isEmpty {
+                    evidenceDrawer(portrait: portrait)
                 }
-                Task { await vm.load() }
-            }
-            .onChange(of: app.daySession) { _, _ in
-                dismiss()
-            }
-            .onChange(of: selectedKey) { _, _ in
-                showAltView = false
-                evidenceExpanded = false
+                footerFootnote(rec: rec)
+            } else {
+                emptyCard
             }
         }
+        .onAppear {
+            if selectedKey.isEmpty, let first = vm.featuredRecord {
+                selectedKey = first.mirror_key
+            }
+        }
+        .onChange(of: selectedKey) { _, _ in
+            showAltView = false
+            evidenceExpanded = false
+        }
+    }
+
+    private var inlineHeader: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "person.crop.circle.badge.sparkles")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(V5.accent)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("AI 眼里的你")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(V5.ink)
+                if let rd = vm.readiness {
+                    Text("近 30 天已累计 \(rd.active_days_30d)/\(rd.min_monthly_auto_days) 个有效复盘日")
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(V5.sub)
+                }
+            }
+            Spacer()
+            if hasActionMenuItems {
+                Menu {
+                    if let rec = currentRecord, rec.portrait != nil {
+                        Button {
+                            Task {
+                                await vm.generate(
+                                    kind: rec.kind,
+                                    month: rec.isMonthly ? rec.month_key : nil,
+                                    provider: alternateProviderCode,
+                                    altView: true
+                                )
+                            }
+                        } label: {
+                            Label("换个视角读我（\(alternateProviderLabel)）", systemImage: "sparkles.rectangle.stack")
+                        }
+                    }
+                    if vm.readiness?.can_generate_snapshot == true {
+                        Button {
+                            Task { await vm.generate(kind: "snapshot", provider: "codex") }
+                        } label: {
+                            Label("刷新近 30 天试看快照", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    if let rd = vm.readiness, rd.can_generate_prev_monthly {
+                        Button {
+                            Task { await vm.generate(kind: "monthly", month: rd.prev_month_key, provider: "codex") }
+                        } label: {
+                            Label("生成 \(rd.prev_month_key) 正式人物志", systemImage: "calendar.badge.plus")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("更多")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .foregroundStyle(V5.accent)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(V5.accentSoft, in: Capsule())
+                }
+                .disabled(vm.generating)
+            }
+        }
+        .padding(.horizontal, 2)
     }
 
     private var periodSwitcher: some View {

@@ -16,8 +16,7 @@ struct SettingsView: View {
     @AppStorage("pendantMode") private var pendantMode = "lanyard"
     @AppStorage("pendantName") private var pendantName = ""
     @AppStorage("appAppearance") private var appAppearance = "system"
-    @State private var showRenameAlert = false
-    @State private var renameDraft = ""
+    @State private var showTitleEditor = false
 
     private var pendantDisplayName: String {
         let s = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -74,10 +73,9 @@ struct SettingsView: View {
                 Section {
                     NavigationLink(value: "hw") { SettingRow(icon: "dot.radiowaves.left.and.right", color: V5.accent, title: "硬件", value: String(localized: "Molo 吊坠")) }
                     Button {
-                        renameDraft = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        showRenameAlert = true
+                        showTitleEditor = true
                     } label: {
-                        SettingRow(icon: "tag.fill", color: V5.accent, title: "吊坠名称", value: pendantDisplayName)
+                        SettingRow(icon: "tag.fill", color: V5.accent, title: "吊坠名称与字体", value: pendantDisplayName)
                     }
                     .buttonStyle(.plain)
                     NavigationLink(value: "home") { SettingRow(icon: "house.fill", color: .gray, title: "家里的电脑", value: link.summary.0, dot: [Color.green, .orange, .red][link.summary.1]) }
@@ -112,17 +110,9 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(V5Background())
             .navigationTitle("设置")
-            .alert("自定义吊坠名称", isPresented: $showRenameAlert) {
-                TextField("默认 Molo", text: $renameDraft)
-                Button("保存") {
-                    pendantName = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                Button("恢复默认", role: .destructive) {
-                    pendantName = ""
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("显示在设备页左上角，留空则显示 Molo。")
+            .sheet(isPresented: $showTitleEditor) {
+                MoloTitleStyleEditorSheet()
+                    .presentationDetents([.large])
             }
             .navigationDestination(for: String.self) { p in
                 Group {
@@ -163,6 +153,18 @@ struct DisplaySettingsView: View {
     @AppStorage("appAppearance") private var appAppearance = "system"
     @AppStorage("todayFocusOnly") private var focusOnly = true
     @AppStorage("xrayMode") private var xray = false
+    @AppStorage("pendantName") private var pendantName = ""
+    @AppStorage("titleFontStyle") private var titleFontStyle = MoloTitleFont.serif.rawValue
+    @AppStorage("titleFontSize") private var titleFontSize = MoloTitleSize.medium.rawValue
+    @State private var showTitleEditor = false
+
+    private var titleSummary: String {
+        let name = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shown = name.isEmpty ? "Molo" : name
+        let font = MoloTitleFont.resolve(titleFontStyle).shortName
+        let sz = MoloTitleSize.resolve(titleFontSize).label
+        return "\(shown) · \(font) · \(sz)"
+    }
 
     var body: some View {
         List {
@@ -177,6 +179,28 @@ struct DisplaySettingsView: View {
             } header: { Text("界面外观") }
 
             Section {
+                Button {
+                    showTitleEditor = true
+                } label: {
+                    HStack {
+                        Label("左上角名称与字体", systemImage: "textformat")
+                            .foregroundStyle(V5.ink)
+                        Spacer()
+                        Text(titleSummary)
+                            .font(.system(size: 13))
+                            .foregroundStyle(V5.sub)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(V5.faint)
+                    }
+                }
+                .buttonStyle(.plain)
+            } header: { Text("设备页左上角标题") } footer: {
+                Text("仅自定义设备页左上角名称的字体、字号与字效；App 其余文字保持系统默认。")
+            }
+
+            Section {
                 Toggle("今日页默认只看重点", isOn: $focusOnly)
                 Toggle("默认开启 X-Ray 透视", isOn: $xray)
             } header: { Text("今日页默认显示") } footer: {
@@ -184,6 +208,10 @@ struct DisplaySettingsView: View {
             }
         }
         .navigationTitle("显示与外观").navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showTitleEditor) {
+            MoloTitleStyleEditorSheet()
+                .presentationDetents([.large])
+        }
     }
 }
 

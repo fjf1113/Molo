@@ -861,7 +861,7 @@ def sync_utterance_ledger(
             )
             conn.execute(
                 "update playbook_cards set source_changed_note=1 "
-                "where date=? and source_key=? and status in ('approved','dismissed')",
+                "where date=? and source_key=? and status in ('approved','dismissed','merged')",
                 (date_str, skey),
             )
             invalidated_cards += (p1.rowcount or 0) + (p2.rowcount or 0)

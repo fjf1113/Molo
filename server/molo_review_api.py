@@ -1290,7 +1290,7 @@ def _sync_validate_mirror_request(
     store = molo_state.MoloStateStore(state_dir)
     rd = molo_mirror.compute_mirror_readiness(store, cfg)
     tz = molo_mirror._tz_from_cfg(cfg)
-    ydb = molo_mirror._resolve_yuyin_db_path(cfg)
+    ydb, ydb_must_exist = molo_mirror._resolve_yuyin_db_path(cfg)
 
     if kind == "monthly":
         mk = month_key or str(rd["prev_month_key"])
@@ -1324,7 +1324,7 @@ def _sync_validate_mirror_request(
 
     with store.read_tx() as conn:
         ws, we = molo_mirror._window_ms_bounds(check_s, check_e, tz)
-        ok_ex, ex = molo_mirror._load_window_exclusion_spans(conn, ws, we, ydb)
+        ok_ex, ex = molo_mirror._load_window_exclusion_spans(conn, ws, we, ydb, must_exist=ydb_must_exist)
         if not ok_ex:
             return 503, {"error": "privacy_check_failed"}
         pub = molo_mirror._load_public_ledger_map(conn, check_s, check_e, ex)

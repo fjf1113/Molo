@@ -543,7 +543,7 @@ struct MoloReviewsView: View {
     @ObservedObject private var remPrefs = MoloReminderPrefsStore.shared
     @ObservedObject private var serverLink = ServerLink.shared
 
-    @State private var topTab: Int = 0          // 0 每日 · 1 周期（周/月/年/自定义） · 2 经验库
+    @State private var topTab: Int = 0          // 0 每日 · 1 周期 · 2 经验 · 3 画像
     @State private var dailyType: Int = 0       // 0 工作 · 1 生活 · 2 待办 · 3 标记
     @State private var modelTab: Int = 0        // 0 主视角 · 1 Gemini
     @State private var periodicType: String = "weekly"
@@ -551,6 +551,8 @@ struct MoloReviewsView: View {
     @State private var customEndDate: Date = Date()
     @State private var customTopic: String = ""
     @State private var playbookCat: String = "work"
+    @State private var mirrorSelectedKey: String = ""
+    @State private var mirrorShowAltView: Bool = false
 
     @State private var showMarkEditor = false
     @State private var editingMark: MoloContextMark? = nil
@@ -558,24 +560,30 @@ struct MoloReviewsView: View {
     @State private var editingCard: MoloPlaybookCard?
     @State private var showCreatePlaybook = false
     @State private var chatTarget: MoloChatTarget? = nil
-    @State private var showMirrorSheet = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 topBar
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        banners
-                        mainContent
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Color.clear.frame(height: 0).id("molo-reviews-top")
+                            banners
+                            mainContent
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .padding(.bottom, 24)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .padding(.bottom, 24)
-                }
-                .refreshable {
-                    await vm.loadOverview(selectDate: vm.selectedDate)
-                    if topTab == 1 { await vm.loadPeriodic(type: periodicType) }
+                    .refreshable {
+                        await vm.loadOverview(selectDate: vm.selectedDate)
+                        if topTab == 1 { await vm.loadPeriodic(type: periodicType) }
+                        if topTab == 3 { await mirrorVM.load() }
+                    }
+                    .onChange(of: topTab) { _, _ in
+                        scrollProxy.scrollTo("molo-reviews-top", anchor: .top)
+                    }
                 }
             }
             .background(V5Background())
@@ -614,10 +622,6 @@ struct MoloReviewsView: View {
         }
         .sheet(item: $chatTarget) { target in
             MoloChatView(date: target.date, stage: target.stage)
-                .presentationDetents([.large])
-        }
-        .sheet(isPresented: $showMirrorSheet) {
-            MoloMirrorSheet(vm: mirrorVM)
                 .presentationDetents([.large])
         }
         .task {
@@ -662,7 +666,8 @@ struct MoloReviewsView: View {
         }
         .onChange(of: app.daySession) { _, _ in
             chatTarget = nil
-            showMirrorSheet = false
+            mirrorSelectedKey = ""
+            mirrorShowAltView = false
             let todayKey = MoloMeta.dateKey(Date())
             vm.resetForModeChange(selectDate: todayKey)
             mirrorVM.resetForModeChange()
@@ -707,12 +712,14 @@ struct MoloReviewsView: View {
             Picker("分区", selection: $topTab) {
                 Text("每日").tag(0)
                 Text("周期").tag(1)
-                Text(vm.pendingInboxTotal > 0 ? "经验(\(vm.pendingInboxTotal))" : "经验库").tag(2)
+                Text("经验").tag(2)
+                Text("画像").tag(3)
             }
             .pickerStyle(.segmented)
             .onChange(of: topTab) { _, t in
                 if t == 1 { Task { await vm.loadPeriodic(type: periodicType) } }
                 if t == 2 && vm.pendingInboxTotal > 0 { playbookCat = "inbox" }
+                if t == 3 { Task { await mirrorVM.load() } }
             }
         }
         .padding(.horizontal, 16)
@@ -802,6 +809,13 @@ struct MoloReviewsView: View {
         switch topTab {
         case 0: dailySection
         case 1: periodicSection
+        case 2: playbookSection
+        case 3:
+            MoloMirrorTabView(
+                vm: mirrorVM,
+                selectedKey: $mirrorSelectedKey,
+                showAltView: $mirrorShowAltView
+            )
         default: playbookSection
         }
     }
@@ -1018,10 +1032,6 @@ struct MoloReviewsView: View {
         let labelMap = ["weekly": "周报", "monthly": "月报", "yearly": "年报", "custom": "自定义区间复盘"]
         let curLabel = labelMap[periodicType] ?? "周期复盘"
         return VStack(alignment: .leading, spacing: 12) {
-            MoloMirrorEntryCard(vm: mirrorVM) {
-                showMirrorSheet = true
-            }
-
             Picker("周期", selection: $periodicType) {
                 Text("周报").tag("weekly")
                 Text("月报").tag("monthly")

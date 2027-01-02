@@ -20,3 +20,5 @@ It builds upon and acknowledges the following open-source projects — each upst
 | wavesurfer.js 8.1.1 | `server/admin/vendor/` | https://github.com/katspaugh/wavesurfer.js | BSD-3-Clause |
 | FullCalendar 6.1.22 | `server/admin/vendor/` | https://github.com/fullcalendar/fullcalendar | MIT |
 | **Three.js r187** (Copyright © 2010–2026 three.js authors) | bundled in `app/ios/Molo/pendant3d.js` | https://github.com/mrdoob/three.js | MIT |
+| **Ma Shan Zheng** (马善政毛笔楷书，Google Fonts) | bundled in `app/ios/Molo/Fonts/MaShanZheng-Regular.ttf` (`OFL-MaShanZheng.txt`) | https://github.com/google/fonts/tree/main/ofl/mashanzheng | SIL OFL 1.1 |
+| **ZCOOL KuaiLe** (站酷快乐体，Google Fonts) | bundled in `app/ios/Molo/Fonts/ZCOOLKuaiLe-Regular.ttf` (`OFL-ZCOOLKuaiLe.txt`) | https://github.com/google/fonts/tree/main/ofl/zcoolkuaile | SIL OFL 1.1 |
