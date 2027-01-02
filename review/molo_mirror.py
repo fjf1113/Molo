@@ -1366,10 +1366,10 @@ def run_self_mirror(
         quotas = llm_cfg.get("quotas") or {}
         if prov == "codex":
             lim = max(1, min(10, int(quotas.get("codex_daily_logical_limit", 5))))
-            eff_lim = max(1, lim - 2) if auto_mode else lim
+            eff_lim = max(0, lim - 2) if auto_mode else lim
         else:
             lim = max(1, min(10, int(quotas.get("gemini_daily_logical_limit", 5))))
-            eff_lim = max(1, lim - 2) if auto_mode else lim
+            eff_lim = max(0, lim - 2) if auto_mode else lim
         lres = store.reserve_logical_stage(
             provider=prov,
             quota_day_key=today_str,

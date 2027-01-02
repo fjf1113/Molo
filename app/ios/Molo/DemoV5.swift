@@ -1563,7 +1563,7 @@ enum DemoV5 {
             "gaps": [["a": at(18, 0), "b": at(18, 30), "min": 30, "why": "吊坠补电（30 分钟）", "open": false]],
             "funnel": ["recorded_ms": 11_520_000, "speech_ms": 4_320_000, "scenes": 6, "sparks": 0, "insights": 0, "noise_pct": 63],
             "rescue": rescue,
-            "server": ["version": "1.4.7", "engine": "accurate", "model": "", "retain_days": 30, "asr": "Qwen3-ASR"],
+            "server": ["version": "1.4.8", "engine": "accurate", "model": "", "retain_days": 30, "asr": "Qwen3-ASR"],
         ]
     }
 }

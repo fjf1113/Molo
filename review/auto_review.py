@@ -856,7 +856,7 @@ def evaluate_and_run(
                 prev_mk = str(rd_m["prev_month_key"])
                 fail_ev_key = f"mirror_auto_fail:{prev_mk}"
                 cooldown_ok = True
-                now_ms_val = int(time.time() * 1000)
+                now_ms_val = int(now_ts * 1000) if now_dt is not None else now_ms()
                 with store.read_tx() as conn:
                     fr = conn.execute(
                         "select created_ms from day_events where event_key=?", (fail_ev_key,)
@@ -866,7 +866,7 @@ def evaluate_and_run(
                 c_quotas = (cfg.get("llm") or {}).get("quotas") or {}
                 c_lim_m = max(1, min(10, int(c_quotas.get("codex_daily_logical_limit", 5))))
                 q_c = store.get_quota_snapshot("codex", today_str)
-                quota_headroom = (q_c["logical_used"] + q_c["logical_reserved"]) <= max(0, c_lim_m - 2)
+                quota_headroom = (q_c["logical_used"] + q_c["logical_reserved"]) < max(0, c_lim_m - 2)
                 if (
                     cooldown_ok
                     and quota_headroom
@@ -879,33 +879,42 @@ def evaluate_and_run(
                         def _wrap_runner(prov, cmd, stdin_payload, timeout_sec, env):
                             return llm_runner_fn(cmd, stdin_payload, True, timeout_sec, env)
                         wrapped_runner = _wrap_runner
-                    m_res = molo_mirror.run_self_mirror(
-                        store=store,
-                        cfg=cfg,
-                        output_dir=output_dir,
-                        kind="monthly",
-                        month_key=prev_mk,
-                        provider="codex",
-                        alt_view=False,
-                        auto_mode=True,
-                        ref_date=today,
-                        dry_run=False,
-                        force_mock_llm=False,
-                        fence_token=fence_token,
-                        lease_owner=lease_owner,
-                        runner_fn=wrapped_runner,
-                    )
-                    if not m_res.get("ok"):
+                    try:
+                        m_res = molo_mirror.run_self_mirror(
+                            store=store,
+                            cfg=cfg,
+                            output_dir=output_dir,
+                            kind="monthly",
+                            month_key=prev_mk,
+                            provider="codex",
+                            alt_view=False,
+                            auto_mode=True,
+                            ref_date=today,
+                            dry_run=False,
+                            force_mock_llm=False,
+                            fence_token=fence_token,
+                            lease_owner=lease_owner,
+                            runner_fn=wrapped_runner,
+                        )
+                    except Exception as m_call_exc:  # noqa: BLE001
+                        m_res = {
+                            "ok": False,
+                            "status": "error",
+                            "reason": type(m_call_exc).__name__,
+                        }
+                    if not m_res.get("ok") and m_res.get("status") != "deferred_quota":
+                        fail_ms_val = int(now_ts * 1000) if now_dt is not None else now_ms()
                         with store.write_tx() as conn:
-                            conn.execute(
-                                "insert into day_events(event_key, date, kind, payload_json, created_ms) values(?,?,?,?,?) "
-                                "on conflict(event_key) do update set payload_json=excluded.payload_json, created_ms=excluded.created_ms",
-                                (
-                                    fail_ev_key, today_str, "mirror_auto_fail",
-                                    json.dumps({"status": m_res.get("status"), "reason": m_res.get("reason")}, ensure_ascii=False),
-                                    now_ms_val,
-                                ),
-                            )
+                            if store.assert_lease_in_tx(conn, "auto_review", lease_owner, fence_token):
+                                conn.execute(
+                                    "insert into day_events(event_key, date, kind, payload_json, created_ms) values(?,?,?,?,?) "
+                                    "on conflict(event_key) do update set date=excluded.date, payload_json=excluded.payload_json, created_ms=excluded.created_ms",
+                                    (
+                                        fail_ev_key, today_str, "mirror_auto_fail",
+                                        json.dumps({"status": m_res.get("status"), "reason": m_res.get("reason")}, ensure_ascii=False),
+                                        fail_ms_val,
+                                    ),
+                                )
                     report["actions"].append({
                         "kind": "self_mirror_monthly",
                         "month_key": prev_mk,

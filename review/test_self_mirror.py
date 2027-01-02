@@ -664,6 +664,145 @@ class TestSelfMirrorV144(unittest.TestCase):
         rec_after = self.store.get_self_mirror("monthly:2026-12")
         self.assertIsNone(rec_after.get("alt_portrait"))
 
+    def test_05_auto_review_monthly_mirror_no_nameerror_and_cooldown(self) -> None:
+        import auto_review
+
+        tz = dt.timezone(dt.timedelta(hours=8))
+
+        def _fake_fetch(_cfg, path: str) -> dict:
+            if path.startswith("/v1/overview"):
+                return {"status": {"asr_ok": True, "pending_ms": 0}, "days": []}
+            if path == "/v1/status":
+                return {"ok": True, "asr_ok": True, "rebuild": {"running": False}}
+            if path.startswith("/v1/day"):
+                return {"utterances": [], "labels": [], "context_marks": [], "rev": 1, "fp": "empty"}
+            if path.startswith("/v1/track"):
+                return {"points": []}
+            if path.startswith("/v1/rules"):
+                return {"rules": []}
+            if path.startswith("/v1/molo/readiness"):
+                return {"audio_ready": False, "reason": "no_audio"}
+            raise AssertionError(f"unexpected fetch path: {path}")
+
+        # 1) 上月不足 20 天（10 天）：月初 1-5 日走 auto_review 不应抛 NameError，也不应触发人物志
+        self._seed_month(2026, 12, days=10, work_min_per_day=30, life_min_per_day=30, explicit_todos=5)
+        rep1 = auto_review.evaluate_and_run(
+            self.cfg, self.state_dir, self.output_dir,
+            now_dt=dt.datetime(2027, 1, 2, 10, 0, tzinfo=tz),
+            dry_run=False, force_mock_llm=False, fetcher=_fake_fetch,
+        )
+        mirror_acts_1 = [a for a in rep1["actions"] if a.get("kind") == "self_mirror_monthly"]
+        self.assertEqual(mirror_acts_1, [], rep1)
+
+        # 2) 满 20 天 + 额度边界测试：(used=2, reserved=1) 达到 limit-2=3 时应安静跳过
+        state_dir2 = self.root / "state_full"
+        self.store = MoloStateStore(state_dir2)
+        self._seed_month(2026, 12, days=20, work_min_per_day=30, life_min_per_day=30, explicit_todos=5)
+        cfg_q = json.loads(json.dumps(self.cfg))
+        cfg_q["llm"]["quotas"]["codex_daily_logical_limit"] = 5
+        with self.store.write_tx() as conn:
+            conn.execute(
+                "insert into quota_ledger(provider, day_key, logical_used, logical_reserved, physical_attempted, physical_succeeded, reserved, updated_ms) "
+                "values('codex', '2027-01-02', 2, 1, 2, 2, 0, 1000) "
+                "on conflict(provider, day_key) do update set logical_used=2, logical_reserved=1"
+            )
+        calls: list[int] = []
+
+        def _counting_fail_runner(cmd, stdin_payload, use_stdin, timeout_sec, env):
+            calls.append(1)
+            return 1, "", "boom"
+
+        rep_q = auto_review.evaluate_and_run(
+            cfg_q, state_dir2, self.output_dir,
+            now_dt=dt.datetime(2027, 1, 2, 10, 10, tzinfo=tz),
+            dry_run=False, force_mock_llm=False, fetcher=_fake_fetch,
+            llm_runner_fn=_counting_fail_runner,
+        )
+        self.assertEqual([a for a in rep_q["actions"] if a.get("kind") == "self_mirror_monthly"], [], rep_q)
+        self.assertEqual(calls, [])
+
+        # 3) deferred_quota 竞争不写冷却；异常路径写冷却；失租不写冷却
+        with self.store.write_tx() as conn:
+            conn.execute("update quota_ledger set logical_used=2, logical_reserved=0 where provider='codex' and day_key='2027-01-02'")
+
+        with mock.patch.object(
+            molo_mirror, "run_self_mirror",
+            return_value={"ok": False, "status": "deferred_quota", "reason": "quota_race"},
+        ):
+            rep_dq = auto_review.evaluate_and_run(
+                cfg_q, state_dir2, self.output_dir,
+                now_dt=dt.datetime(2027, 1, 2, 10, 12, tzinfo=tz),
+                dry_run=False, force_mock_llm=False, fetcher=_fake_fetch,
+            )
+            self.assertEqual(len([a for a in rep_dq["actions"] if a.get("kind") == "self_mirror_monthly"]), 1)
+        with self.store.read_tx() as conn:
+            self.assertIsNone(conn.execute("select 1 from day_events where event_key='mirror_auto_fail:2026-12'").fetchone())
+
+        def _steal_lease_then_fail(**_kwargs):
+            with self.store.write_tx() as conn:
+                conn.execute(
+                    "update scheduler_lease set owner='other-owner', fence_token=fence_token+1 where lease_name='auto_review'"
+                )
+            return {"ok": False, "status": "failed_retryable", "reason": "lost_lease"}
+
+        with mock.patch.object(molo_mirror, "run_self_mirror", side_effect=_steal_lease_then_fail):
+            auto_review.evaluate_and_run(
+                cfg_q, state_dir2, self.output_dir,
+                now_dt=dt.datetime(2027, 1, 2, 10, 13, tzinfo=tz),
+                dry_run=False, force_mock_llm=False, fetcher=_fake_fetch,
+            )
+        with self.store.read_tx() as conn:
+            self.assertIsNone(conn.execute("select 1 from day_events where event_key='mirror_auto_fail:2026-12'").fetchone())
+        with self.store.write_tx() as conn:
+            conn.execute("delete from scheduler_lease where lease_name='auto_review'")
+
+        with mock.patch.object(molo_mirror, "run_self_mirror", side_effect=OSError("sandbox_io_err")):
+            rep_exc = auto_review.evaluate_and_run(
+                cfg_q, state_dir2, self.output_dir,
+                now_dt=dt.datetime(2027, 1, 2, 10, 15, 0, tzinfo=tz),
+                dry_run=False, force_mock_llm=False, fetcher=_fake_fetch,
+            )
+            ma_exc = [a for a in rep_exc["actions"] if a.get("kind") == "self_mirror_monthly"]
+            self.assertEqual(len(ma_exc), 1)
+            self.assertEqual(ma_exc[0]["reason"], "OSError")
+
+        # 4) 精确 6h 冷却边界：5h59m59s 拦截，满 6h 放行并成功落库，成功后再次调度幂等不重复调模型
+        rep_cool = auto_review.evaluate_and_run(
+            cfg_q, state_dir2, self.output_dir,
+            now_dt=dt.datetime(2027, 1, 2, 16, 14, 59, tzinfo=tz),
+            dry_run=False, force_mock_llm=False, fetcher=_fake_fetch,
+            llm_runner_fn=_counting_fail_runner,
+        )
+        self.assertEqual([a for a in rep_cool["actions"] if a.get("kind") == "self_mirror_monthly"], [], rep_cool)
+        self.assertEqual(calls, [])
+
+        captured: list[tuple[str, str]] = []
+        base_runner = self._make_fake_runner(captured)
+
+        def _ok_auto_runner(cmd, stdin_payload, use_stdin, timeout_sec, env):
+            return base_runner("codex", cmd, stdin_payload, timeout_sec, env)
+
+        rep_ok = auto_review.evaluate_and_run(
+            cfg_q, state_dir2, self.output_dir,
+            now_dt=dt.datetime(2027, 1, 2, 16, 15, 0, tzinfo=tz),
+            dry_run=False, force_mock_llm=False, fetcher=_fake_fetch,
+            llm_runner_fn=_ok_auto_runner,
+        )
+        ma_ok = [a for a in rep_ok["actions"] if a.get("kind") == "self_mirror_monthly"]
+        self.assertEqual(len(ma_ok), 1, rep_ok)
+        self.assertTrue(ma_ok[0]["ok"], ma_ok)
+        self.assertEqual(len(captured), 1)
+        self.assertIsNotNone(self.store.get_self_mirror("monthly:2026-12"))
+
+        rep_idem = auto_review.evaluate_and_run(
+            cfg_q, state_dir2, self.output_dir,
+            now_dt=dt.datetime(2027, 1, 2, 23, 0, 0, tzinfo=tz),
+            dry_run=False, force_mock_llm=False, fetcher=_fake_fetch,
+            llm_runner_fn=_ok_auto_runner,
+        )
+        self.assertEqual([a for a in rep_idem["actions"] if a.get("kind") == "self_mirror_monthly"], [], rep_idem)
+        self.assertEqual(len(captured), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
