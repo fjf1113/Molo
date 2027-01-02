@@ -91,7 +91,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -778,6 +778,8 @@ MOLO_ADMIN_OR_MASTER_ONLY = frozenset({
     "/v1/molo/chat/job",
     "/v1/molo/chat/cancel",
     "/v1/molo/chat/clear",
+    "/v1/molo/mirrors",
+    "/v1/molo/mirrors/generate",
 })
 READONLY_AGENT_ALLOWED = frozenset({
     ("GET", "/v1/day"),
@@ -880,7 +882,8 @@ ADMIN_API = {("GET", "/v1/day"), ("GET", "/v1/days"), ("GET", "/v1/audio"), ("GE
              ("GET", "/v1/molo/periodic"), ("POST", "/v1/molo/periodic/generate"), ("POST", "/v1/molo/periodic/delete"),
              ("GET", "/v1/molo/reminder_prefs"), ("POST", "/v1/molo/reminder_prefs"),
              ("GET", "/v1/molo/chat/session"), ("POST", "/v1/molo/chat/messages"),
-             ("GET", "/v1/molo/chat/job"), ("POST", "/v1/molo/chat/cancel"), ("POST", "/v1/molo/chat/clear")}
+             ("GET", "/v1/molo/chat/job"), ("POST", "/v1/molo/chat/cancel"), ("POST", "/v1/molo/chat/clear"),
+             ("GET", "/v1/molo/mirrors"), ("POST", "/v1/molo/mirrors/generate")}
 ADMIN_HEADERS = {"Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
                  "X-Robots-Tag": "noindex", "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'"}
 
@@ -4941,6 +4944,16 @@ async def post_molo_chat_clear(req: web.Request):
     return await molo_chat.handle_clear_session(req, Path(DB_PATH))
 
 
+async def get_molo_mirrors(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_list_mirrors(req)
+
+
+async def post_molo_mirrors_generate(req: web.Request):
+    import molo_review_api
+    return await molo_review_api.handle_generate_mirror(req)
+
+
 async def get_status(req: web.Request):
     last = db.execute("select max(end_ms) from chunks").fetchone()[0]
     last_rx_row = db.execute("select start_ms from chunks order by received_ms desc limit 1").fetchone()
@@ -6636,7 +6649,9 @@ def main():
                     web.post("/v1/molo/chat/messages", post_molo_chat_messages),
                     web.get("/v1/molo/chat/job", get_molo_chat_job),
                     web.post("/v1/molo/chat/cancel", post_molo_chat_cancel),
-                    web.post("/v1/molo/chat/clear", post_molo_chat_clear)])
+                    web.post("/v1/molo/chat/clear", post_molo_chat_clear),
+                    web.get("/v1/molo/mirrors", get_molo_mirrors),
+                    web.post("/v1/molo/mirrors/generate", post_molo_mirrors_generate)])
     log(f"Molo 服务 {VERSION} 启动：0.0.0.0:{PORT}，数据在 {DATA}，转写走 {ASR}（备用 {VOICE}）")
     web.run_app(app, host="0.0.0.0", port=PORT, print=None)
 

@@ -689,6 +689,10 @@ enum DemoV5 {
             o = generateDemoPeriodic(json)
         case ("POST", "/v1/molo/periodic/delete"):
             o = deleteDemoPeriodic(json)
+        case ("GET", "/v1/molo/mirrors"):
+            o = demoMirrorsResponse()
+        case ("POST", "/v1/molo/mirrors/generate"):
+            o = ["ok": true, "already_running": false, "message": "演示模式：人物志已更新"]
         case ("POST", "/v1/molo/reviews/rerun"):
             o = ["ok": true, "already_running": false, "message": "演示模式：已刷新复盘视图"]
 
@@ -1223,6 +1227,85 @@ enum DemoV5 {
         return ["ok": true, "deleted": true]
     }
 
+    private static func demoMirrorsResponse() -> [String: Any] {
+        let demoPortrait: [String: Any] = [
+            "rhythm_tag": "稳步收口",
+            "rhythm_note": "这段时间重心集中在核心方案收敛，整体节奏偏务实克制。",
+            "one_liner": "你习惯在动手前先把边界和验收标准对齐，遇到模糊事项会主动拆成可落地的步骤；在亲密关系里，有时会下意识先给方案再顾及情绪。",
+            "sections": [
+                ["key": "care", "title": "你最近真正在意什么", "body": "这期间你把大部分心力都放在把复杂方案真正收口上，对空泛讨论容忍度偏低；一旦判断某个方向核心场景不成立，止损相当果断。"],
+                ["key": "relate", "title": "你如何与人相处", "body": "在工作里你表达直接、边界感清晰，习惯先把前提条件讲透；面对亲近的人语气明显放松，但遇到分歧仍倾向先讲道理。"],
+                ["key": "tension", "title": "你内心的拉扯与反差", "body": "嘴上常提醒自己少折腾新工具，但真碰到能解决实际痛点的方案还是会钻到底；答应别人的事收口很快，答应自己的休息安排则更容易往后延。"],
+                ["key": "shift", "title": "正在松动的习惯与一面镜子", "body": "这几周你已经开始在接新任务前主动确认截止时间；值得留心的是，对方抱怨琐事时不妨先停几秒接住情绪，再一起商量做法。"],
+            ],
+            "evidences": [
+                ["section": "care", "date": dayKey(-1), "fact": "评估某工具核心场景不成立后当场决定暂停折腾", "counter": ""],
+                ["section": "relate", "date": dayKey(-2), "fact": "跨组对齐时先复述对方顾虑，再把交付拆成两步", "counter": "居家对话里先提了整理建议，略过了陪伴需求"],
+            ],
+            "share_summary": "务实导向、重视边界与落地，偏好清晰直接的沟通方式；遇到复杂问题习惯拆步推进并快速止损无效折腾，在私人关系中正在练习先共情再给方案。",
+        ]
+        let altPortrait: [String: Any] = [
+            "rhythm_tag": "探索转向",
+            "rhythm_note": "在持续交付的同时，也在快速筛选更顺手的工作与生活方式。",
+            "one_liner": "（Gemini 另一视角）你对效率与真实反馈极其敏感，愿意为长期顺手投入前期打磨，但有时会因为想一次做到位而给自己叠加隐性压力。",
+            "sections": [
+                ["key": "care", "title": "你最近真正在意什么", "body": "你最看重的是「真能用得上」而不是形式完整，遇到好工具愿意深挖，遇到伪需求也能迅速放弃。"],
+                ["key": "relate", "title": "你如何与人相处", "body": "你在熟悉的环境里松弛直接，对外协作则格外在意承诺是否清晰，避免事后扯皮。"],
+                ["key": "tension", "title": "你内心的拉扯与反差", "body": "一边想把生活做减法，一边又很难放过顺手优化的细节，这种拉扯其实是你持续进化的来源。"],
+                ["key": "shift", "title": "正在松动的习惯与一面镜子", "body": "你开始有意识地区分“必须今天收口”和“可以放一放”，这是节奏变稳的好信号。"],
+            ],
+            "evidences": [
+                ["section": "tension", "date": dayKey(-1), "fact": "嘴上说先休息，实际又顺手排查完一个边界细节", "counter": "对确认无效的方向果断停止投入"],
+            ],
+            "share_summary": "对实际效用敏感、偏好减法与清晰边界，擅长把复杂问题拆解落地，习惯用持续迭代打磨日常工具与协作节奏。",
+        ]
+        let snap: [String: Any] = [
+            "mirror_key": "snapshot:latest",
+            "kind": "snapshot",
+            "month_key": "",
+            "start_date": dayKey(-29),
+            "end_date": dayKey(-1),
+            "active_days": 13,
+            "status": "done",
+            "provider": "codex",
+            "model": "gpt-6.3-astra",
+            "metrics": [
+                "work_ratio_pct": 46,
+                "avg_daily_speech_min": 58.5,
+                "weekly_explicit_todos": 6.4,
+                "explicit_todos_count": 12,
+                "speech_days": 13,
+                "active_days": 13,
+                "deltas": [:] as [String: Any],
+            ],
+            "portrait": demoPortrait,
+            "alt_provider": "gemini",
+            "alt_model": "gemini-4-neon-high",
+            "alt_portrait": altPortrait,
+            "updated_ms": nowMs(),
+        ]
+        return [
+            "ok": true,
+            "readiness": [
+                "active_days_30d": 13,
+                "snapshot_start_date": dayKey(-29),
+                "snapshot_end_date": dayKey(-1),
+                "min_snapshot_days": 7,
+                "can_generate_snapshot": true,
+                "prev_month_key": String(dayKey(-31).prefix(7)),
+                "prev_month_active_days": 11,
+                "has_prev_monthly": false,
+                "min_monthly_manual_days": 15,
+                "min_monthly_auto_days": 20,
+                "can_generate_prev_monthly": false,
+                "current_month_key": String(dayKey(0).prefix(7)),
+                "current_month_active_days": 2,
+            ],
+            "snapshot": snap,
+            "monthly": [] as [[String: Any]],
+        ]
+    }
+
     // MARK: - 演示模式的「今日」叙事场景与单段详情（含心率、HRV、睡眠、运动）
 
     static var dayAI: DayAI {
@@ -1480,7 +1563,7 @@ enum DemoV5 {
             "gaps": [["a": at(18, 0), "b": at(18, 30), "min": 30, "why": "吊坠补电（30 分钟）", "open": false]],
             "funnel": ["recorded_ms": 11_520_000, "speech_ms": 4_320_000, "scenes": 6, "sparks": 0, "insights": 0, "noise_pct": 63],
             "rescue": rescue,
-            "server": ["version": "1.4.3", "engine": "accurate", "model": "", "retain_days": 30, "asr": "Qwen3-ASR"],
+            "server": ["version": "1.4.4", "engine": "accurate", "model": "", "retain_days": 30, "asr": "Qwen3-ASR"],
         ]
     }
 }

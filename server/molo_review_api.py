@@ -888,7 +888,16 @@ async def handle_rerun_review(req: web.Request) -> web.Response:
 
 async def handle_list_jobs(req: web.Request) -> web.Response:
     with _JOBS_LOCK:
-        jobs = sorted((dict(v) for v in _JOBS.values()), key=lambda x: int(x.get("started_ms") or 0), reverse=True)[:20]
+        jobs = []
+        for v in sorted(_JOBS.values(), key=lambda x: int(x.get("started_ms") or 0), reverse=True)[:20]:
+            item = dict(v)
+            # P1-05 FIX: /jobs 仅返回任务状态与精简元数据，剔除人物志等敏感正文/路径
+            if item.get("kind") == "self_mirror" and isinstance(item.get("result"), dict):
+                r0 = item["result"]
+                item["result"] = {
+                    k: r0.get(k) for k in ("ok", "mirror_key", "kind", "alt_view", "status", "reason") if k in r0
+                }
+            jobs.append(item)
     return web.json_response({"ok": True, "jobs": jobs}, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
 
@@ -1244,6 +1253,138 @@ async def handle_delete_periodic(req: web.Request) -> web.Response:
     if not pk or len(pk) > 120 or not pk.startswith("custom:") or "/" in pk or "\\" in pk or ".." in pk:
         return web.json_response({"error": "only_custom_periodic_deletable"}, status=400)
     status, body = await _run_bounded("write", _sync_delete_periodic, pk, timeout_sec=15.0)
+    return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+
+
+# ---------- v1.4.4: AI 眼里的你（每月一篇人物志 + 近 30 天试看快照） ----------
+
+MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+
+
+def _sync_list_mirrors() -> dict[str, Any]:
+    molo_state, _ = _load_scripts()
+    import molo_mirror  # type: ignore[import-not-found]
+    cfg, state_dir, _ = _resolve_paths_and_cfg()
+    store = molo_state.MoloStateStore(state_dir)
+    items = store.list_self_mirrors(limit=24)
+    snapshot = next((x for x in items if x.get("kind") == "snapshot"), None)
+    monthly = [x for x in items if x.get("kind") == "monthly"]
+    readiness = molo_mirror.compute_mirror_readiness(store, cfg)
+    return {
+        "ok": True,
+        "readiness": readiness,
+        "snapshot": snapshot,
+        "monthly": monthly,
+    }
+
+
+def _sync_validate_mirror_request(
+    kind: str, month_key: str, provider: str, alt_view: bool
+) -> tuple[int, dict[str, Any]]:
+    molo_state, _ = _load_scripts()
+    import molo_mirror  # type: ignore[import-not-found]
+    cfg, state_dir, _ = _resolve_paths_and_cfg()
+    llm_cfg = cfg.get("llm") or {}
+    so_cfg = llm_cfg.get("second_opinion") or {}
+    gemini_enabled = bool(so_cfg.get("enabled", True))
+    store = molo_state.MoloStateStore(state_dir)
+    rd = molo_mirror.compute_mirror_readiness(store, cfg)
+    tz = molo_mirror._tz_from_cfg(cfg)
+    ydb = molo_mirror._resolve_yuyin_db_path(cfg)
+
+    if kind == "monthly":
+        mk = month_key or str(rd["prev_month_key"])
+        try:
+            ms, end_d = molo_mirror.month_bounds(mk)
+        except ValueError:
+            return 400, {"error": "invalid_month_key"}
+        today_str = dt.datetime.now(tz).date().isoformat()
+        if end_d >= today_str:
+            return 400, {"error": "month_not_finished"}
+        mirror_key = f"monthly:{mk}"
+        min_days = molo_mirror.MIN_MONTHLY_MANUAL_DAYS
+        check_s, check_e = ms, end_d
+    else:
+        mk = ""
+        mirror_key = "snapshot:latest"
+        min_days = molo_mirror.MIN_SNAPSHOT_DAYS
+        check_s, check_e = str(rd["snapshot_start_date"]), str(rd["snapshot_end_date"])
+
+    # P2-05 + P1-04 FIX: 第二视角先加载原记录并校验其保存的时间窗，且绝不静默切到被禁用的模型
+    if alt_view:
+        base = store.get_self_mirror(mirror_key)
+        if not base or not base.get("portrait"):
+            return 400, {"error": "base_mirror_missing"}
+        if provider == base.get("provider"):
+            provider = "gemini" if base.get("provider") == "codex" else "codex"
+        check_s, check_e = str(base["start_date"]), str(base["end_date"])
+
+    if provider == "gemini" and not gemini_enabled:
+        return 400, {"error": "gemini_disabled"}
+
+    with store.read_tx() as conn:
+        ws, we = molo_mirror._window_ms_bounds(check_s, check_e, tz)
+        ok_ex, ex = molo_mirror._load_window_exclusion_spans(conn, ws, we, ydb)
+        if not ok_ex:
+            return 503, {"error": "privacy_check_failed"}
+        pub = molo_mirror._load_public_ledger_map(conn, check_s, check_e, ex)
+        act = molo_mirror._count_active_review_days(conn, check_s, check_e, excl_spans=ex, public_ledger=pub)
+    if act < min_days:
+        return 400, {"error": "insufficient_data", "active_days": act, "min_days": min_days}
+
+    return 200, {"mirror_key": mirror_key, "month_key": mk, "provider": provider}
+
+
+async def handle_list_mirrors(req: web.Request) -> web.Response:
+    status, body = await _run_bounded("read", _sync_list_mirrors, timeout_sec=15.0)
+    return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+
+
+async def handle_generate_mirror(req: web.Request) -> web.Response:
+    try:
+        o = await req.json()
+        if not isinstance(o, dict):
+            raise ValueError
+    except Exception:
+        return web.json_response({"error": "invalid_json"}, status=400)
+    kind = str(o.get("kind") or "snapshot").strip().lower()
+    if kind not in ("snapshot", "monthly"):
+        return web.json_response({"error": "invalid_mirror_kind"}, status=400)
+    provider = str(o.get("provider") or "codex").strip().lower()
+    if provider not in ("codex", "gemini"):
+        return web.json_response({"error": "invalid_provider"}, status=400)
+    raw_alt = o.get("alt_view", False)
+    if not isinstance(raw_alt, bool):
+        return web.json_response({"error": "invalid_alt_view"}, status=400)
+    alt_view = raw_alt
+    month_key = str(o.get("month") or "").strip()
+    if month_key and not MONTH_RE.match(month_key):
+        return web.json_response({"error": "invalid_month_key"}, status=400)
+
+    v_code, v_body = await _run_bounded(
+        "read", _sync_validate_mirror_request, kind, month_key, provider, alt_view, timeout_sec=15.0
+    )
+    if v_code != 200:
+        return web.json_response(v_body, status=v_code, dumps=lambda x: json.dumps(x, ensure_ascii=False))
+
+    eff_mk = str(v_body.get("month_key") or "")
+    eff_prov = str(v_body.get("provider") or provider)
+    mirror_key = str(v_body["mirror_key"])
+    cli_args = ["--self-mirror", kind, "--mirror-provider", eff_prov]
+    if kind == "monthly" and eff_mk:
+        cli_args.extend(["--mirror-month", eff_mk])
+    if alt_view:
+        cli_args.append("--mirror-alt")
+    label = f"{'换视角 · ' if alt_view else ''}{mirror_key} ({eff_prov})"
+    dedup = f"self_mirror:{mirror_key}:{'alt:' + eff_prov if alt_view else 'primary'}"
+    # P1-01 FIX: 元数据键使用 mirror_kind，避免覆盖 job.kind == 'self_mirror'
+    status, body = _spawn_engine_job(
+        "self_mirror",
+        label,
+        cli_args,
+        {"mirror_kind": kind, "month": eff_mk, "provider": eff_prov, "alt_view": alt_view, "mirror_key": mirror_key},
+        dedup_key=dedup,
+    )
     return web.json_response(body, status=status, dumps=lambda x: json.dumps(x, ensure_ascii=False))
 
 

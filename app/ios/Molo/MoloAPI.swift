@@ -619,6 +619,7 @@ enum MoloAPI {
     private static func isReviewCachePath(_ path: String) -> Bool {
         path.hasPrefix("/v1/molo/review")
             || path.hasPrefix("/v1/molo/chat/session")
+            || path.hasPrefix("/v1/molo/mirrors")
             || path.hasPrefix("/v1/molo/playbooks")
             || path.hasPrefix("/v1/molo/periodic")
             || path.hasPrefix("/v1/molo/reminder_prefs")

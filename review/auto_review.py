@@ -847,6 +847,80 @@ def evaluate_and_run(
                     })
                     break
 
+        # 5. v1.4.4 每月 1-5 号自动生成上个完整自然月的「AI 眼里的你」正式人物志
+        # （有效日 >= 20 天、非 dry_run/mock、为当日复盘预留 2 个逻辑额度、失败后 6 小时持久化冷却）
+        if 1 <= today.day <= 5 and not dry_run and not force_mock_llm:
+            try:
+                import molo_mirror
+                rd_m = molo_mirror.compute_mirror_readiness(store, cfg, ref_date=today)
+                prev_mk = str(rd_m["prev_month_key"])
+                fail_ev_key = f"mirror_auto_fail:{prev_mk}"
+                cooldown_ok = True
+                now_ms_val = int(time.time() * 1000)
+                with store.read_tx() as conn:
+                    fr = conn.execute(
+                        "select created_ms from day_events where event_key=?", (fail_ev_key,)
+                    ).fetchone()
+                    if fr and (now_ms_val - int(fr["created_ms"] or 0)) < 6 * 3_600_000:
+                        cooldown_ok = False
+                c_quotas = (cfg.get("llm") or {}).get("quotas") or {}
+                c_lim_m = max(1, min(10, int(c_quotas.get("codex_daily_logical_limit", 5))))
+                q_c = store.get_quota_snapshot("codex", today_str)
+                quota_headroom = (q_c["logical_used"] + q_c["logical_reserved"]) <= max(0, c_lim_m - 2)
+                if (
+                    cooldown_ok
+                    and quota_headroom
+                    and not rd_m.get("has_prev_monthly")
+                    and int(rd_m.get("prev_month_active_days") or 0) >= molo_mirror.MIN_MONTHLY_AUTO_DAYS
+                    and store.renew_lease("auto_review", lease_owner, fence_token, ttl_ms=300_000)
+                ):
+                    wrapped_runner = None
+                    if llm_runner_fn is not None:
+                        def _wrap_runner(prov, cmd, stdin_payload, timeout_sec, env):
+                            return llm_runner_fn(cmd, stdin_payload, True, timeout_sec, env)
+                        wrapped_runner = _wrap_runner
+                    m_res = molo_mirror.run_self_mirror(
+                        store=store,
+                        cfg=cfg,
+                        output_dir=output_dir,
+                        kind="monthly",
+                        month_key=prev_mk,
+                        provider="codex",
+                        alt_view=False,
+                        auto_mode=True,
+                        ref_date=today,
+                        dry_run=False,
+                        force_mock_llm=False,
+                        fence_token=fence_token,
+                        lease_owner=lease_owner,
+                        runner_fn=wrapped_runner,
+                    )
+                    if not m_res.get("ok"):
+                        with store.write_tx() as conn:
+                            conn.execute(
+                                "insert into day_events(event_key, date, kind, payload_json, created_ms) values(?,?,?,?,?) "
+                                "on conflict(event_key) do update set payload_json=excluded.payload_json, created_ms=excluded.created_ms",
+                                (
+                                    fail_ev_key, today_str, "mirror_auto_fail",
+                                    json.dumps({"status": m_res.get("status"), "reason": m_res.get("reason")}, ensure_ascii=False),
+                                    now_ms_val,
+                                ),
+                            )
+                    report["actions"].append({
+                        "kind": "self_mirror_monthly",
+                        "month_key": prev_mk,
+                        "ok": bool(m_res.get("ok")),
+                        "status": m_res.get("status", "done" if m_res.get("ok") else "failed"),
+                        "reason": m_res.get("reason"),
+                    })
+            except Exception as m_exc:  # noqa: BLE001
+                report["actions"].append({
+                    "kind": "self_mirror_monthly",
+                    "ok": False,
+                    "status": "error",
+                    "reason": type(m_exc).__name__,
+                })
+
         return report
     finally:
         store.release_lease("auto_review", lease_owner, fence_token)

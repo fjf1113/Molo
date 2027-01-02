@@ -147,7 +147,7 @@ final class MoloReviewsVM: ObservableObject {
         }
         async let rList = try? MoloAPI.get("/v1/molo/reviews?limit=30", as: MoloReviewsListResp.self, timeout: 12)
         async let rPb = try? MoloAPI.get("/v1/molo/playbooks", as: MoloPlaybooksResp.self, timeout: 12)
-        async let rJobs = try? MoloAPI.get("/v1/molo/jobs", as: MoloJobsResp.self, timeout: 8)
+        async let rJobs = try? MoloAPI.get("/v1/molo/jobs", as: MoloJobsResp.self, timeout: 8, cacheResponse: false)
         async let rDays = try? Server.call("/v1/days")
         let (l, p, j, dObj) = await (rList, rPb, rJobs, rDays)
         guard !Task.isCancelled && gen == loadGen && DemoV5.on == startedDemo else { return }
@@ -502,7 +502,7 @@ final class MoloReviewsVM: ObservableObject {
     }
 
     func refreshJobs(periodicType: String = "weekly") async {
-        if let j = try? await MoloAPI.get("/v1/molo/jobs", as: MoloJobsResp.self, timeout: 8),
+        if let j = try? await MoloAPI.get("/v1/molo/jobs", as: MoloJobsResp.self, timeout: 8, cacheResponse: false),
            let list = j.jobs {
             let hadRunning = !runningJobs.isEmpty
             let nowMsVal = Int(Date().timeIntervalSince1970 * 1000)
@@ -537,6 +537,7 @@ struct MoloReviewsView: View {
     @EnvironmentObject var app: AppModel
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vm = MoloReviewsVM()
+    @StateObject private var mirrorVM = MoloMirrorVM()
     @ObservedObject private var phone = PhoneReminders.shared
     @ObservedObject private var markQ = MoloMarkQueue.shared
     @ObservedObject private var remPrefs = MoloReminderPrefsStore.shared
@@ -557,6 +558,7 @@ struct MoloReviewsView: View {
     @State private var editingCard: MoloPlaybookCard?
     @State private var showCreatePlaybook = false
     @State private var chatTarget: MoloChatTarget? = nil
+    @State private var showMirrorSheet = false
 
     var body: some View {
         NavigationStack {
@@ -614,10 +616,15 @@ struct MoloReviewsView: View {
             MoloChatView(date: target.date, stage: target.stage)
                 .presentationDetents([.large])
         }
+        .sheet(isPresented: $showMirrorSheet) {
+            MoloMirrorSheet(vm: mirrorVM)
+                .presentationDetents([.large])
+        }
         .task {
             let seed = app.openReviewDate
             if seed != nil { app.openReviewDate = nil; topTab = 0; dailyType = 0 }
             await vm.loadOverview(selectDate: seed)
+            await mirrorVM.load()
             await remPrefs.refresh()
         }
         .onChange(of: app.openReviewDate) { _, d in
@@ -649,15 +656,19 @@ struct MoloReviewsView: View {
             guard newId != nil, !app.demoDay, vm.isOffline else { return }
             Task {
                 await vm.loadOverview(selectDate: vm.selectedDate)
+                await mirrorVM.load()
                 if topTab == 1 { await vm.loadPeriodic(type: periodicType) }
             }
         }
         .onChange(of: app.daySession) { _, _ in
             chatTarget = nil
+            showMirrorSheet = false
             let todayKey = MoloMeta.dateKey(Date())
             vm.resetForModeChange(selectDate: todayKey)
+            mirrorVM.resetForModeChange()
             Task {
                 await vm.loadOverview(selectDate: todayKey)
+                await mirrorVM.load()
                 await MoloPersonaStore.shared.refresh()
                 if topTab == 1 { await vm.loadPeriodic(type: periodicType) }
             }
@@ -1007,6 +1018,10 @@ struct MoloReviewsView: View {
         let labelMap = ["weekly": "周报", "monthly": "月报", "yearly": "年报", "custom": "自定义区间复盘"]
         let curLabel = labelMap[periodicType] ?? "周期复盘"
         return VStack(alignment: .leading, spacing: 12) {
+            MoloMirrorEntryCard(vm: mirrorVM) {
+                showMirrorSheet = true
+            }
+
             Picker("周期", selection: $periodicType) {
                 Text("周报").tag("weekly")
                 Text("月报").tag("monthly")

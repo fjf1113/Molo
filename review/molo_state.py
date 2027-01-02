@@ -367,6 +367,27 @@ create table if not exists periodic_reviews (
 );
 create index if not exists idx_periodic_type_start on periodic_reviews(period_type, start_date desc);
 
+create table if not exists self_mirrors (
+    mirror_key text primary key,
+    kind text not null,
+    month_key text not null default '',
+    start_date text not null,
+    end_date text not null,
+    active_days integer not null default 0,
+    status text not null default 'done',
+    provider text not null default 'codex',
+    model text not null default '',
+    metrics_json text not null default '{}',
+    portrait_json text,
+    alt_provider text not null default '',
+    alt_model text not null default '',
+    alt_portrait_json text,
+    markdown_path text not null default '',
+    created_ms integer not null default 0,
+    updated_ms integer not null default 0
+);
+create index if not exists idx_self_mirrors_kind_start on self_mirrors(kind, start_date desc);
+
 create table if not exists day_events (
     event_key text primary key,
     date text not null,
@@ -1890,3 +1911,133 @@ class MoloStateStore:
             )
             rec["rel_path"] = rel_path
             return rec
+
+    # ---------- v1.4.4: AI 眼里的你（每月一篇人物志 + 近 30 天试看快照） ----------
+
+    @staticmethod
+    def _decode_self_mirror_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        for jkey, outkey in (
+            ("metrics_json", "metrics"),
+            ("portrait_json", "portrait"),
+            ("alt_portrait_json", "alt_portrait"),
+        ):
+            raw = d.get(jkey)
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    parsed = json.loads(raw)
+                    d[outkey] = parsed if isinstance(parsed, dict) else None
+                except ValueError:
+                    d[outkey] = None
+            else:
+                d[outkey] = None
+        return d
+
+    def list_self_mirrors(self, limit: int = 24) -> list[dict[str, Any]]:
+        with self.read_tx() as conn:
+            rows = conn.execute(
+                "select * from self_mirrors order by case when kind='snapshot' then 0 else 1 end, start_date desc limit ?",
+                (max(1, min(60, int(limit))),),
+            ).fetchall()
+            return [self._decode_self_mirror_row(r) for r in rows]
+
+    def get_self_mirror(self, mirror_key: str) -> Optional[dict[str, Any]]:
+        with self.read_tx() as conn:
+            row = conn.execute("select * from self_mirrors where mirror_key=?", (mirror_key,)).fetchone()
+            return self._decode_self_mirror_row(row) if row else None
+
+    def upsert_self_mirror(
+        self,
+        *,
+        mirror_key: str,
+        kind: str,
+        month_key: str,
+        start_date: str,
+        end_date: str,
+        active_days: int,
+        status: str,
+        provider: str,
+        model: str,
+        metrics: dict[str, Any],
+        portrait: Optional[dict[str, Any]],
+        markdown_path: str = "",
+        as_alt: bool = False,
+        expected_updated_ms: Optional[int] = None,
+        expected_provider: Optional[str] = None,
+        expected_window: Optional[tuple[str, str]] = None,
+        fence_token: int = 0,
+        lease_owner: str = "",
+        skip_if_exists: bool = False,
+        outbox_rel_path: str = "",
+    ) -> tuple[Optional[dict[str, Any]], Optional[int]]:
+        """原子写入人物志（支持第二视角 CAS 防跨期污染、自动调度租约 fencing 及同事务出箱登记）。"""
+        ts = now_ms()
+        m_json = json.dumps(metrics or {}, ensure_ascii=False)
+        p_json = json.dumps(portrait, ensure_ascii=False) if portrait is not None else None
+        outbox_rev: Optional[int] = None
+        with self.write_tx() as conn:
+            if fence_token > 0 and not self.assert_lease_in_tx(conn, "auto_review", lease_owner, fence_token, now=ts):
+                return None, None
+            if as_alt:
+                existing = conn.execute(
+                    "select mirror_key, provider, start_date, end_date, updated_ms from self_mirrors where mirror_key=?",
+                    (mirror_key,),
+                ).fetchone()
+                if not existing:
+                    return None, None
+                if expected_updated_ms is not None and int(existing["updated_ms"] or 0) != int(expected_updated_ms):
+                    return None, None
+                if expected_provider is not None and str(existing["provider"] or "") != str(expected_provider):
+                    return None, None
+                if expected_window is not None and (str(existing["start_date"]), str(existing["end_date"])) != expected_window:
+                    return None, None
+                conn.execute(
+                    "update self_mirrors set alt_provider=?, alt_model=?, alt_portrait_json=?, updated_ms=? "
+                    "where mirror_key=?",
+                    (provider, model, p_json, ts, mirror_key),
+                )
+                row = conn.execute("select * from self_mirrors where mirror_key=?", (mirror_key,)).fetchone()
+                return self._decode_self_mirror_row(row), None
+
+            if skip_if_exists:
+                ex = conn.execute(
+                    "select status from self_mirrors where mirror_key=?", (mirror_key,)
+                ).fetchone()
+                if ex and str(ex["status"] or "") == "done":
+                    return None, None
+
+            conn.execute(
+                """
+                insert into self_mirrors(
+                    mirror_key, kind, month_key, start_date, end_date, active_days, status,
+                    provider, model, metrics_json, portrait_json,
+                    alt_provider, alt_model, alt_portrait_json, markdown_path, created_ms, updated_ms
+                ) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', null, ?, ?, ?)
+                on conflict(mirror_key) do update set
+                    kind=excluded.kind,
+                    month_key=excluded.month_key,
+                    start_date=excluded.start_date,
+                    end_date=excluded.end_date,
+                    active_days=excluded.active_days,
+                    status=excluded.status,
+                    provider=excluded.provider,
+                    model=excluded.model,
+                    metrics_json=excluded.metrics_json,
+                    portrait_json=coalesce(excluded.portrait_json, self_mirrors.portrait_json),
+                    alt_provider='',
+                    alt_model='',
+                    alt_portrait_json=null,
+                    markdown_path=excluded.markdown_path,
+                    updated_ms=excluded.updated_ms
+                """,
+                (
+                    mirror_key, kind, month_key, start_date, end_date, int(active_days), status,
+                    provider, model, m_json, p_json, markdown_path, ts, ts,
+                ),
+            )
+            if outbox_rel_path:
+                outbox_rev = self.bump_outbox_in_tx(
+                    conn, f"mirror:{outbox_rel_path}", "mirror", rel_path=outbox_rel_path
+                )
+            row = conn.execute("select * from self_mirrors where mirror_key=?", (mirror_key,)).fetchone()
+            return self._decode_self_mirror_row(row), outbox_rev

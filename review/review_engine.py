@@ -2619,6 +2619,10 @@ def flush_delivery_outbox(
                         _render_single_daily_unlocked(store, item["date"], output_dir, cfg)
                     elif rel.startswith("playbook/"):
                         _materialize_playbooks_unlocked(store, output_dir, cfg, dry_run=False)
+                    elif rel.startswith("mirrors/") and rel.endswith(".md"):
+                        import molo_mirror as _mm
+                        mk = rel.split("/", 1)[1][:-3]
+                        _mm.render_single_mirror_unlocked(store, mk, output_dir, dry_run=False, expected_rev=copy_rev)
                     with store.read_tx() as conn:
                         ref_r = conn.execute("select * from delivery_outbox where target_key=?", (tkey,)).fetchone()
                     if ref_r is not None:
@@ -4521,6 +4525,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--date", help="要复盘的日期 YYYY-MM-DD（默认今天）")
     parser.add_argument("--stage", default="both", choices=("both", "work_base", "evening_base", "late_delta", "correction_delta"))
     parser.add_argument("--period", choices=("weekly", "monthly", "yearly", "custom"), help="生成周报、月报、年报或自定义区间专项复盘")
+    parser.add_argument("--self-mirror", choices=("snapshot", "monthly"), help="生成「AI 眼里的你」人物志（snapshot=近30天试看快照，monthly=完整自然月正式篇）")
+    parser.add_argument("--mirror-month", default="", help="指定自然月 YYYY-MM（仅 --self-mirror monthly，默认上个月）")
+    parser.add_argument("--mirror-provider", default="codex", choices=("codex", "gemini"), help="人物志推理模型视角（默认 codex）")
+    parser.add_argument("--mirror-alt", action="store_true", help="生成第二视角解读（换个视角读我，不覆盖正式篇）")
     parser.add_argument("--distill-playbook", choices=("work", "social", "relationship"), help="AI 精炼合并指定分类经验库")
     parser.add_argument("--backfill-scene-cards", action="store_true", help="为指定日期补生成今日时间轴重点场景卡片")
     parser.add_argument("--add-playbook", action="store_true", help="直接新增一条受保护核心经验准则到经验库")
@@ -4607,6 +4615,35 @@ def main(argv: Optional[list[str]] = None) -> int:
             force_mock_llm=bool(args.mock_llm or args.mock_file),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.self_mirror:
+        import molo_mirror
+        # P1-07 FIX: mock 模式强制隔离到 dry_run/，绝不覆盖正式人物志
+        mirror_dry = bool(effective_dry or args.mock_llm or args.mock_file)
+        store_dir = (state_dir / "dry_run") if mirror_dry else state_dir
+        store = MoloStateStore(store_dir)
+        res = molo_mirror.run_self_mirror(
+            store=store,
+            cfg=cfg,
+            output_dir=output_dir,
+            kind=args.self_mirror,
+            month_key=args.mirror_month or None,
+            provider=args.mirror_provider,
+            alt_view=bool(args.mirror_alt),
+            dry_run=mirror_dry,
+            force_mock_llm=bool(args.mock_llm or args.mock_file),
+        )
+        # P1-05 FIX: 命令行 stdout 仅输出精简任务元数据，不把完整人物志正文写入 /v1/molo/jobs 缓存
+        compact_out = {
+            "ok": bool(res.get("ok")),
+            "mirror_key": res.get("mirror_key"),
+            "kind": res.get("kind"),
+            "alt_view": res.get("alt_view"),
+            "status": res.get("status", "done" if res.get("ok") else "failed"),
+            "reason": res.get("reason"),
+        }
+        print(json.dumps(compact_out, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
     if args.period:
