@@ -18,6 +18,9 @@ final class SampleQueue {
     private var busy = false, lastSend = Date.distantPast
     private var maxBatch = 500
     private var loadFailed = false
+    private var purgeGen: UInt64 = 0
+    private var activeTask: URLSessionDataTask?
+    var isEnabled: (() -> Bool)?
     var onCount: ((Int) -> Void)?
 
     /// path：家里的接口（/v1/track）；key：正文里那个数组叫什么（points）。
@@ -85,9 +88,35 @@ final class SampleQueue {
 
     func flush() { q.async { self.send() } }
 
+    /// 开关关闭或权限撤销时立即取消在途上传并清空内存与磁盘积压队列，防止后续继续上传已关闭的数据源。
+    func purge() {
+        q.sync {
+            purgeGen &+= 1
+            activeTask?.cancel()
+            activeTask = nil
+            busy = false
+            rows.removeAll()
+            loadFailed = false
+            do {
+                try FileManager.default.removeItem(at: file)
+            } catch let e as NSError where e.domain == NSCocoaErrorDomain && e.code == NSFileNoSuchFileError {
+                // 文件原本就不存在
+            } catch {
+                // 删除失败时尝试原子覆写为空，避免旧磁盘数据在下次启动时复活
+                do {
+                    try Data().write(to: file, options: .atomic)
+                } catch {
+                    log("⚠️ 清空队列文件 \(self.path) 失败：\(error.localizedDescription)")
+                }
+            }
+        }
+        publish()
+    }
+
     private func publish() { let n = count; DispatchQueue.main.async { self.onCount?(n) } }
 
     private func send() {
+        if let enabled = isEnabled, !enabled() { return }
         if loadFailed && !reloadFromDiskLocked() { return }
         guard !busy, !rows.isEmpty, let route = uploadRoute.value, route.gen == uploadNetworkGen.value, !Config.token.isEmpty else { return }
         let n = min(rows.count, maxBatch)
@@ -100,8 +129,11 @@ final class SampleQueue {
         guard route.gen == uploadNetworkGen.value else { return }
         busy = true; lastSend = Date()
         let myNetGen = route.gen
-        URLSession.shared.dataTask(with: r) { _, resp, _ in
+        let myPurgeGen = purgeGen
+        let task = URLSession.shared.dataTask(with: r) { _, resp, _ in
             self.q.async {
+                guard myPurgeGen == self.purgeGen else { return }
+                self.activeTask = nil
                 self.busy = false
                 guard myNetGen == uploadNetworkGen.value else { self.send(); return }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -125,7 +157,9 @@ final class SampleQueue {
                 DispatchQueue.main.async { self.onCount?(left) }
                 if left > 0 { self.send() }
             }
-        }.resume()
+        }
+        activeTask = task
+        task.resume()
     }
 }
 
@@ -314,6 +348,10 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
         motionQ.onCount = { [weak self] n in self?.motionPending = n }
         trackPending = trackQ.count; hrPending = hrQ.count; motionPending = motionQ.count
         for q in [healthQ, phoneQ, calQ] { q.onCount = { [weak self] _ in self?.countExtra() } }
+        calQ.isEnabled = {
+            !ContextCollector.off("cal") && EKEventStore.authorizationStatus(for: .event) == .fullAccess
+        }
+        if Self.off("cal") || EKEventStore.authorizationStatus(for: .event) != .fullAccess { calQ.purge() }
         countExtra()
         for k in Self.healthKinds { if let t = UserDefaults.standard.object(forKey: "latest." + k) as? Double { latest[k] = Date(timeIntervalSince1970: t) } }
         path.pathUpdateHandler = { [weak self] p in
@@ -334,7 +372,15 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
     }
 
     /// 把手机里攒着的轨迹、心率和离线重点标记现在就传。
-    func flush() { for q in [trackQ, hrQ, motionQ, healthQ, phoneQ, calQ] { q.flush() }; markQ.flush() }
+    func flush() {
+        for q in [trackQ, hrQ, motionQ, healthQ, phoneQ] { q.flush() }
+        if !Self.off("cal") && EKEventStore.authorizationStatus(for: .event) == .fullAccess {
+            calQ.flush()
+        } else {
+            calQ.purge()
+        }
+        markQ.flush()
+    }
     private func countExtra() { let n = healthQ.count + phoneQ.count + calQ.count; DispatchQueue.main.async { self.extraPending = n } }
 
     /// 数据来源页的开关：UserDefaults 里 <key>Off = true 就是关了（loc / motion / hr / hrv / wifi / conn / cal / sleep / work / noise / temp / sun / spo2）。
@@ -705,8 +751,18 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
         await MainActor.run { if ok { pullCalendar(force: true) } else { calToday = nil } }
     }
 
+    func clearCalendarQueue() {
+        calToday = nil
+        UserDefaults.standard.removeObject(forKey: "calSig")
+        calQ.purge()
+    }
+
     func pullCalendar(force: Bool = false) {
-        guard !Config.demo, !Self.off("cal"), EKEventStore.authorizationStatus(for: .event) == .fullAccess else { calToday = nil; return }
+        guard !Config.demo else { calToday = nil; return }
+        guard !Self.off("cal"), EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
+            clearCalendarQueue()
+            return
+        }
         guard force || Date().timeIntervalSince(calAt) > 600 else { return }
         calAt = Date()
         let cal = Calendar.current, today = cal.startOfDay(for: Date())

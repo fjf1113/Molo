@@ -1540,6 +1540,106 @@ def _prompt_marks(day_data, marks):
     ))]
 
 
+def _prompt_calendar_events(
+    day_data: dict[str, Any],
+    excluded_spans: list[tuple[int, int]],
+    stage: str,
+    work_cutoff_ms: Optional[int],
+    date_str: str,
+    cfg: dict[str, Any],
+    stage_utts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """v1.4.3 只读苹果日历辅助上下文筛选：
+    1. 仅作 work_base / evening_base 辅助参考，不纳入 stage_fp（避免日历微动触发重复扣额重跑）；
+    2. 严格排除全天事件、超长跨天事件与任何与私密/排除区间重叠的日程（部分重叠即整条丢弃）；
+    3. 按工作截止点/晚间截止点裁去跨界日程，并要求至少与本阶段 1 条公开转写命中（±10 分钟容差），
+       既防跨轨混入，又防止模型把未发生的日程脑补成已发生事实；
+    4. 仅透传起止时间、标题与日历名（省略参会人/详细地址减少不必要 PII）。
+    """
+    cal_cfg = cfg.get("calendar_context")
+    if isinstance(cal_cfg, dict) and cal_cfg.get("enabled") is False:
+        return []
+    if stage not in ("work_base", "evening_base") or not stage_utts:
+        return []
+    raw_cal = day_data.get("cal")
+    if not isinstance(raw_cal, list) or not raw_cal:
+        return []
+
+    tz = tz_from_cfg(cfg)
+    day_s, day_e = day_bounds_ms(date_str, tz)
+    ev_cutoff = _evening_cutoff_ms(date_str, cfg)
+    has_cutoff = work_cutoff_ms is not None and day_s < int(work_cutoff_ms) < day_e
+    cutoff_val = int(work_cutoff_ms) if has_cutoff else None
+    slack_ms = 600_000  # ±10 分钟匹配本阶段真实转写
+
+    utt_spans: list[tuple[int, int]] = []
+    for u in stage_utts:
+        try:
+            us = int(u["start_ms"])
+            ue = max(us + 1, int(u.get("end_ms") or us))
+            utt_spans.append((us, ue))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not utt_spans:
+        return []
+
+    seen: set[tuple[int, int, str]] = set()
+    out: list[dict[str, Any]] = []
+    for ev in raw_cal:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("allday"):
+            continue
+        title = re.sub(r"[\x00-\x1f\x7f\u0085\u2028\u2029]+", " ", str(ev.get("title") or "")).strip()
+        if not title:
+            continue
+        try:
+            a_ms = int(ev["a"])
+            b_ms = int(ev["b"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if a_ms >= b_ms or (b_ms - a_ms) > 16 * 3_600_000:
+            continue
+        # 严格完整落在当天区间内，拒绝跨午夜日程
+        if not (day_s <= a_ms and b_ms <= day_e):
+            continue
+        # 分轨硬边界：跨工作截止点或晚间截止点的日程默认舍弃，且匹配容差严禁跨越截止点
+        match_lo = max(day_s, a_ms - slack_ms)
+        match_hi = min(day_e, b_ms + slack_ms)
+        if stage == "work_base":
+            work_end = cutoff_val if cutoff_val is not None else ev_cutoff
+            if b_ms > work_end:
+                continue
+            match_hi = min(match_hi, work_end)
+        else:
+            if b_ms > ev_cutoff:
+                continue
+            match_hi = min(match_hi, ev_cutoff)
+            if cutoff_val is not None:
+                if a_ms < cutoff_val < b_ms:
+                    continue
+                if b_ms <= cutoff_val:
+                    # 截止点前的日程只允许匹配截止点前的白天生活转写，禁止被截止点后的晚间转写误命中
+                    match_hi = min(match_hi, cutoff_val)
+                else:
+                    match_lo = max(match_lo, cutoff_val)
+        # 隐私硬红线：与任何私密场景或 exclude_from_review 区间存在部分重叠即整条丢弃
+        if any(a_ms < ex_e and b_ms > ex_s for ex_s, ex_e in excluded_spans):
+            continue
+        # 必须与本阶段至少一条已过隐私校验的真实转写时间重叠（受边界裁剪的 ±10 分钟容差）
+        if not any(us < match_hi and ue > match_lo for us, ue in utt_spans):
+            continue
+        cal_name = re.sub(r"[\x00-\x1f\x7f\u0085\u2028\u2029]+", " ", str(ev.get("cal") or "")).strip()
+        dedup_k = (a_ms, b_ms, title)
+        if dedup_k in seen:
+            continue
+        seen.add(dedup_k)
+        out.append({"a": a_ms, "b": b_ms, "title": title, "cal": cal_name})
+
+    out.sort(key=lambda x: (x["a"], x["b"], x["title"]))
+    return out[:10]
+
+
 def select_stage_scene_candidates(
     day_data: dict[str, Any],
     day_marks: list[dict[str, Any]],
@@ -3252,8 +3352,22 @@ def run_stage_pipeline(
             and not any(a <= r["source_time_ms"] < b for a, b in excluded_spans)
         ]
 
-    tz_off = int(cfg.get("timezone_offset_hours", 8))
-    user_context_prefix = molo_llm.format_user_context_prefix(_prompt_marks(day_data, day_marks), speaker_personas, tz_offset_hours=tz_off)
+    tz_off = float(cfg.get("timezone_offset_hours", 8))
+    cal_events_ctx = _prompt_calendar_events(
+        day_data,
+        excluded_spans,
+        stage,
+        work_cutoff_ms,
+        date_str,
+        cfg,
+        [*writable_utts, *work_supp_utts],
+    )
+    user_context_prefix = molo_llm.format_user_context_prefix(
+        _prompt_marks(day_data, day_marks),
+        speaker_personas,
+        tz_offset_hours=tz_off,
+        calendar_events=cal_events_ctx,
+    )
     scene_candidates = (
         select_stage_scene_candidates(day_data, day_marks, [*writable_utts, *work_supp_utts], max_cards=6)
         if stage in ("work_base", "evening_base")

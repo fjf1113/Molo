@@ -5,6 +5,9 @@
     "timeout_sec": 20
   },
   "timezone_offset_hours": 8,
+  "calendar_context": {
+    "enabled": true
+  },
   "paths": {
     "state_dir": "~/.molo/review/state",
     "output_dir": "~/.molo/review/output",

@@ -91,7 +91,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -3274,9 +3274,26 @@ def phone_runs(kind, a, b):
     return out
 
 
-def cal_events(a, b, allday=True):
+def cal_events(a, b, allday=True, exclude_private=False):
     seen, out = set(), []
-    for x, y, t, pl, pp, ad, c in db.execute("select a_ms, b_ms, title, place, people, allday, cal from cal where b_ms>? and a_ms<? order by a_ms", (a, b)).fetchall():
+    if exclude_private:
+        try:
+            rows = db.execute(
+                "select c.a_ms, c.b_ms, c.title, c.place, c.people, c.allday, c.cal "
+                "from cal c where c.b_ms>? and c.a_ms<? "
+                "and not exists ("
+                "  select 1 from labels l where l.private=1 and l.b_ms > l.a_ms and l.b_ms > c.a_ms and l.a_ms < c.b_ms"
+                ") order by c.a_ms",
+                (a, b),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                rows = db.execute("select a_ms, b_ms, title, place, people, allday, cal from cal where b_ms>? and a_ms<? order by a_ms", (a, b)).fetchall()
+            else:
+                return []
+    else:
+        rows = db.execute("select a_ms, b_ms, title, place, people, allday, cal from cal where b_ms>? and a_ms<? order by a_ms", (a, b)).fetchall()
+    for x, y, t, pl, pp, ad, c in rows:
         if (t, x) in seen or (ad and not allday):
             continue
         seen.add((t, x))
@@ -3345,7 +3362,7 @@ def extra_signals(a, b):
             out["audio"] = {k: round(v / 60000) for k, v in outs.items()}
         if power:
             out["charging_min"] = round(power["在充电"] / 60000)
-    cal = cal_events(a, b, allday=False)
+    cal = cal_events(a, b, allday=False, exclude_private=True)
     if cal:
         out["cal"] = [{"title": e["title"], "from": clock_of(e["a"]), "to": clock_of(e["b"]), "people": len(e["people"]), "place": e["place"]} for e in cal[:6]]
     return out

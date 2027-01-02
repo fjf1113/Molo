@@ -196,7 +196,7 @@ struct SourcesView: View {
         Item(group: "手机", key: "loc", icon: "location.fill", color: .green, title: String(localized: "位置和路线"), sub: String(localized: "走过的路、在哪停留；停下时省电")),
         Item(group: "手机", key: "motion", icon: "figure.walk", color: .green, title: String(localized: "移动方式"), sub: String(localized: "静止、走路、驾乘、骑车")),
         Item(group: "手机", key: "conn", icon: "headphones", color: .green, title: String(localized: "音频输出与充电状态"), sub: String(localized: "蓝牙耳机、车载蓝牙与充电状态（开 X-Ray 时展示）")),
-        Item(group: "手机", key: "cal", icon: "calendar", color: .green, title: String(localized: "日历"), sub: String(localized: "标题、时间、参会人，对得上就直接用")),
+        Item(group: "手机", key: "cal", icon: "calendar", color: .green, title: String(localized: "日历"), sub: String(localized: "只读同步给复盘作会议/日程参考（私密时段自动过滤）")),
         Item(group: "Apple Watch", key: "hr", icon: "heart.fill", color: .red, title: String(localized: "心率"), sub: String(localized: "压力和身体状态")),
         Item(group: "Apple Watch", key: "hrv", icon: "waveform.path.ecg", color: .red, title: String(localized: "心率变异性"), sub: String(localized: "压力和恢复")),
         Item(group: "Apple Watch", key: "sleep", icon: "bed.double.fill", color: .indigo, title: String(localized: "睡眠"), sub: String(localized: "入睡、起床、各阶段（要戴着睡）")),
@@ -302,7 +302,7 @@ struct SourcesView: View {
         case "loc": if on { context.askLocation() } else { context.refreshLocation() }
         case "motion": if on { context.pullMotion() }
         case "conn": if on { context.pullConn() } else { context.clearConn() }
-        case "cal": if on { Task { await context.askCalendar(); calDenied = EKEventStore.authorizationStatus(for: .event) == .denied; tick += 1 } } else { context.calToday = nil }
+        case "cal": if on { Task { await context.askCalendar(); calDenied = EKEventStore.authorizationStatus(for: .event) == .denied; tick += 1 } } else { context.clearCalendarQueue() }
         default: if on { context.askHealth() }
         }
     }
