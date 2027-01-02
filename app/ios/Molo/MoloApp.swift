@@ -35,7 +35,7 @@ struct RootView: View {
         TabView(selection: $app.tab) {
             HomeView().tabItem { Label("设备", systemImage: "dot.radiowaves.left.and.right") }.tag(0)
             RecordView().tabItem { Label("今日", systemImage: "text.line.first.and.arrowtriangle.forward") }.tag(1)
-            SummaryV5View().tabItem { Label("总结", systemImage: "sparkles") }.tag(2)
+            MoloReviewsView().tabItem { Label("总结", systemImage: "sparkles") }.tag(2)
             SettingsView().tabItem { Label("设置", systemImage: "gearshape") }.tag(3)
         }
         .task(id: app.daySession) { await ReminderCacheUpgrade.run() }

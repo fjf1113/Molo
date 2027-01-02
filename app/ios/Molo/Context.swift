@@ -6,8 +6,6 @@ import CryptoKit
 import EventKit
 import Foundation
 import HealthKit
-import Network
-import NetworkExtension
 import UIKit
 
 /// 一条只进不出的小队列：一行一条 JSON，先写进手机里的文件，传到家里才删。轨迹和心率各用一条，各传各的。
@@ -297,13 +295,11 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
     @Published var moving = false             // 现在是不是在按「走动」的精度记
     @Published var motionPending = 0          // 手机里还没传回家的移动方式记录
     @Published var motionNow: String?         // 手机现在判断的：静止 / 走路 / 坐车…（首页、调试用）
-    // 0.10：下一批数据（用户 12-01 定的「全接」）
-    @Published var wifiNow: String?           // 现在连的 Wi-Fi 名字（没连是 nil）
-    @Published var wifiBlocked = false        // 连着 Wi-Fi 却读不到名字（App 还没有「访问 Wi-Fi 信息」能力，或没给位置权限）
+    // 0.10：外设、日历与健康上下文
     @Published var connNow: String?           // 「AirPods Pro · 在充电」
     @Published var calToday: Int?             // 今天日历上几件事（没授权是 nil）
     @Published var latest: [String: Date] = [:]   // 每样手表数据最新一条的时间（数据来源页显示）
-    @Published var extraPending = 0           // 手机里还没传回家的其他数据（手表的、Wi-Fi、日历）
+    @Published var extraPending = 0           // 手机里还没传回家的其他数据（手表的、外设/诊断、日历）
 
     private let lm = CLLocationManager()
     private let health = HKHealthStore()
@@ -316,8 +312,7 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
     private let calQ = SampleQueue(name: "cal", path: "v1/calendar", key: "snaps")
     private let markQ = MarkQueue()
     private let events = EKEventStore()
-    private let path = NWPathMonitor()
-    private var onWifi = false, calAt = Date.distantPast
+    private var calAt = Date.distantPast
     private let activity = CMMotionActivityManager()
     private let motionOps = OperationQueue()
     private var motionBusy = false
@@ -354,10 +349,6 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
         if Self.off("cal") || EKEventStore.authorizationStatus(for: .event) != .fullAccess { calQ.purge() }
         countExtra()
         for k in Self.healthKinds { if let t = UserDefaults.standard.object(forKey: "latest." + k) as? Double { latest[k] = Date(timeIntervalSince1970: t) } }
-        path.pathUpdateHandler = { [weak self] p in
-            DispatchQueue.main.async { self?.onWifi = p.usesInterfaceType(.wifi) && p.status == .satisfied }
-        }
-        path.start(queue: DispatchQueue(label: "molo.ctx.path"))
         UIDevice.current.isBatteryMonitoringEnabled = true
         let nc = NotificationCenter.default
         nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.pullConn() }
@@ -383,7 +374,7 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
     }
     private func countExtra() { let n = healthQ.count + phoneQ.count + calQ.count; DispatchQueue.main.async { self.extraPending = n } }
 
-    /// 数据来源页的开关：UserDefaults 里 <key>Off = true 就是关了（loc / motion / hr / hrv / wifi / conn / cal / sleep / work / noise / temp / sun / spo2）。
+    /// 数据来源页的开关：UserDefaults 里 <key>Off = true 就是关了（loc / motion / hr / hrv / conn / cal / sleep / work / noise / temp / sun / spo2）。
     static func off(_ k: String) -> Bool { UserDefaults.standard.bool(forKey: k + "Off") }
 
     // MARK: 轨迹
@@ -680,32 +671,15 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
         }
     }
 
-    // MARK: 手机的 Wi-Fi 和「连着什么」（0.10）：变了才记一条，传 /v1/phone
+    // MARK: 手机音频输出、充电状态与吊坠诊断：变了才记一条，传 /v1/phone
 
     private func addPhone(_ kind: String, _ s: Any) {
         let o: [String: Any] = ["kind": kind, "t": Int(Date().timeIntervalSince1970 * 1000), "s": s]
         if let d = try? JSONSerialization.data(withJSONObject: o), let line = String(data: d, encoding: .utf8) { phoneQ.add([line]) }
     }
 
-    /// 吊坠的诊断记录（Pendant.onDiag 交过来），和 Wi-Fi、连着什么一起走 /v1/phone
+    /// 吊坠的诊断记录（Pendant.onDiag 交过来），和音频输出/充电状态一起走 /v1/phone
     func pendantEvent(_ d: [String: Any]) { guard !Config.demo else { return }; addPhone("pendant", d) }
-
-    /// Wi-Fi 名字要「访问 Wi-Fi 信息」能力 + 位置权限。连着 Wi-Fi 却读不到名字（没权限）时不记，免得记成「没连」。
-    func pullWifi() {
-        guard !Config.demo, !Self.off("wifi") else { return }
-        if !onWifi { wifiBlocked = false; setWifi(""); return }
-        NEHotspotNetwork.fetchCurrent { n in
-            DispatchQueue.main.async {
-                if let ssid = n?.ssid, !ssid.isEmpty { self.wifiBlocked = false; self.setWifi(ssid) } else { self.wifiBlocked = true; self.wifiNow = nil }
-            }
-        }
-    }
-    private func setWifi(_ ssid: String) {
-        wifiNow = ssid.isEmpty ? nil : ssid
-        guard UserDefaults.standard.string(forKey: "wifiLast") != ssid else { return }
-        UserDefaults.standard.set(ssid, forKey: "wifiLast")
-        addPhone("wifi", ssid)
-    }
 
     /// 声音从哪出（耳机 / 车载 / 蓝牙音箱）和充不充电：变了才记。电量只在这时候顺手带上。
     func pullConn() {

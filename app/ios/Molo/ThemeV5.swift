@@ -127,19 +127,6 @@ struct Rhythm: Decodable {
     let days: Int
 }
 
-struct Insight: Decodable, Identifiable, Equatable {
-    let id: Int
-    let tag: String
-    var span: String? = nil
-    var short: String? = nil
-    let title: String
-    var sub: String? = nil
-    var evidence: [String] = []
-    var tip: String? = nil
-    var can_done: Bool? = nil
-}
-struct InsightList: Decodable { let insights: [Insight]; let at: Int?; let busy: Bool? }
-
 struct SparkItem: Decodable, Identifiable, Equatable {
     let id: Int
     let created_ms: Int
@@ -159,7 +146,6 @@ struct SparkItem: Decodable, Identifiable, Equatable {
     var left_h: Double? = nil
     var when: String? = nil
 }
-struct SparkList: Decodable { let view: String; let ttl_h: Int; let sparks: [SparkItem]; let counts: [String: Int] }
 
 struct Observability: Decodable {
     struct Coverage: Decodable { let pend: Int; let watch: Int; let phone: Int; let cal: Int }
@@ -177,24 +163,6 @@ struct Observability: Decodable {
     let funnel: Funnel
     let rescue: [SparkItem]
     let server: ServerInfo
-}
-
-struct FocusPrefs: Codable, Equatable {
-    struct Topic: Codable, Equatable, Identifiable { var label: String; var on: Bool; var id: String { label } }
-    var topics: [Topic]
-    var insight_cap: Int
-    var spark_ttl_h: Int
-    var filter_media: Bool
-    var today_focus_only: Bool
-    var default_xray: Bool
-}
-
-struct AskResult: Decodable {
-    struct Q: Decodable, Identifiable { let n: Int; let id: Int; let t: Int; let when: String; let who: String; let text: String }
-    let q: String
-    let answer: String
-    let quotes: [Q]
-    var spark: String? = nil
 }
 
 struct MarkItem: Decodable, Identifiable { let t: Int; var note: String?; var scene: String?; var a: Int?; var doing: String?; var id: Int { t } }

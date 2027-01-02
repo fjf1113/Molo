@@ -22,7 +22,7 @@ workflows:
         script: |
           cd app/ios
           rm -rf ~/Library/Caches/org.swift.swiftpm
-          xcodebuild -project Molo.xcodeproj -scheme Molo -configuration Debug \
+          xcodebuild -project Molo.xcodeproj -scheme Molo -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build -clonedSourcePackagesDirPath build/SourcePackages \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
@@ -30,7 +30,7 @@ workflows:
       - name: Verify bundled custom fonts & Package Molo.ipa
         script: |
           cd app/ios
-          APP_DIR="build/Build/Products/Debug-iphoneos/Molo.app"
+          APP_DIR="build/Build/Products/Release-iphoneos/Molo.app"
           for f in MaShanZheng-Regular.ttf ZCOOLKuaiLe-Regular.ttf; do
             test -f "$APP_DIR/$f" || { echo "Missing bundled font: $APP_DIR/$f"; exit 1; }
             /usr/libexec/PlistBuddy -c "Print :UIAppFonts" "$APP_DIR/Info.plist" | grep -Fq "$f" || { echo "Font missing from UIAppFonts: $f"; exit 1; }
