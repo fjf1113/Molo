@@ -575,6 +575,11 @@ enum MoloReviewCache {
         return q.sync { try? Data(contentsOf: u) }
     }
 
+    static func remove(_ keyOrPath: String) {
+        let u = dir.appendingPathComponent(fileName(for: keyOrPath))
+        q.sync { try? FileManager.default.removeItem(at: u) }
+    }
+
     static func cachedDailyDates() -> Set<String> {
         q.sync {
             guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return [] }
@@ -613,6 +618,7 @@ enum MoloReviewCache {
 enum MoloAPI {
     private static func isReviewCachePath(_ path: String) -> Bool {
         path.hasPrefix("/v1/molo/review")
+            || path.hasPrefix("/v1/molo/chat/session")
             || path.hasPrefix("/v1/molo/playbooks")
             || path.hasPrefix("/v1/molo/periodic")
             || path.hasPrefix("/v1/molo/reminder_prefs")

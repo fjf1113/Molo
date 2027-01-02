@@ -556,6 +556,7 @@ struct MoloReviewsView: View {
     @State private var showDatePicker = false
     @State private var editingCard: MoloPlaybookCard?
     @State private var showCreatePlaybook = false
+    @State private var chatTarget: MoloChatTarget? = nil
 
     var body: some View {
         NavigationStack {
@@ -609,6 +610,10 @@ struct MoloReviewsView: View {
             }
             .presentationDetents([.medium, .large])
         }
+        .sheet(item: $chatTarget) { target in
+            MoloChatView(date: target.date, stage: target.stage)
+                .presentationDetents([.large])
+        }
         .task {
             let seed = app.openReviewDate
             if seed != nil { app.openReviewDate = nil; topTab = 0; dailyType = 0 }
@@ -648,6 +653,7 @@ struct MoloReviewsView: View {
             }
         }
         .onChange(of: app.daySession) { _, _ in
+            chatTarget = nil
             let todayKey = MoloMeta.dateKey(Date())
             vm.resetForModeChange(selectDate: todayKey)
             Task {
@@ -880,7 +886,8 @@ struct MoloReviewsView: View {
                     hasDayRecord: hasDayRecord,
                     stage: vm.detail?.stages?["work_base"],
                     modelTab: $modelTab,
-                    onRerun: { Task { await vm.rerun(date: vm.selectedDate, stage: "work_base") } }
+                    onRerun: { Task { await vm.rerun(date: vm.selectedDate, stage: "work_base") } },
+                    onAskFollowUp: { chatTarget = MoloChatTarget(date: vm.selectedDate, stage: "work_base") }
                 )
             } else if dailyType == 1 {
                 MoloStageCardView(
@@ -890,7 +897,8 @@ struct MoloReviewsView: View {
                     hasDayRecord: hasDayRecord,
                     stage: vm.detail?.stages?["evening_base"],
                     modelTab: $modelTab,
-                    onRerun: { Task { await vm.rerun(date: vm.selectedDate, stage: "evening_base") } }
+                    onRerun: { Task { await vm.rerun(date: vm.selectedDate, stage: "evening_base") } },
+                    onAskFollowUp: { chatTarget = MoloChatTarget(date: vm.selectedDate, stage: "evening_base") }
                 )
             } else if dailyType == 2 {
                 todosCard
@@ -1226,6 +1234,7 @@ struct MoloStageCardView: View {
     let stage: MoloStageRun?
     @Binding var modelTab: Int
     var onRerun: () -> Void
+    var onAskFollowUp: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1272,6 +1281,20 @@ struct MoloStageCardView: View {
             } else {
                 secondOpinionBody(stage?.second_opinion)
             }
+            Divider().opacity(0.45).padding(.top, 4)
+            Button(action: onAskFollowUp) {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles").font(.system(size: 13.5, weight: .bold))
+                    Text("基于这篇复盘继续追问").font(.system(size: 14, weight: .semibold))
+                    Spacer()
+                    Text("Codex · Gemini").font(.system(size: 11.5, weight: .medium)).opacity(0.8)
+                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .bold)).opacity(0.75)
+                }
+                .foregroundStyle(V5.accent)
+                .padding(.horizontal, 13).padding(.vertical, 11)
+                .background(V5.accentSoft, in: RoundedRectangle(cornerRadius: 14))
+            }
+            .buttonStyle(PressStyle())
         }
     }
 
