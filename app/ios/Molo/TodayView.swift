@@ -321,9 +321,21 @@ struct TodayStream: View {
         let sure: String = s.judge?.sure.map { String(localized: " · 把握 \($0)") } ?? ""
         let stress: String = s.stress.map { String(localized: " · 压力 \($0)") } ?? ""
         let basis: String = String(localized: "[依据] \(trust)") + sure + String(localized: " · \(s.clear) 句听得清") + stress
+        let auxLine: String? = {
+            guard let aux = s.aux else { return nil }
+            var parts: [String] = []
+            if let top = aux.audio?.filter({ !$0.key.isEmpty && $0.value > 0 }).max(by: { $0.value < $1.value }) {
+                parts.append("\(top.key) \(top.value)m")
+            }
+            if let cm = aux.charging_min, cm > 0 {
+                parts.append(String(localized: "充电 \(cm)m"))
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }()
         return VStack(alignment: .leading, spacing: 3) {
             Text(String(localized: "[覆盖] ") + cover)
             Text(basis)
+            if let auxLine { Text(String(localized: "[外设] ") + auxLine) }
             if let w = s.why, s.missing { Text(String(localized: "[缺口] ") + w) }
         }
         .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(V5.xray)

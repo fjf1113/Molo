@@ -169,6 +169,7 @@ struct Observability: Decodable {
     let date: String
     let from: Int
     let to: Int
+    var pending_transcribe_ms: Int? = nil
     let coverage: Coverage
     let lanes: Lanes
     let cal: [CalEv]
@@ -212,8 +213,11 @@ enum V5API {
     }
     /// 连不上时用手机里上次存的那份
     static func cached<T: Decodable>(_ path: String, as: T.Type) -> T? {
-        if DemoV5.on { return DemoV5.response(path).flatMap { try? JSONDecoder().decode(T.self, from: $0) } }
-        return Cache.load("v5" + path.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "?", with: "_"), as: T.self)?.0
+        cachedWithDate(path, as: T.self)?.0
+    }
+    static func cachedWithDate<T: Decodable>(_ path: String, as: T.Type) -> (T, Date)? {
+        if DemoV5.on { return DemoV5.response(path).flatMap { try? JSONDecoder().decode(T.self, from: $0) }.map { ($0, Date()) } }
+        return Cache.load("v5" + path.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "?", with: "_"), as: T.self)
     }
     static func send<T: Decodable>(_ path: String, method: String = "POST", json: [String: Any] = [:], as: T.Type, timeout: TimeInterval = 20) async throws -> T {
         if DemoV5.on, let d = DemoV5.response(path, method: method, json: json) { try await Task.sleep(nanoseconds: 600_000_000); return try JSONDecoder().decode(T.self, from: d) }

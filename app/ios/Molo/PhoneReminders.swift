@@ -188,6 +188,56 @@ struct PhoneReply: Decodable {
     @Published private(set) var entries: [String: PhoneReceipt] = [:]
     @Published private(set) var busy: Set<String> = []
     @Published private(set) var revision = 0
+    private let summaryStore = EKEventStore()
+
+    struct CardSummary: Equatable {
+        let readable: Bool
+        let upcomingIncomplete: Int
+        let todayTotal: Int
+        let todayCompleted: Int
+    }
+
+    /// 静默读取苹果提醒事项 iCloud「Molo」列表摘要（仅已获 .fullAccess 权限时查询，绝不主动弹权限框）。
+    func fetchCardSummary(listName: String = "Molo", account: String = "iCloud") async -> CardSummary {
+        guard !DemoV5.on, EKEventStore.authorizationStatus(for: .reminder) == .fullAccess else {
+            return CardSummary(readable: false, upcomingIncomplete: 0, todayTotal: 0, todayCompleted: 0)
+        }
+        let targets = summaryStore.calendars(for: .reminder).filter { calendar in
+            guard calendar.title == listName, calendar.source.sourceType == .calDAV else { return false }
+            let acc = account.isEmpty ? "iCloud" : account
+            return calendar.source.title.caseInsensitiveCompare(acc) == .orderedSame
+        }
+        guard targets.count == 1 else {
+            return CardSummary(readable: false, upcomingIncomplete: 0, todayTotal: 0, todayCompleted: 0)
+        }
+        let predicate = summaryStore.predicateForReminders(in: targets)
+        let fetched: [EKReminder]? = await withCheckedContinuation { continuation in
+            _ = summaryStore.fetchReminders(matching: predicate) { values in
+                continuation.resume(returning: values)
+            }
+        }
+        guard let items = fetched else {
+            return CardSummary(readable: false, upcomingIncomplete: 0, todayTotal: 0, todayCompleted: 0)
+        }
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: Date())
+        var upcoming = 0
+        var todayTotal = 0
+        var todayDone = 0
+        for r in items {
+            let due = r.dueDateComponents?.date
+            if let due, cal.isDateInToday(due) {
+                todayTotal += 1
+                if r.isCompleted { todayDone += 1 }
+            }
+            if !r.isCompleted {
+                if due == nil || due! >= todayStart {
+                    upcoming += 1
+                }
+            }
+        }
+        return CardSummary(readable: true, upcomingIncomplete: upcoming, todayTotal: todayTotal, todayCompleted: todayDone)
+    }
     private var sending = false
     private var generation: UInt64 = 0
     private var token = ""

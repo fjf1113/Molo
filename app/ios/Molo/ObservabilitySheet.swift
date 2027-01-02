@@ -1,46 +1,185 @@
+import EventKit
 import SwiftUI
 
-// MARK: 设置页 v5 顶部的「系统观测与运行态」主卡 + 点开的全量观测台（用户 12-08 定稿，原型 design/v5-settings）
-// 主卡：今日采集覆盖 · 自动降噪率 · 48h 可打捞；四条迷你轨（吊坠 / 手表 / 定位 / 日历）。
-// 观测台：醒着以来四轨泳道 + 空窗原因 + AI 漏斗（录了多久 → 有人声 → 几段 → 前台几条）+ 48 小时打捞池 + 家里电脑。数据 /v1/observability/today。
+// MARK: 设置页顶部「运行态主卡」+ 点开的全量观测台（v1.4.1 离线优先重构）
+// 主卡：今日已录（本地实时）· 手机待传（本地实时）· Mac 待转写（在线实时 / 离线显「离线」）；
+// 底部四轨：吊坠 % · 手表 % · 定位 % · 提醒 N 条（EventKit 静默本地实时）。
+// 观测台：醒着以来四轨泳道 + 空窗原因 + 今日采集与转写漏斗 + 家里电脑状态（已移除废弃的 48h 打捞池）。
 
 @MainActor
 final class ObsModel: ObservableObject {
-    @Published var data: Observability? = V5API.cached("/v1/observability/today", as: Observability.self)
+    @Published var data: Observability?
+    @Published var cachedAt: Date?
+    @Published var liveLoaded = false
     @Published var error: String?
+    private var loadGen: UInt64 = 0
+
+    init() {
+        loadCachedForCurrentMode()
+    }
+
+    static func todayKey() -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date())
+    }
+
+    /// 统一校验当日有效性：Demo 模式下直接放行；真实模式严格要求缓存/返回属于今天，避免跨日错显昨天数据。
+    var sameDayData: Observability? {
+        guard let d = data else { return nil }
+        if DemoV5.on { return d }
+        return d.date == Self.todayKey() ? d : nil
+    }
+
+    private func loadCachedForCurrentMode() {
+        if let pair = V5API.cachedWithDate("/v1/observability/today", as: Observability.self),
+           DemoV5.on || pair.0.date == Self.todayKey() {
+            data = pair.0
+            cachedAt = pair.1
+        } else {
+            data = nil
+            cachedAt = nil
+        }
+    }
+
+    /// 切换演示模式或重新配对 Mac 时立即作废在途请求并重置内存态。
+    func resetForSession() {
+        loadGen &+= 1
+        liveLoaded = false
+        error = nil
+        loadCachedForCurrentMode()
+    }
+
     func load() async {
-        do { data = try await V5API.get("/v1/observability/today", as: Observability.self); error = nil }
-        catch { self.error = error.localizedDescription }
+        loadGen &+= 1
+        let gen = loadGen
+        let startedDemo = DemoV5.on
+        do {
+            let fetched = try await V5API.get("/v1/observability/today", as: Observability.self)
+            guard gen == loadGen, startedDemo == DemoV5.on else { return }
+            data = fetched
+            cachedAt = Date()
+            liveLoaded = true
+            error = nil
+        } catch {
+            guard gen == loadGen, startedDemo == DemoV5.on else { return }
+            self.liveLoaded = false
+            self.error = error.localizedDescription
+            if sameDayData == nil {
+                loadCachedForCurrentMode()
+            }
+        }
     }
 }
 
 struct ObservabilityCard: View {
     @ObservedObject var m: ObsModel
+    @EnvironmentObject var app: AppModel
     @EnvironmentObject var link: ServerLink
     @EnvironmentObject private var pendant: Pendant
+    @EnvironmentObject private var store: ChunkStore
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var phoneRem = PhoneReminders.shared
+    @State private var remSummary: PhoneReminders.CardSummary?
+    @State private var remGen: UInt64 = 0
     var open: () -> Void
+
+    private static func compactDur(_ ms: Int) -> String {
+        let totalMin = ms / 60_000
+        if ms <= 0 { return String(localized: "0 分") }
+        if totalMin < 1 { return String(localized: "<1 分") }
+        if totalMin < 60 { return String(localized: "\(totalMin) 分") }
+        let hours = Double(ms) / 3_600_000.0
+        return String(format: "%.1f h", hours)
+    }
+
+    private func refreshReminders() {
+        if DemoV5.on {
+            remGen &+= 1
+            remSummary = nil
+            return
+        }
+        remGen &+= 1
+        let gen = remGen
+        Task {
+            let s = await phoneRem.fetchCardSummary()
+            guard gen == remGen, !DemoV5.on else { return }
+            remSummary = s
+        }
+    }
+
     var body: some View {
-        let d = m.data
-        let pool = d?.rescue.count ?? 0
+        let d = m.sameDayData
         let ok = link.active != nil || DemoV5.on
+        let live = DemoV5.on || (link.active != nil && m.liveLoaded && d != nil)
         let running = DemoV5.on || (pendant.link == .connected && !pendant.paused && link.summary.1 == 0)
+        let titleText: String = {
+            if DemoV5.on { return String(localized: "Molo 运行正常") }
+            if ok { return running ? String(localized: "Molo 运行正常") : String(localized: "Mac 已连接") }
+            if pendant.link == .connected && !pendant.paused { return String(localized: "本地记录中") }
+            if pendant.paused { return String(localized: "录音已暂停") }
+            return String(localized: "Mac 暂未连接")
+        }()
         let status: String = {
             if DemoV5.on { return "12 ms" }
-            if pendant.paused { return "已暂停" }
-            if pendant.link != .connected { return "吊坠未连接" }
-            if !link.paired { return "尚未配对 Mac" }
-            if !ok { return "正在本地记录" }
+            if pendant.paused { return String(localized: "已暂停") }
+            if pendant.link != .connected { return String(localized: "吊坠未连接") }
+            if !link.paired { return String(localized: "尚未配对 Mac") }
+            if !ok { return String(localized: "离线缓存中") }
             return link.summary.0
         }()
+
+        let recordedMs: Int = {
+            if DemoV5.on { return d?.funnel.recorded_ms ?? 11_520_000 }
+            let macRec = d?.funnel.recorded_ms ?? 0
+            return max(store.todayRecordedMs, macRec)
+        }()
+        let recordedText = recordedMs > 0 ? Self.compactDur(recordedMs) : String(localized: "0 分")
+
+        let phonePendingText: String = {
+            if DemoV5.on { return String(localized: "已清空") }
+            if !store.indexReady { return "—" }
+            return store.pendingMs == 0 ? String(localized: "已清空") : Self.compactDur(store.pendingMs)
+        }()
+        let phonePendingColor: Color = {
+            if DemoV5.on || !store.indexReady { return V5.ink }
+            return store.pendingMs == 0 ? V5.green : V5.amber
+        }()
+
+        let macTranscribeText: String = {
+            if DemoV5.on { return String(localized: "已清") }
+            guard ok else { return String(localized: "离线") }
+            guard live, let pt = d?.pending_transcribe_ms else { return "—" }
+            return pt == 0 ? String(localized: "已清") : Self.compactDur(pt)
+        }()
+        let macTranscribeColor: Color = {
+            if DemoV5.on { return V5.green }
+            guard ok else { return V5.faint }
+            guard live, let pt = d?.pending_transcribe_ms else { return V5.sub }
+            return pt == 0 ? V5.green : V5.accent
+        }()
+
+        let remValueText: String = {
+            if DemoV5.on { return String(localized: "3 条") }
+            guard let s = remSummary, s.readable else { return "—" }
+            return String(localized: "\(s.upcomingIncomplete) 条")
+        }()
+        let remBarRatio: CGFloat = {
+            if DemoV5.on { return 0.6 }
+            guard let s = remSummary, s.readable, s.todayTotal > 0 else { return 0 }
+            return CGFloat(s.todayCompleted) / CGFloat(s.todayTotal)
+        }()
+
         return Button(action: open) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
                     Image("MoloLogo").resizable().scaledToFit().frame(width: 44, height: 44).accessibilityHidden(true)
                         .background(LinearGradient(colors: [V5.accentSoft, V5.cardSoft], startPoint: .top, endPoint: .bottom), in: RoundedRectangle(cornerRadius: 12))
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(ok ? (running ? "Molo 运行正常" : "Mac 已连接") : "Mac 暂未连接").font(.system(size: 16, weight: .bold)).foregroundStyle(V5.ink)
+                        Text(titleText).font(.system(size: 16, weight: .bold)).foregroundStyle(V5.ink)
                         HStack(spacing: 5) {
-                            Circle().fill(running ? V5.green : V5.amber).frame(width: 6, height: 6)
+                            Circle().fill(running ? V5.green : (pendant.link == .connected && !pendant.paused ? V5.blue : V5.amber)).frame(width: 6, height: 6)
                             Text("Molo · \(status)").lineLimit(1)
                         }.font(.system(size: 12)).foregroundStyle(V5.sub)
                     }
@@ -49,29 +188,58 @@ struct ObservabilityCard: View {
                         .foregroundStyle(V5.faint).accessibilityLabel("打开观测台")
                 }
                 HStack(spacing: 0) {
-                    cell(d.map { "\($0.coverage.pend)%" } ?? "—", String(localized: "今日采集覆盖"), V5.ink)
-                    cell(d?.funnel.noise_pct.map { "\($0)%" } ?? "—", String(localized: "自动降噪率"), V5.ink)
-                    cell(String(localized: "\(pool) 条"), String(localized: "48h 可打捞"), pool > 0 ? V5.xray : V5.green)
+                    cell(recordedText, String(localized: "今日已录"), V5.ink)
+                    cell(phonePendingText, String(localized: "手机待传"), phonePendingColor)
+                    cell(macTranscribeText, String(localized: "Mac 待转写"), macTranscribeColor)
                 }.padding(.vertical, 10).background(V5.bg.opacity(0.7), in: RoundedRectangle(cornerRadius: 14))
                 HStack(spacing: 10) {
                     mini(String(localized: "吊坠"), d?.coverage.pend, V5.accent)
                     mini(String(localized: "手表"), d?.coverage.watch, V5.green)
                     mini(String(localized: "定位"), d?.coverage.phone, V5.blue)
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 2) { Text("日历").font(.system(size: 10.5, weight: .bold)).lineLimit(1).minimumScaleFactor(0.7); Spacer(minLength: 0); Text(d.map { String(localized: "\($0.coverage.cal)场") } ?? "—").font(.system(size: 10.5).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7) }.foregroundStyle(V5.sub)
-                        Capsule().fill(V5.amber.opacity((d?.coverage.cal ?? 0) > 0 ? 0.8 : 0.2)).frame(height: 3.5)
+                        HStack(spacing: 2) {
+                            Text("提醒").font(.system(size: 10.5, weight: .bold)).lineLimit(1).minimumScaleFactor(0.7)
+                            Spacer(minLength: 0)
+                            Text(remValueText).font(.system(size: 10.5).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
+                        }.foregroundStyle(V5.sub)
+                        GeometryReader { g in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(V5.cardSoft)
+                                if remBarRatio > 0 {
+                                    Capsule().fill(V5.amber.opacity(0.85)).frame(width: max(3, g.size.width * min(1, remBarRatio)))
+                                }
+                            }
+                        }.frame(height: 3.5)
                     }
                 }
-                if let e = m.error, d == nil { Text("观测数据没取到：\(e)").font(.system(size: 11.5)).foregroundStyle(V5.amber) }
+                if !DemoV5.on && !live, let at = m.cachedAt, d != nil {
+                    HStack {
+                        Spacer()
+                        Text("覆盖率更新于 \(clock(Int(at.timeIntervalSince1970 * 1000)))")
+                            .font(.system(size: 10.5)).foregroundStyle(V5.faint)
+                    }
+                }
             }.padding(15).porcelain(24)
-        }.buttonStyle(PressStyle())
+        }
+        .buttonStyle(PressStyle())
+        .onAppear { refreshReminders() }
+        .onChange(of: phoneRem.revision) { _, _ in refreshReminders() }
+        .onChange(of: app.daySession) { _, _ in refreshReminders() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { refreshReminders() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
+            refreshReminders()
+        }
     }
+
     private func cell(_ v: String, _ k: String, _ c: Color) -> some View {
         VStack(spacing: 3) {
-            Text(v).font(.system(size: 18, weight: .bold).monospacedDigit()).foregroundStyle(c)
+            Text(v).font(.system(size: 18, weight: .bold).monospacedDigit()).foregroundStyle(c).lineLimit(1).minimumScaleFactor(0.75)
             Text(k).font(.system(size: 10.5)).foregroundStyle(V5.faint)
         }.frame(maxWidth: .infinity)
     }
+
     private func mini(_ name: String, _ pct: Int?, _ c: Color) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 2) { Text(name).font(.system(size: 10.5, weight: .bold)).lineLimit(1).minimumScaleFactor(0.7); Spacer(minLength: 0); Text(pct.map { "\($0)%" } ?? "—").font(.system(size: 10.5).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7) }.foregroundStyle(V5.sub)
@@ -82,19 +250,21 @@ struct ObservabilityCard: View {
 
 struct ObservabilitySheet: View {
     @ObservedObject var m: ObsModel
+    @EnvironmentObject var link: ServerLink
     @Environment(\.dismiss) private var dismiss
-    @State private var rescued: Set<Int> = []
+
     var body: some View {
+        let live = DemoV5.on || (link.active != nil && m.liveLoaded)
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if let d = m.data {
+                    if let d = m.sameDayData {
                         lanes(d)
                         funnel(d)
-                        rescue(d)
-                        server(d)
+                        server(d, live: live)
                     } else {
-                        Text(m.error.map { String(localized: "没取到：\($0)") } ?? String(localized: "在取…")).foregroundStyle(V5.sub).padding(.top, 40).frame(maxWidth: .infinity)
+                        Text(m.error.map { String(localized: "暂未连上家里电脑：\($0)") } ?? String(localized: "暂未连上家里电脑，连接后可查看今日详细覆盖与转写统计。"))
+                            .foregroundStyle(V5.sub).padding(.top, 40).frame(maxWidth: .infinity)
                     }
                 }.padding(16)
             }
@@ -127,6 +297,7 @@ struct ObservabilitySheet: View {
             }
         }.padding(15).porcelain(22)
     }
+
     private func lane(_ name: String, _ pct: Int?, _ runs: [[Int]], _ a: Int, _ b: Int, _ c: Color, label: String? = nil) -> some View {
         HStack(spacing: 8) {
             Text(name).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(V5.sub).lineLimit(1).minimumScaleFactor(0.8).frame(width: L10n.zh ? 36 : 56, alignment: .leading)
@@ -143,7 +314,7 @@ struct ObservabilitySheet: View {
         }
     }
 
-    // MARK: AI 漏斗
+    // MARK: 今日采集与转写漏斗
     private func funnel(_ d: Observability) -> some View {
         let f = d.funnel
         let rec = max(1, f.recorded_ms)
@@ -152,11 +323,10 @@ struct ObservabilitySheet: View {
             (String(localized: "原始录音"), h(f.recorded_ms), 1, V5.faint),
             (String(localized: "有效人声"), h(f.speech_ms), Double(f.speech_ms) / Double(rec), V5.blue),
             (String(localized: "叙事切分"), String(localized: "\(f.scenes) 段"), 0.2, V5.accent),
-            (String(localized: "前台呈现"), String(localized: "\(f.sparks) 灵感 · \(f.insights) 洞察"), 0.12, V5.green),
         ]
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("今日 AI 聚合漏斗").font(.system(size: 15, weight: .bold)).foregroundStyle(V5.ink)
+                Text("今日采集与转写漏斗").font(.system(size: 15, weight: .bold)).foregroundStyle(V5.ink)
                 Spacer()
                 Text(f.noise_pct.map { String(localized: "降噪率 \($0)%") } ?? "").font(.system(size: 11.5)).foregroundStyle(V5.sub)
             }
@@ -167,89 +337,29 @@ struct ObservabilitySheet: View {
                     Text(r.1).font(.system(size: 11.5, weight: .bold).monospacedDigit()).foregroundStyle(V5.ink).frame(width: 104, alignment: .trailing).lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
-            Text("降噪率 = 录到的声音里不是听得清的人声的部分（安静、杂音、视频、听不清的话），这些不进叙事。").font(.system(size: 11)).foregroundStyle(V5.faint).fixedSize(horizontal: false, vertical: true)
+            Text("降噪率 = 录到的声音里非清晰人声的部分（安静、杂音、环境音等），不计入有效对话。").font(.system(size: 11)).foregroundStyle(V5.faint).fixedSize(horizontal: false, vertical: true)
         }.padding(15).porcelain(22)
     }
 
-    // MARK: 48h 打捞池
-    private func rescue(_ d: Observability) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("48h 过滤打捞池（防 AI 误杀）").font(.system(size: 15, weight: .bold)).foregroundStyle(V5.ink)
-                Spacer()
-                V5Chip(text: String(localized: "剩 \(d.rescue.filter { !rescued.contains($0.id) }.count) 条"), color: V5.xray, bg: V5.xraySoft)
-            }
-            if d.rescue.isEmpty { Text("这 48 小时 AI 没有拿不准而滤掉的想法。").font(.system(size: 12.5)).foregroundStyle(V5.faint) }
-            ForEach(d.rescue) { r in
-                RescueRow(r: r, done: rescued.contains(r.id)) {
-                    Task {
-                        struct R: Decodable { let ok: Bool }
-                        if (try? await V5API.send("/v1/sparks/rescue/\(r.id)", json: [:], as: R.self)) != nil { rescued.insert(r.id); UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-                    }
-                }
-            }
-        }.padding(15).porcelain(22)
-    }
-
-    private func server(_ d: Observability) -> some View {
+    private func server(_ d: Observability, live: Bool) -> some View {
         let s = d.server
+        let engineName = s.engine == "fast" ? String(localized: "SenseVoice（快）") : String(localized: "Qwen3-ASR（更准）")
+        let retainText = s.retain_days.map { String(localized: "\($0) 天") } ?? String(localized: "一直")
+        let backlogNote: String = {
+            guard live, let pt = d.pending_transcribe_ms else { return "" }
+            return pt > 0 ? String(localized: " · 队列待转写 \(dur(pt))") : String(localized: " · 转写队列已清空")
+        }()
+        let chipText = live
+            ? String(localized: "运行正常")
+            : m.cachedAt.map { String(localized: "离线缓存 · \(clock(Int($0.timeIntervalSince1970 * 1000)))") } ?? String(localized: "离线缓存")
         return VStack(alignment: .leading, spacing: 6) {
-            HStack { Text("家里电脑与隐私存储").font(.system(size: 15, weight: .bold)).foregroundStyle(V5.ink); Spacer(); V5Chip(text: String(localized: "运行正常"), color: V5.green, bg: V5.greenSoft) }
-            Text(String(localized: "家里的电脑 · 服务 \(s.version) · 转写 \(s.engine == "fast" ? String(localized: "SenseVoice（快）") : String(localized: "Qwen3-ASR（更准）")) · 分析模型 \(s.model.replacingOccurrences(of: "claude-", with: "Claude ").capitalized) · 原始声音留 \(s.retain_days.map { String(localized: "\($0) 天") } ?? String(localized: "一直"))。"))
+            HStack {
+                Text("家里电脑与隐私存储").font(.system(size: 15, weight: .bold)).foregroundStyle(V5.ink)
+                Spacer()
+                V5Chip(text: chipText, color: live ? V5.green : V5.amber, bg: live ? V5.greenSoft : V5.amberSoft)
+            }
+            Text(String(localized: "家里的电脑 · 服务 \(s.version) · 转写 \(engineName) · 原始声音留 \(retainText)\(backlogNote)。"))
                 .font(.system(size: 12.5)).foregroundStyle(V5.sub).fixedSize(horizontal: false, vertical: true)
         }.padding(15).porcelain(22)
-    }
-}
-
-// MARK: AI 与专注规则（替换旧版 AIView 的「5 张卡片 / 次日清空」）
-
-struct FocusRulesView: View {
-    @State private var p: FocusPrefs?
-    @State private var err: String?
-    @State private var newTopic = ""
-    @AppStorage("xrayMode") private var xray = false
-    @AppStorage("todayFocusOnly") private var focusOnly = true
-    var body: some View {
-        List {
-            if let p {
-                Section {
-                    ForEach(Array(p.topics.enumerated()), id: \.element.id) { i, t in
-                        Toggle(String("#" + displayName(t.label)), isOn: Binding(get: { t.on }, set: { v in var q = p; q.topics[i].on = v; save(q) }))
-                    }.onDelete { idx in var q = p; q.topics.remove(atOffsets: idx); save(q) }
-                    HStack {
-                        TextField("加一个主题", text: $newTopic)
-                        Button("加") { var q = p; q.topics.append(.init(label: newTopic.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "#")), on: true)); newTopic = ""; save(q) }
-                            .disabled(newTopic.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
-                } header: { Text("长期关注的主题") } footer: { Text("AI 挑灵感时按这几个主题归类；左滑删掉。") }
-                Section {
-                    Picker("洞察最多几条", selection: Binding(get: { p.insight_cap }, set: { v in var q = p; q.insight_cap = v; save(q) })) {
-                        ForEach(1...3, id: \.self) { Text("\($0) 条").tag($0) }
-                    }
-                    Picker("没收藏的灵感留多久", selection: Binding(get: { p.spark_ttl_h }, set: { v in var q = p; q.spark_ttl_h = v; save(q) })) {
-                        Text("24 小时").tag(24); Text("48 小时").tag(48); Text("72 小时").tag(72)
-                    }
-                    Toggle("滤掉视频和播客的声音", isOn: Binding(get: { p.filter_media }, set: { v in var q = p; q.filter_media = v; save(q) }))
-                } header: { Text("防膨胀阀门") } footer: { Text("总结页的洞察不分日周月，AI 自己挑，最多这么多条；灵感没收藏的到时间自动清走，收藏的一直留着。外放的视频、播客里的话不会当成你的想法。") }
-                Section {
-                    Toggle("今日页默认只看重点", isOn: Binding(get: { p.today_focus_only }, set: { v in var q = p; q.today_focus_only = v; focusOnly = v; save(q) }))
-                    Toggle("默认打开 X-Ray 透视", isOn: Binding(get: { p.default_xray }, set: { v in var q = p; q.default_xray = v; xray = v; save(q) }))
-                } header: { Text("显示") } footer: { Text("只看重点：路上和很短的段折成一行。X-Ray：每段多显示覆盖和依据，今日页和总结页右上角也能随时切。") }
-            } else {
-                Text(err ?? String(localized: "在取…")).foregroundStyle(err == nil ? Color.secondary : Color.orange)
-            }
-        }
-        .scrollContentBackground(.hidden).background(V5Background())
-        .navigationTitle("AI 与专注规则").navigationBarTitleDisplayMode(.inline)
-        .task {
-            do { p = try await V5API.get("/v1/prefs/focus", as: FocusPrefs.self) } catch { err = String(localized: "连不上家里：\(error.localizedDescription)") }
-        }
-    }
-    private func save(_ q: FocusPrefs) {
-        p = q
-        Task {
-            guard let data = try? JSONEncoder().encode(q), let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-            if let r = try? await V5API.send("/v1/prefs/focus", method: "PUT", json: o, as: FocusPrefs.self) { p = r } else { err = String(localized: "没存上") }
-        }
     }
 }

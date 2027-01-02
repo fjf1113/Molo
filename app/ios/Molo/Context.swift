@@ -257,6 +257,7 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
     @Published var heart: Int?
     @Published var locationOn = false
     @Published var healthAsked = UserDefaults.standard.bool(forKey: "healthAsked")
+    @Published var nativeHealthSupported = false
     @Published var trackPending = 0           // 手机里还没传回家的轨迹点
     @Published var hrPending = 0
     @Published var moving = false             // 现在是不是在按「走动」的精度记
@@ -293,6 +294,7 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
     // 心率
     @Published private(set) var heartAt: Date?
     private var fetching: Set<String> = []
+    @MainActor private var healthProbeTask: Task<Bool, Never>?
 
     private var off: Bool { UserDefaults.standard.bool(forKey: "locOff") }
     /// 位置权限被用户拒了（设备页「权限被关」用）
@@ -315,7 +317,7 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
         countExtra()
         for k in Self.healthKinds { if let t = UserDefaults.standard.object(forKey: "latest." + k) as? Double { latest[k] = Date(timeIntervalSince1970: t) } }
         path.pathUpdateHandler = { [weak self] p in
-            DispatchQueue.main.async { self?.onWifi = p.usesInterfaceType(.wifi) && p.status == .satisfied; self?.pullWifi() }
+            DispatchQueue.main.async { self?.onWifi = p.usesInterfaceType(.wifi) && p.status == .satisfied }
         }
         path.start(queue: DispatchQueue(label: "molo.ctx.path"))
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -327,6 +329,7 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
         lm.delegate = self
         timer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in self?.pull() }
         refreshLocation()
+        Task { [weak self] in await self?.probeNativeHealthSupport() }
         pull()
     }
 
@@ -438,10 +441,38 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
 
     // MARK: 心率（来自苹果健康，一般是手表量的）
 
+    /// 无弹窗静默探测当前签名是否包含原生 HealthKit 能力（主线程去重合并，确认支持且已授权时立即补拉）。
+    @MainActor
+    @discardableResult
+    func probeNativeHealthSupport() async -> Bool {
+        if let existing = healthProbeTask {
+            return await existing.value
+        }
+        let task = Task<Bool, Never> { @MainActor in
+            guard !Config.demo, HKHealthStore.isHealthDataAvailable() else {
+                self.nativeHealthSupported = false
+                return false
+            }
+            let supported: Bool = await withCheckedContinuation { cont in
+                self.health.getRequestStatusForAuthorization(toShare: [], read: [HKQuantityType(.heartRate)]) { _, err in
+                    cont.resume(returning: err == nil)
+                }
+            }
+            self.nativeHealthSupported = supported
+            if supported && self.healthAsked {
+                self.pull()
+            }
+            return supported
+        }
+        healthProbeTask = task
+        return await task.value
+    }
+
     func askHealth() {
-        guard HKHealthStore.isHealthDataAvailable() else { return }
-        health.requestAuthorization(toShare: [], read: Self.healthTypes) { _, _ in
+        guard nativeHealthSupported, HKHealthStore.isHealthDataAvailable() else { return }
+        health.requestAuthorization(toShare: [], read: Self.healthTypes) { ok, err in
             DispatchQueue.main.async {
+                guard err == nil, ok else { return }
                 self.healthAsked = true
                 UserDefaults.standard.set(true, forKey: "healthAsked"); UserDefaults.standard.set(true, forKey: "healthAsked2")
                 self.pull()
@@ -455,23 +486,28 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
         HKQuantityType(.timeInDaylight), HKQuantityType(.oxygenSaturation)]
     static let healthKinds = ["hr", "hrv", "sleep", "work", "noise", "temp", "sun", "spo2"]
 
-    /// 第一次打开（或升级到 0.10）时按顺序问：健康 → 日历。通知由 Notifier 先问。
+    /// 第一次打开时按顺序问：仅在具备原生 HealthKit 能力时问健康 → 日历。通知由 Notifier 先问。
     func askNew() async {
         guard !Config.demo else { return }
-        if HKHealthStore.isHealthDataAvailable(), !UserDefaults.standard.bool(forKey: "healthAsked2") {
-            try? await health.requestAuthorization(toShare: [], read: Self.healthTypes)
-            await MainActor.run { healthAsked = true; UserDefaults.standard.set(true, forKey: "healthAsked"); UserDefaults.standard.set(true, forKey: "healthAsked2"); pull() }
+        let supported = await probeNativeHealthSupport()
+        if supported, HKHealthStore.isHealthDataAvailable(), !UserDefaults.standard.bool(forKey: "healthAsked2") {
+            do {
+                try await health.requestAuthorization(toShare: [], read: Self.healthTypes)
+                await MainActor.run { healthAsked = true; UserDefaults.standard.set(true, forKey: "healthAsked"); UserDefaults.standard.set(true, forKey: "healthAsked2"); pull() }
+            } catch {
+                await MainActor.run { nativeHealthSupported = false }
+            }
         }
         if !Self.off("cal"), EKEventStore.authorizationStatus(for: .event) == .notDetermined { await askCalendar() }
     }
 
-    /// 每 2 分钟、回到前台、点心率那一格时调：把苹果健康里新出现的样本全取出来，顺手把队列里攒着的传走。
+    /// 每 2 分钟、回到前台、点心率那一格时调：把新出现的样本取出来，顺手把队列里攒着的传走。
     func pull() {
         flush()
         pullMotion()
-        pullWifi(); pullConn(); pullCalendar()
+        pullConn(); pullCalendar()
         if moving, saver, locationOn, Date().timeIntervalSince(lastMove) > 180 { setMoving(false) }      // 停下后不再来新的点，所以在这里看
-        guard healthAsked, HKHealthStore.isHealthDataAvailable() else { return }
+        guard nativeHealthSupported, healthAsked, HKHealthStore.isHealthDataAvailable() else { return }
         if !Self.off("hr") { fetch("hr", .heartRate, HKUnit.count().unitDivided(by: .minute())) }
         if !Self.off("hrv") { fetch("hrv", .heartRateVariabilitySDNN, .secondUnit(with: .milli)) }
         if !Self.off("noise") { fetchSamples("noise", HKQuantityType(.environmentalAudioExposure), days: 7, line: Self.qline("noise", .decibelAWeightedSoundPressureLevel())) }
@@ -645,12 +681,21 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
         if connNow?.isEmpty == true { connNow = String(localized: "手机扬声器") }
         let sig = "\(type)|\(out)|\(power)"
         guard UserDefaults.standard.string(forKey: "connLast") != sig else { return }
-        if type == "car", UserDefaults.standard.string(forKey: "connLast")?.hasPrefix("car|") != true { Task { @MainActor in PracticeNudge.car("连上车载") } }
         UserDefaults.standard.set(sig, forKey: "connLast")
         let lv = UIDevice.current.batteryLevel
         var s: [String: Any] = ["out": out, "type": type, "power": power]
         if lv >= 0 { s["bat"] = Int(lv * 100) }
         addPhone("conn", s)
+    }
+
+    /// 关闭「音频输出与充电状态」采集时写入明确结束状态，避免服务端把旧外设延续到后续场景。
+    func clearConn() {
+        guard !Config.demo else { return }
+        connNow = nil
+        let sig = "speaker||unknown"
+        guard UserDefaults.standard.string(forKey: "connLast") != sig else { return }
+        UserDefaults.standard.set(sig, forKey: "connLast")
+        addPhone("conn", ["out": "", "type": "speaker", "power": "unknown"])
     }
 
     // MARK: 日历（0.10，连标题）：昨天到后天的日程，变了才传一份，家里按这段时间整份换掉
@@ -722,7 +767,6 @@ final class ContextCollector: NSObject, ObservableObject, CLLocationManagerDeleg
             DispatchQueue.main.async {
                 self.motionBusy = false
                 if let now {
-                    if now == "automotive", self.motionNow != "automotive", self.motionNow != nil { Task { @MainActor in PracticeNudge.car("开始坐车") } }     // 0.16：上车提醒在练的事
                     self.motionNow = now
                 }
             }

@@ -80,6 +80,8 @@ final class ChunkStore: ObservableObject {
     }
 
     @Published var pendingMs = 0
+    @Published var indexReady = false
+    @Published var todayRecordedMs = 0
     @Published var uploading = false
     @Published var lastUpload: Date?
     @Published var lastError: String?
@@ -163,6 +165,10 @@ final class ChunkStore: ObservableObject {
     private var uploadedSinceLog = 0
     private var lastPublishAt = Date.distantPast
     private var lastPublishedUploading = false
+    private static let todayRecordedDateKey = "molo.todayRecordedDate"
+    private static let todayRecordedMsKey = "molo.todayRecordedMs"
+    private var todayRecordedDay = ""
+    private var todayRecordedMsInternal: Int64 = 0
 
     // 批次级后台任务（主线程维护，到期回调同步归还，P1-04）
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -191,9 +197,20 @@ final class ChunkStore: ObservableObject {
         if let legacy = d.array(forKey: Self.legacyCleanupFailedKey) as? [String] {
             cleanupFailedNames = Set(legacy)
         }
+        let todayKey = Self.dayKey(Date())
+        if d.string(forKey: Self.todayRecordedDateKey) == todayKey {
+            todayRecordedDay = todayKey
+            todayRecordedMsInternal = max(0, Int64(d.integer(forKey: Self.todayRecordedMsKey)))
+            todayRecordedMs = Int(min(todayRecordedMsInternal, Int64(Int.max)))
+        } else {
+            todayRecordedDay = todayKey
+            todayRecordedMsInternal = 0
+        }
 
         if Config.demo {
             initializing = false
+            indexReady = true
+            todayRecordedMs = 11_520_000
             levels = (0..<16).map { 0.25 + 0.5 * abs(sin(Double($0) * 1.3)) }
             packetsPerSec = 100
             return
@@ -383,14 +400,14 @@ final class ChunkStore: ObservableObject {
         failedChunksInternal = badCount
         scanFailed = false
         initializing = false
+        seedTodayRecordedLocked(from: merged)
         let dropErr: String? = droppedChunksCount > 0 ? "此前因存储/文件异常丢失 \(droppedChunksCount) 包录音，请检查手机空间" : nil
         storageErrorInternal = tombstonePersistFailed ? "删除保护记录未落盘，请检查手机空间" : dropErr
-        DispatchQueue.main.async { self.failedChunks = badCount }
         if totalPendingMs() >= Self.backlogNotifyThresholdMs {
             backlogPeakMs = max(backlogPeakMs, totalPendingMs())
         }
         log("初始化完成：待传 \(activeItemCount()) 包（\(dur(Int(min(pendingDiskMs, Int64(Int.max)))))），隔离 \(badCount) 包")
-        publishNow(storageErr: .some(storageErrorInternal))
+        publishNow(storageErr: .some(storageErrorInternal), markReady: true, failedCount: badCount)
         uploadNext()
         sendClientStatusIfNeeded(force: true)
     }
@@ -399,8 +416,9 @@ final class ChunkStore: ObservableObject {
         let stem = url.deletingPathExtension().lastPathComponent
         let parts = stem.split(separator: "-")
         guard parts.count == 2 || (parts.count == 3 && parts[2] == "f"),
-              let start = Int(parts[0]), start >= 0,
-              let frames = Int(parts[1]), frames > 0, frames <= 6000 else {
+              let start = Int(parts[0]), start >= 0, start <= 4_102_444_800_000,
+              let frames = Int(parts[1]), frames > 0, frames <= 6000,
+              start <= Int.max - frames * 10 else {
             return nil
         }
         return ChunkItem(url: url, name: url.lastPathComponent, startMs: start, frames: frames, isFinal: parts.count == 3)
@@ -510,6 +528,7 @@ final class ChunkStore: ObservableObject {
                 nextWriteAllowedAt = .distantPast
                 let item = ChunkItem(url: target, name: target.lastPathComponent, startMs: actualStartMs, frames: pw.frames, isFinal: pw.isFinal)
                 insertItem(item)
+                addTodayRecordedLocked(item)
                 lastPersistedEndMs = max(lastPersistedEndMs ?? 0, item.endMs)
                 wroteAny = true
                 if totalPendingMs() >= Self.backlogNotifyThresholdMs {
@@ -1140,19 +1159,81 @@ final class ChunkStore: ObservableObject {
         publishNow(uploading: u, error: error, storageErr: storageErr, done: done)
     }
 
-    private func publishNow(uploading u: Bool? = nil, error: String?? = nil, storageErr: String?? = nil, done: Bool = false) {
+    private func publishNow(uploading u: Bool? = nil, error: String?? = nil, storageErr: String?? = nil, done: Bool = false, markReady: Bool = false, failedCount: Int? = nil) {
         lastPublishAt = Date()
         if let u { lastPublishedUploading = u }
         if let storageErr { storageErrorInternal = storageErr }
         let ms = Int(min(totalPendingMs(), Int64(Int.max)))
+        let recMs = Int(min(currentTodayRecordedLocked(), Int64(Int.max)))
         let lastUp = lastUploadAtInternal
         DispatchQueue.main.async {
             if self.pendingMs != ms { self.pendingMs = ms }
+            if self.todayRecordedMs != recMs { self.todayRecordedMs = recMs }
+            if let failedCount, self.failedChunks != failedCount { self.failedChunks = failedCount }
+            if markReady && !self.indexReady { self.indexReady = true }
             if let u, self.uploading != u { self.uploading = u }
             if let error, self.lastError != error { self.lastError = error }
             if let storageErr, self.storageError != storageErr { self.storageError = storageErr }
             if done, let lastUp, self.lastUpload != lastUp { self.lastUpload = lastUp }
         }
+    }
+
+    private static func dayKey(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: d)
+    }
+
+    private static func todayBoundsMs(now: Date = Date()) -> (String, Int, Int) {
+        let cal = Calendar.current
+        let start = cal.startOfDay(for: now)
+        let end = cal.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86400)
+        return (dayKey(now), Int(start.timeIntervalSince1970 * 1000), Int(end.timeIntervalSince1970 * 1000))
+    }
+
+    private func rolloverTodayRecordedIfNeededLocked() -> (Int, Int) {
+        let (key, dayStart, dayEnd) = Self.todayBoundsMs()
+        if todayRecordedDay != key {
+            todayRecordedDay = key
+            todayRecordedMsInternal = 0
+            let d = UserDefaults.standard
+            d.set(key, forKey: Self.todayRecordedDateKey)
+            d.set(0, forKey: Self.todayRecordedMsKey)
+        }
+        return (dayStart, dayEnd)
+    }
+
+    private func currentTodayRecordedLocked() -> Int64 {
+        _ = rolloverTodayRecordedIfNeededLocked()
+        return todayRecordedMsInternal
+    }
+
+    private func seedTodayRecordedLocked(from list: [ChunkItem]) {
+        let (dayStart, dayEnd) = rolloverTodayRecordedIfNeededLocked()
+        var diskToday: Int64 = 0
+        for it in list {
+            let x0 = max(dayStart, it.startMs)
+            let x1 = min(dayEnd, it.endMs)
+            if x1 > x0 { diskToday += Int64(x1 - x0) }
+        }
+        if diskToday > todayRecordedMsInternal {
+            todayRecordedMsInternal = diskToday
+            let d = UserDefaults.standard
+            d.set(todayRecordedDay, forKey: Self.todayRecordedDateKey)
+            d.set(Int(min(todayRecordedMsInternal, Int64(Int.max))), forKey: Self.todayRecordedMsKey)
+        }
+    }
+
+    private func addTodayRecordedLocked(_ item: ChunkItem) {
+        let (dayStart, dayEnd) = rolloverTodayRecordedIfNeededLocked()
+        let x0 = max(dayStart, item.startMs)
+        let x1 = min(dayEnd, item.endMs)
+        guard x1 > x0 else { return }
+        todayRecordedMsInternal += Int64(x1 - x0)
+        let d = UserDefaults.standard
+        d.set(todayRecordedDay, forKey: Self.todayRecordedDateKey)
+        d.set(Int(min(todayRecordedMsInternal, Int64(Int.max))), forKey: Self.todayRecordedMsKey)
     }
 
     /// P0-04：删掉手机里最近 N 分钟还没传回家的声音（原子持久化删除区间墓碑，即便扫描失败期间删除也不会在重扫后复活）。
@@ -1198,6 +1279,21 @@ final class ChunkStore: ObservableObject {
             self.items = kept
             self.head = 0
             self.pendingDiskMs = newDiskMs
+            if !toDelete.isEmpty {
+                let (dayStart, dayEnd) = self.rolloverTodayRecordedIfNeededLocked()
+                var removedToday: Int64 = 0
+                for it in toDelete {
+                    let x0 = max(dayStart, it.startMs)
+                    let x1 = min(dayEnd, it.endMs)
+                    if x1 > x0 { removedToday += Int64(x1 - x0) }
+                }
+                if removedToday > 0 {
+                    self.todayRecordedMsInternal = max(0, self.todayRecordedMsInternal - removedToday)
+                    let d = UserDefaults.standard
+                    d.set(self.todayRecordedDay, forKey: Self.todayRecordedDateKey)
+                    d.set(Int(min(self.todayRecordedMsInternal, Int64(Int.max))), forKey: Self.todayRecordedMsKey)
+                }
+            }
 
             if self.activeItemCount() == 0 {
                 self.backlogPeakMs = 0

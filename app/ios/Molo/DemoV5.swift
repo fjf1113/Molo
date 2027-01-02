@@ -1470,6 +1470,7 @@ enum DemoV5 {
         let a = at(7, 6), e = min(nowMs(), at(22, 10))
         return [
             "date": dayKey(0), "from": a, "to": e,
+            "pending_transcribe_ms": 0,
             "coverage": ["pend": 96, "watch": 99, "phone": 100, "cal": 3],
             "lanes": ["pend": [[a, at(18, 0)], [at(18, 30), max(at(18, 40), e)]], "watch": [[a, max(a + 60_000, e)]], "phone": [[a, max(a + 60_000, e)]], "wake": a, "end": max(a + 60_000, e)],
             "cal": [
@@ -1477,9 +1478,9 @@ enum DemoV5 {
                 ["a": at(14, 0), "b": at(15, 10), "title": "试产排期跨组对齐"],
             ],
             "gaps": [["a": at(18, 0), "b": at(18, 30), "min": 30, "why": "吊坠补电（30 分钟）", "open": false]],
-            "funnel": ["recorded_ms": 48_960_000, "speech_ms": 8_280_000, "scenes": 6, "sparks": 4, "insights": 3, "noise_pct": 83],
+            "funnel": ["recorded_ms": 11_520_000, "speech_ms": 4_320_000, "scenes": 6, "sparks": 0, "insights": 0, "noise_pct": 63],
             "rescue": rescue,
-            "server": ["version": "1.4.0", "engine": "accurate", "model": "gpt-6.3-astra + gemini-4-neon", "retain_days": 30, "asr": "Qwen3-ASR"],
+            "server": ["version": "1.4.1", "engine": "accurate", "model": "", "retain_days": 30, "asr": "Qwen3-ASR"],
         ]
     }
 }

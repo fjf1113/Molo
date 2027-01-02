@@ -39,7 +39,8 @@ Configuration: environment variables, or a `.env` file next to this script (writ
   GET  /v1/suggest?date=                                          机器猜的这天在干什么；GET /v1/scenes 按场景 / 戴在哪 / 周围汇总
   POST /v1/teach                                                  用核对时确认「是我」的句子补教声音
 """
-import asyncio, base64, bisect, ctypes, datetime, difflib, hashlib, hmac, json, math, os, re, secrets, shutil, sqlite3, struct, sys, time, unicodedata
+import asyncio, base64, bisect, ctypes, datetime, difflib, hashlib, hmac, ipaddress, json, math, os, re, secrets, shutil, sqlite3, struct, sys, time, unicodedata
+from urllib.parse import urlparse
 
 import aiohttp
 import numpy as np
@@ -89,7 +90,7 @@ def tr(zh):
 PORT = int(_env("MOLO_PORT", "YUYIN_PORT", "4450"))
 ASR = _env("MOLO_ASR", "YUYIN_ASR", "http://127.0.0.1:4411")          # 更准的转写 + 认人
 VOICE = _env("MOLO_VOICE", "YUYIN_VOICE", "")                          # 可选：另一个转写服务
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 ME = "me"                                                              # asr 服务里「我」的声音叫这个名字
 VAD_MODEL = os.path.expanduser(_env("MOLO_VAD", "YUYIN_VAD", os.path.join(MODELS, "silero_vad.onnx")))
 RATE, FRAME = 16000, 160          # 吊坠：16 kHz，每帧 10 毫秒
@@ -246,6 +247,161 @@ def save_config(cfg):
     with open(tmp, "w", encoding="utf8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=1)
     os.replace(tmp, CONFIG_FILE)
+
+
+_RFC1918_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+_AUTO_LAN_NAMES = frozenset({"Home LAN", "LAN"})
+_LAN_IP_CACHE_TTL_SEC = 15.0
+_LAN_IP_CACHE = (0.0, None)
+_LAN_IP_LOCK_STATE = (None, None)
+
+
+def _is_rfc1918_ipv4(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.IPv4Address(str(ip_str).strip())
+    except ValueError:
+        return False
+    return any(ip in net for net in _RFC1918_NETS)
+
+
+def detect_lan_ip():
+    """探测本机当前有效的 RFC1918 局域网 IPv4（排除 127.x / 169.254.x / Tailscale 100.64/10 / 代理 TUN 198.18/15）。"""
+    import socket, subprocess
+    if sys.platform == "darwin":                       # 有 VPN / 代理网卡时，物理 Wi-Fi/以太网卡地址更靠谱
+        ipconfig_bin = "/usr/sbin/ipconfig" if os.path.exists("/usr/sbin/ipconfig") else shutil.which("ipconfig")
+        if ipconfig_bin:
+            for nic in ("en0", "en1"):
+                try:
+                    ip = subprocess.run([ipconfig_bin, "getifaddr", nic], capture_output=True, text=True, timeout=2).stdout.strip()
+                    if _is_rfc1918_ipv4(ip):
+                        return ip
+                except (OSError, subprocess.SubprocessError):
+                    pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as so:
+            so.connect(("10.255.255.255", 1))          # 不会真的发包，只是让系统选出走默认路由的局域网地址
+            ip = so.getsockname()[0]
+            if _is_rfc1918_ipv4(ip):
+                return ip
+    except OSError:
+        pass
+    return None
+
+
+def _get_lan_ip_lock() -> asyncio.Lock:
+    global _LAN_IP_LOCK_STATE
+    loop = asyncio.get_running_loop()
+    cur_loop, lock = _LAN_IP_LOCK_STATE
+    if cur_loop is loop and lock is not None:
+        return lock
+    lock = asyncio.Lock()
+    _LAN_IP_LOCK_STATE = (loop, lock)
+    return lock
+
+
+async def _get_cached_lan_ip():
+    global _LAN_IP_CACHE
+    now = time.monotonic()
+    ts, cached = _LAN_IP_CACHE
+    if ts > 0.0 and (now - ts) < _LAN_IP_CACHE_TTL_SEC:
+        return cached
+    async with _get_lan_ip_lock():
+        now = time.monotonic()
+        ts, cached = _LAN_IP_CACHE
+        if ts > 0.0 and (now - ts) < _LAN_IP_CACHE_TTL_SEC:
+            return cached
+        ip = await asyncio.to_thread(detect_lan_ip)
+        _LAN_IP_CACHE = (time.monotonic(), ip)
+        return ip
+
+
+def _auto_lan_disabled(cfg: dict) -> bool:
+    env_flag = _env("MOLO_AUTO_LAN_ENDPOINT", "YUYIN_AUTO_LAN_ENDPOINT", "1").strip().lower()
+    return env_flag in ("0", "false", "no", "off") or cfg.get("auto_lan_endpoint") is False
+
+
+def _is_https_only_endpoints(base: list) -> bool:
+    urls = []
+    for item in base:
+        if not isinstance(item, dict):
+            continue
+        u = str(item.get("url") or "").strip().lower()
+        if u:
+            urls.append((u, str(item.get("kind") or "").strip().lower()))
+    if not urls:
+        return False
+    return all(u.startswith("https://") and k != "lan" for u, k in urls)
+
+
+def build_resolved_endpoints(cfg: dict, live_ip, port: int = PORT) -> list:
+    """在内存态动态将当前活跃局域网 IP 置顶为 Home LAN（不改写磁盘 config.json），避免路由器换 IP 后局域网失效。"""
+    raw_eps = cfg.get("endpoints") or []
+    base = [dict(e) if isinstance(e, dict) else e for e in raw_eps]
+    if _auto_lan_disabled(cfg):
+        return base
+    # 若用户显式配置了纯 HTTPS 地址且未手动开启 auto_lan_endpoint=True，绝不自动降级插明文 HTTP
+    if cfg.get("auto_lan_endpoint") is not True and _is_https_only_endpoints(base):
+        return base
+    if not live_ip or not _is_rfc1918_ipv4(live_ip):
+        return base
+
+    live_url = f"http://{str(live_ip).strip()}:{int(port)}"
+    matched_name = None
+    rest = []
+    seen_urls = {live_url}
+
+    for item in base:
+        if not isinstance(item, dict):
+            rest.append(item)
+            continue
+        raw_url = str(item.get("url") or "").strip()
+        norm_url = raw_url.rstrip("/")
+        if not norm_url:
+            continue
+        if norm_url == live_url:
+            if matched_name is None and item.get("name"):
+                matched_name = str(item["name"])
+            continue
+        # 仅自动替换同端口且命名为 Home LAN / LAN 的过期 RFC1918 内网 IP，保留自定义命名/其他端口/mDNS/Tailscale
+        name = str(item.get("name") or "")
+        try:
+            parsed = urlparse(norm_url)
+            item_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            if norm_url not in seen_urls:
+                seen_urls.add(norm_url)
+                rest.append(item)
+            continue
+        if (
+            name in _AUTO_LAN_NAMES
+            and parsed.scheme == "http"
+            and parsed.hostname
+            and _is_rfc1918_ipv4(parsed.hostname)
+            and item_port == int(port)
+            and (parsed.path in ("", "/"))
+            and not parsed.query
+        ):
+            continue
+        if norm_url in seen_urls:
+            continue
+        seen_urls.add(norm_url)
+        rest.append(item)
+
+    live_entry = {"url": live_url, "name": matched_name or "Home LAN", "kind": "lan"}
+    return [live_entry, *rest]
+
+
+async def resolved_endpoints(cfg: dict) -> list:
+    raw_eps = cfg.get("endpoints") or []
+    base = [dict(e) if isinstance(e, dict) else e for e in raw_eps]
+    if _auto_lan_disabled(cfg) or (cfg.get("auto_lan_endpoint") is not True and _is_https_only_endpoints(base)):
+        return base
+    live_ip = await _get_cached_lan_ip()
+    return build_resolved_endpoints(cfg, live_ip, PORT)
 
 
 DEVICES = {}                                          # 每台手机自己那把钥匙的指纹 → 手机编号（钥匙本身不存）
@@ -2948,6 +3104,10 @@ async def post_phone(req: web.Request):
             if x["kind"] not in PHONE_KINDS:
                 raise ValueError("kind")
             sx = x.get("s")
+            if x["kind"] == "conn" and isinstance(sx, dict):
+                raw_out = sx.get("out")
+                clean_out = raw_out.strip()[:80] if isinstance(raw_out, str) else ""
+                sx = {**sx, "out": clean_out}
             rows.append((device, x["kind"], int(x["t"]), json.dumps(sx, ensure_ascii=False) if isinstance(sx, (dict, list)) else str(sx or "")))
         db.executemany("insert or replace into phone values(?,?,?,?)", rows)
     except (KeyError, ValueError, TypeError, OverflowError):
@@ -3078,13 +3238,20 @@ def health_scenes(a, b):
     return [x for x in out if x["b"] - x["a"] >= 5 * 60_000]
 
 
+_CONN_MAX_CARRY_MS = 4 * 3600_000
+
+
 def phone_runs(kind, a, b):
     """Wi-Fi / 连着什么：从 a 之前最后一条算起，连成一段一段 [{a, b, s}]（wifi 的 s 是名字，空 = 没连 Wi-Fi；conn 的 s 是 dict）。"""
     prev = db.execute("select t_ms, s from phone where kind=? and t_ms<? order by t_ms desc limit 1", (kind, a)).fetchone()
+    if prev and kind == "conn" and (a - prev[0]) > _CONN_MAX_CARRY_MS:
+        prev = None
     ev = ([prev] if prev else []) + db.execute("select t_ms, s from phone where kind=? and t_ms>=? and t_ms<? order by t_ms", (kind, a, b)).fetchall()
     now, out = int(time.time() * 1000), []
     for i, (t, sx) in enumerate(ev):
         end = ev[i + 1][0] if i + 1 < len(ev) else min(b, now)
+        if kind == "conn":
+            end = min(end, t + _CONN_MAX_CARRY_MS)
         lo, hi = max(a, t), min(b, end)
         if hi <= lo:
             continue
@@ -3159,7 +3326,8 @@ def extra_signals(a, b):
     if conn:
         outs, power = {}, {}
         for c in conn:
-            o, d = c["s"].get("out"), c["b"] - c["a"]
+            raw_o, d = c["s"].get("out"), c["b"] - c["a"]
+            o = raw_o.strip() if isinstance(raw_o, str) else ""
             if o and c["s"].get("type") not in ("speaker", "receiver"):
                 k = ("车载 " if c["s"].get("type") == "car" else "") + o
                 outs[k] = outs.get(k, 0) + d
@@ -3187,6 +3355,37 @@ async def delete_card_prefs(_req):
 # 缺的原因从 App 传回的吊坠诊断里找；一天给三条设备在线的线；「和平时比」一句话（自己过去 14 天，至少 7 天才比）；空白段「补一句」。
 CELL = 600_000
 VS_CACHE = {}
+
+
+def _scene_aux_from_conn(conn_runs, sa, sb):
+    """从当天 phone_runs('conn', a, b) 切出单个场景 [sa, sb) 的有效外设与充电时长（分钟）。
+    仅包含非扬声器/听筒的音频输出与充电状态；两者都不足 1 分钟时返回 None。"""
+    if not conn_runs or sb <= sa:
+        return None
+    outs, charge_ms = {}, 0
+    for c in conn_runs:
+        if not isinstance(c.get("s"), dict):
+            continue
+        x0 = max(sa, c["a"])
+        x1 = min(sb, c["b"])
+        d = x1 - x0
+        if d <= 0:
+            continue
+        s = c["s"]
+        raw_o = s.get("out")
+        o = raw_o.strip() if isinstance(raw_o, str) else ""
+        if o and s.get("type") not in ("speaker", "receiver"):
+            k = ("车载 " if s.get("type") == "car" else "") + o
+            outs[k] = outs.get(k, 0) + d
+        if s.get("power") in ("charging", "full"):
+            charge_ms += d
+    out = {}
+    audio = {k: round(v / 60000) for k, v in sorted(outs.items(), key=lambda item: -item[1]) if v >= 60_000}
+    if audio:
+        out["audio"] = audio
+    if charge_ms >= 60_000:
+        out["charging_min"] = round(charge_ms / 60000)
+    return out or None
 
 
 def cov_data(a, b):
@@ -3966,12 +4165,12 @@ async def get_day(req: web.Request):
         (select coalesce(max(created_ms),0) from day_ai where day=?3),
         (select count(*) from marks where t_ms>=?1 and t_ms<?2),
         (select count(*)||'.'||coalesce(max(t_ms),0) from active_health where end_ms>=?1 - 57600000 and t_ms<?2),
-        (select count(*)||'.'||coalesce(max(t_ms),0) from phone where t_ms>=?1 and t_ms<?2),
+        (select count(*)||'.'||coalesce(max(t_ms),0) from phone where t_ms>=?1 - 14400000 and t_ms<?2),
         (select count(*)||'.'||coalesce(sum(length(title)),0) from cal where b_ms>?1 and a_ms<?2),
         (select count(*)||'.'||coalesce(max(updated_ms),0) from cards where day=?3),
         (select count(*)||'.'||coalesce(max(updated_ms),0) from labels where b_ms>?1 and a_ms<?2),
         (select count(*)||'.'||coalesce(max(created_ms),0) from scene_v5 where day=?3),
-        (select count(*)||'.'||coalesce(max(updated_ms),0) from sparks where day=?3)""", (a, b, date)).fetchone() + (get_ingest().day_queue_rev(a, b), eff_extras_rev, db.execute("select revision from health_sync").fetchone()[0])).encode()).hexdigest()[:20]
+        (select count(*)||'.'||coalesce(max(updated_ms),0) from sparks where day=?3)""", (a, b, date)).fetchone() + ("v141", get_ingest().day_queue_rev(a, b), eff_extras_rev, db.execute("select revision from health_sync").fetchone()[0])).encode()).hexdigest()[:20]
     if not extras_degraded and req.query.get("rev") == rev:
         return web.json_response({"same": True, "rev": rev})
     rows = db.execute("select id,start_ms,end_ms,text,lang,who,spk,engine,pass,flags,conf,device,ver from utt where start_ms>=? and start_ms<? order by start_ms, id", (a, b)).fetchall()
@@ -4034,6 +4233,7 @@ async def get_day(req: web.Request):
     v5rows = {(r[0], r[1]): json.loads(r[2]) for r in db.execute("select a_ms, b_ms, body from scene_v5 where day=?", (date,)).fetchall()}
     nsp = dict(db.execute("select a_ms, count(*) from sparks where day=? and status in ('recent','rescued') group by a_ms", (date,)).fetchall())
     scenes = []
+    day_conn_runs = phone_runs("conn", a, b)
     day_scenes = scenes_of(date, [[g["start_ms"], g["end_ms"]] for g in segs], promoted_marks=promoted_marks)
     scene_cards = _public_scene_cards(day_scenes, scene_cards)
     for x in day_scenes:
@@ -4046,18 +4246,22 @@ async def get_day(req: web.Request):
         raw_v5 = v5_of(v5rows.get((x["a"], x["b"])), x, hr, hr_t, nsp.get(x["a"], 0)) if not x["private"] else None
         scard = _match_scene_card(x, scene_cards)
         eff_summ, eff_judge, eff_v5 = _enrich_scene_payload(x, scard, raw_summ, raw_judge, raw_v5)
-        scenes.append({"a": x["a"], "b": x["b"], "scene": x["scene"], "place": x["place"], "title": scene_title(x), "source": x["source"], "mode": x.get("mode"),
-                       "private": bool(x.get("private")),
-                       "mark_id": x.get("mark_id"), "mark_tag": x.get("mark_tag"), "mark_title": x.get("mark_title") or None, "mark_note": x.get("mark_note") or None,
-                       "ai": (eff_summ.get("title") if isinstance(eff_summ, dict) else None) if not x["private"] else None,
-                       # 0.13：AI 判断、总结、你点过的对 / 不对（旧 App 不认这几个字段，不影响）
-                       "judge": eff_judge,
-                       "summ": eff_summ, "fb": fbs.get((x["a"], x.get("mark_id", ""))),
-                       # 0.15：覆盖、标签、缺了的原因、这段有几张卡片、是不是你补的
-                       "cov": cv, "trust": tr, "why": guess_note(x) or why_missing(x, cv, tr, cd), "cards": 0 if x["private"] else ncards.get((x["a"], x["b"]), 0), "filled": bool(x.get("filled")),
-                       "guess": bool(x.get("guess")),
-                       # 0.18（v5 今日页）：做得好 / 可改进 / 代表性原话 / 压力分 / 这段出了几条灵感（旧 App 不认，不影响）
-                       "v5": eff_v5})
+        aux = None if x["private"] else _scene_aux_from_conn(day_conn_runs, x["a"], x["b"])
+        scene_obj = {"a": x["a"], "b": x["b"], "scene": x["scene"], "place": x["place"], "title": scene_title(x), "source": x["source"], "mode": x.get("mode"),
+                     "private": bool(x.get("private")),
+                     "mark_id": x.get("mark_id"), "mark_tag": x.get("mark_tag"), "mark_title": x.get("mark_title") or None, "mark_note": x.get("mark_note") or None,
+                     "ai": (eff_summ.get("title") if isinstance(eff_summ, dict) else None) if not x["private"] else None,
+                     # 0.13：AI 判断、总结、你点过的对 / 不对（旧 App 不认这几个字段，不影响）
+                     "judge": eff_judge,
+                     "summ": eff_summ, "fb": fbs.get((x["a"], x.get("mark_id", ""))),
+                     # 0.15：覆盖、标签、缺了的原因、这段有几张卡片、是不是你补的
+                     "cov": cv, "trust": tr, "why": guess_note(x) or why_missing(x, cv, tr, cd), "cards": 0 if x["private"] else ncards.get((x["a"], x["b"]), 0), "filled": bool(x.get("filled")),
+                     "guess": bool(x.get("guess")),
+                     # 0.18（v5 今日页）：做得好 / 可改进 / 代表性原话 / 压力分 / 这段出了几条灵感（旧 App 不认，不影响）
+                     "v5": eff_v5}
+        if aux is not None:
+            scene_obj["aux"] = aux
+        scenes.append(scene_obj)
     dayai = db.execute("select body from day_ai where day=?", (date,)).fetchone()
     if date != datetime.date.today().isoformat() and (any(x["judge"] is None and x["b"] - x["a"] >= 3 * 60_000 for x in scenes) or (not dayai and any(x["judge"] for x in scenes))):
         kick_think(req.app, date)                       # 翻看以前的一天：还没分析过的段在后台补上
@@ -4708,7 +4912,8 @@ async def health(req: web.Request):
 
 async def get_config(req: web.Request):
     cfg = app_config()
-    return web.json_response({"service": "yuyin", "version": VERSION, "endpoints": cfg.get("endpoints", []), "engine": cfg.get("engine", "accurate"),
+    eps = await resolved_endpoints(cfg)
+    return web.json_response({"service": "yuyin", "version": VERSION, "endpoints": eps, "engine": cfg.get("engine", "accurate"),
                               "retain_days": cfg.get("retain_days"), "voice": {"enrolled": await refresh_me(req.app["http"])},
                               "ai": ai_conf(), "focus": focus_prefs(), "model": LLM_MODEL, "card_prefs": dict(db.execute("select type, ignores from card_prefs").fetchall())},
                              dumps=lambda o: json.dumps(o, ensure_ascii=False))
@@ -4775,8 +4980,9 @@ async def post_pair(req: web.Request):
         return web.json_response({"error": "device_binding_conflict"}, status=409)
     load_devices()
     log(f"配对了一台手机：{name}（编号 {cur.lastrowid}, client_device={cdev or 'unbound'}）", ip)
+    eps = await resolved_endpoints(app_config())
     return web.json_response(
-        {"token": token, "device_id": cur.lastrowid, "bound_client_device": cdev, "endpoints": app_config().get("endpoints", [])},
+        {"token": token, "device_id": cur.lastrowid, "bound_client_device": cdev, "endpoints": eps},
         dumps=lambda x: json.dumps(x, ensure_ascii=False),
     )
 
@@ -6120,9 +6326,18 @@ async def get_observability(req: web.Request):
     nins = db.execute("select count(*) from insights where gen=? and done=0 and title is not null", (gen,)).fetchone()[0] if gen else 0
     pool = [spark_out(r, now, ttl) for r in db.execute(f"select {SPARK_COLS} from sparks where status='filtered' and created_ms>? order by created_ms desc limit 50",
                                                          (now - 48 * 3600_000,)).fetchall()]
+    pending_transcribe_ms = None
+    try:
+        summary = get_ingest().status_summary() or {}
+        raw_pt = summary.get("pending_ms")
+        if isinstance(raw_pt, int) and raw_pt >= 0:
+            pending_transcribe_ms = raw_pt
+    except (sqlite3.Error, RuntimeError, ValueError, TypeError) as exc:
+        log("读取待转写队列失败：", type(exc).__name__)
     cov = lambda v: round(min(1, v) * 100)
     return web.json_response({
         "date": date, "from": x0, "to": x1,
+        "pending_transcribe_ms": pending_transcribe_ms,
         "coverage": {"pend": cov(pend), "watch": cov(frac(cd["watch"])), "phone": cov(frac(cd["phone"])), "cal": len(cal)},
         "lanes": lanes_of(cd, wake), "cal": [{"a": e["a"], "b": e["b"], "title": e.get("title")} for e in cal] if cal and isinstance(cal[0], dict) else [],
         "gaps": day_gaps(date, cd),
@@ -6184,21 +6399,7 @@ async def on_stop(app):
 
 
 def lan_ip():
-    import socket, subprocess
-    if sys.platform == "darwin":                       # 有 VPN / 代理网卡时，Wi-Fi 的地址更靠谱
-        for nic in ("en0", "en1"):
-            try:
-                ip = subprocess.run(["ipconfig", "getifaddr", nic], capture_output=True, text=True, timeout=2).stdout.strip()
-                if ip:
-                    return ip
-            except (OSError, subprocess.SubprocessError):
-                pass
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as so:
-            so.connect(("10.255.255.255", 1))          # 不会真的发包，只是让系统选出走局域网的那个地址
-            return so.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
+    return detect_lan_ip() or "127.0.0.1"
 
 
 def cli(argv):
@@ -6212,7 +6413,14 @@ def cli(argv):
         set_password(pw)
         print("Saved (only a salted hash is stored). / 已保存（只存加盐哈希）。")
     elif cmd == "pair":
-        url = (argv[1] if len(argv) > 1 else _env("MOLO_PUBLIC_URL", "YUYIN_PUBLIC_URL") or f"http://{lan_ip()}:{PORT}").rstrip("/")
+        explicit_url = argv[1] if len(argv) > 1 else _env("MOLO_PUBLIC_URL", "YUYIN_PUBLIC_URL")
+        if explicit_url:
+            url = explicit_url.rstrip("/")
+        else:
+            detected_ip = detect_lan_ip()
+            if not detected_ip:
+                sys.exit("No RFC1918 LAN IP detected; pass an explicit pairing URL, e.g.: molo_server.py pair http://192.168.1.23:4450")
+            url = f"http://{detected_ip}:{PORT}"
         cfg = app_config()
         eps = cfg.get("endpoints") or []
         if url not in [e.get("url") if isinstance(e, dict) else e for e in eps]:

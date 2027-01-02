@@ -336,13 +336,11 @@ enum WatchScene {
 
 // MARK: 设置 → 硬件
 
-/// 传输这一层的总览：硬件 → 手机 → 家里的电脑，每一段现在什么情况；下面选首页显示哪个硬件。
+/// 传输这一层的总览：硬件 → 手机 → 家里的电脑，每一段现在什么情况。
 struct HardwareView: View {
     @EnvironmentObject var pendant: Pendant
     @EnvironmentObject var store: ChunkStore
     @EnvironmentObject var link: ServerLink
-    @ObservedObject private var watch = WatchLink.shared
-    @AppStorage("hardware") private var shown = Hardware.pendant.rawValue
 
     private var pendantText: (String, Color) {
         switch pendant.link {
@@ -364,28 +362,23 @@ struct HardwareView: View {
             } header: { Text("声音怎么走") } footer: { Text("硬件收声音，手机存着并传回家，家里的电脑转成文字。哪一段断了，前一段先替它存着。") }
 
             Section {
-                ForEach(Hardware.allCases) { h in
-                    Button { shown = h.rawValue } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: h.icon).font(.system(size: 20)).frame(width: 34).foregroundStyle(Color.tint)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(h.name).foregroundStyle(Color.primary)
-                                    Text(h.records ? "在录" : "开发中").font(.system(size: 11)).foregroundStyle(h.records ? Color.green : Color.orange)
-                                        .padding(.horizontal, 6).padding(.vertical, 1)
-                                        .background((h.records ? Color.green : Color.orange).opacity(0.15), in: RoundedRectangle(cornerRadius: 5))
-                                }
-                                Text(h == .pendant ? pendantText.0 : watch.text + String(localized: "。录音适配还没做")).font(.footnote).foregroundStyle(Color.secondary)
-                            }
-                            Spacer()
-                            if shown == h.rawValue { Image(systemName: "checkmark").fontWeight(.semibold) }
+                HStack(spacing: 12) {
+                    Image(systemName: Hardware.pendant.icon).font(.system(size: 20)).frame(width: 34).foregroundStyle(Color.tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(Hardware.pendant.name).foregroundStyle(Color.primary)
+                            Text("主力录音").font(.system(size: 11)).foregroundStyle(Color.green)
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(Color.green.opacity(0.15), in: RoundedRectangle(cornerRadius: 5))
                         }
+                        Text(pendantText.0).font(.footnote).foregroundStyle(Color.secondary)
                     }
+                    Spacer()
+                    Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(Color.tint)
                 }
-            } header: { Text("硬件") } footer: { Text("打勾的那个显示在首页。现在只有吊坠能录音；选了 Apple Watch，吊坠照常录、照常传。") }
+            } header: { Text("当前录音硬件") } footer: { Text("Molo 吊坠通过低功耗蓝牙持续录音；Apple Watch 的心率、睡眠与运动数据请前往「设置 → 健康数据」同步。") }
         }
         .navigationTitle("硬件").navigationBarTitleDisplayMode(.inline)
-        .onAppear { watch.start() }
     }
 
     private func hop(_ n: String, _ title: LocalizedStringKey, _ sub: LocalizedStringKey, _ value: String, _ color: Color) -> some View {

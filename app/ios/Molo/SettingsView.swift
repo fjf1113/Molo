@@ -11,7 +11,6 @@ struct SettingsView: View {
     @EnvironmentObject var link: ServerLink
     @EnvironmentObject var context: ContextCollector
     @EnvironmentObject var pendant: Pendant
-    @ObservedObject private var watch = WatchLink.shared
     @ObservedObject private var remPrefs = MoloReminderPrefsStore.shared
     @AppStorage("finish") private var finish = "white"
     @AppStorage("pendantMode") private var pendantMode = "lanyard"
@@ -24,11 +23,11 @@ struct SettingsView: View {
         let s = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
         return s.isEmpty ? "Molo" : s
     }
-    @AppStorage("push_card") private var pushCard = true
     @AppStorage("push_dev") private var pushDev = true
+    @AppStorage("push_quiet") private var pushQuiet = true
     @StateObject private var obs = ObsModel()
     @State private var showObs = Config.argText("-open") == "obs"
-    /// 截图、调试用：启动参数 -open src | push | ai | voice | asr | home | keep | about | hw | lang | obs 直接进那一页。
+    /// 截图、调试用：启动参数 -open src | push | display | voice | asr | home | keep | about | hw | lang | obs 直接进那一页。
     @State private var path: [String] = {
         let a = ProcessInfo.processInfo.arguments
         guard let i = a.firstIndex(of: "-open"), i + 1 < a.count, a[i + 1] != "obs" else { return [] }
@@ -41,7 +40,17 @@ struct SettingsView: View {
     private var voiceText: String {
         switch link.voiceEnrolled { case true?: return String(localized: "已认识"); case false?: return String(localized: "还没教"); default: return "" }
     }
-    private var sourcesOn: Int { SourcesView.items.filter { $0.key == "audio" || !ContextCollector.off($0.key) }.count }
+    private var sourcesOn: Int {
+        SourcesView.visibleItems(nativeHealth: context.nativeHealthSupported)
+            .filter { $0.key == "audio" || !ContextCollector.off($0.key) }.count
+    }
+    private var appearanceLabel: String {
+        appAppearance == "dark" ? String(localized: "深色") : appAppearance == "light" ? String(localized: "浅色") : String(localized: "跟随系统")
+    }
+    private var pushSummaryLabel: String {
+        if !pushDev { return String(localized: "已关闭") }
+        return pushQuiet ? String(localized: "设备异常与静音") : String(localized: "已开启")
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -50,10 +59,10 @@ struct SettingsView: View {
                     ObservabilityCard(m: obs) { showObs = true }
                         .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
                 }
-                Section("专注与 AI") {
-                    NavigationLink(value: "ai") { SettingRow(icon: "sparkles", color: V5.accent, title: "AI 与专注规则", value: String(localized: "≤3 条 · 48h")) }
+                Section("专注与显示") {
                     NavigationLink(value: "reminders") { SettingRow(icon: "checklist.checked", color: .orange, title: "提醒事项时间", value: remPrefs.summaryLabel) }
-                    NavigationLink(value: "push") { SettingRow(icon: "bell.fill", color: .red, title: "通知", value: pushCard || pushDev ? String(localized: "要紧的才推") : String(localized: "关了")) }
+                    NavigationLink(value: "push") { SettingRow(icon: "bell.fill", color: .red, title: "通知", value: pushSummaryLabel) }
+                    NavigationLink(value: "display") { SettingRow(icon: "circle.lefthalf.filled", color: .indigo, title: "显示与外观", value: appearanceLabel) }
                 }.listRowBackground(V5.card)
                 Section("采集与识别") {
                     NavigationLink(value: "healthSync") { SettingRow(icon: "heart.fill", color: .red, title: "健康数据", value: "同步方式与状态") }
@@ -63,7 +72,7 @@ struct SettingsView: View {
                     NavigationLink(value: "asr") { SettingRow(icon: "waveform", color: .purple, title: "转录引擎", value: link.engine == "fast" ? String(localized: "SenseVoice · 快") : String(localized: "Qwen3 · 更准")) }
                 }.listRowBackground(V5.card)
                 Section {
-                    NavigationLink(value: "hw") { SettingRow(icon: "dot.radiowaves.left.and.right", color: V5.accent, title: "硬件", value: watch.state == .paired ? String(localized: "吊坠 · 手表") : String(localized: "吊坠")) }
+                    NavigationLink(value: "hw") { SettingRow(icon: "dot.radiowaves.left.and.right", color: V5.accent, title: "硬件", value: String(localized: "Molo 吊坠")) }
                     Button {
                         renameDraft = pendantName.trimmingCharacters(in: .whitespacesAndNewlines)
                         showRenameAlert = true
@@ -95,15 +104,6 @@ struct SettingsView: View {
                             }
                         }
                     }.padding(.vertical, 4)
-                    VStack(alignment: .leading, spacing: 10) {
-                        SettingRow(icon: "circle.lefthalf.filled", color: .indigo, title: "界面外观", value: appAppearance == "dark" ? String(localized: "深色") : appAppearance == "light" ? String(localized: "浅色") : String(localized: "跟随系统"))
-                        Picker("界面外观", selection: $appAppearance) {
-                            Text("跟随系统").tag("system")
-                            Text("浅色").tag("light")
-                            Text("深色").tag("dark")
-                        }
-                        .pickerStyle(.segmented)
-                    }.padding(.vertical, 4)
                     NavigationLink(value: "lang") { SettingRow(icon: "globe", color: V5.blue, title: "语言", value: AppLanguage.name(AppLanguage.choice)) }
                     NavigationLink(value: "about") { SettingRow(icon: "info", color: .gray, title: "关于与演示", value: AboutView.version) }
                 } header: { Text("硬件、传输与外观") } footer: { VStack(spacing: 8) { PendingFooter(); Text("所有数据只传给你家里的电脑。").frame(maxWidth: .infinity) } }
@@ -129,7 +129,7 @@ struct SettingsView: View {
                     switch p {
                     case "src": SourcesView()
                     case "push": PushView()
-                    case "ai": FocusRulesView()
+                    case "display": DisplaySettingsView()
                     case "healthSync": HealthSyncView()
                     case "reminders": ReminderPrefsView()
                     case "voice": VoiceView()
@@ -148,40 +148,80 @@ struct SettingsView: View {
                 await link.refreshConfig()
                 await remPrefs.refresh()
             }
+            .onChange(of: app.daySession) { _, _ in
+                obs.resetForSession()
+                Task { await obs.load() }
+            }
             .task { while !Task.isCancelled { if app.tab == 3 { await obs.load() }; try? await Task.sleep(nanoseconds: 60_000_000_000) } }
         }
     }
 }
 
-// MARK: 数据来源：14 样，按「吊坠 / 手机 / 手表」分组，每样一个开关（12-01 用户定的「下一批全接」）
+// MARK: 显示与外观（合并原「界面外观」与原「AI 与专注规则」中的两个有效显示偏好）
+
+struct DisplaySettingsView: View {
+    @AppStorage("appAppearance") private var appAppearance = "system"
+    @AppStorage("todayFocusOnly") private var focusOnly = true
+    @AppStorage("xrayMode") private var xray = false
+
+    var body: some View {
+        List {
+            Section {
+                Picker("界面外观", selection: $appAppearance) {
+                    Text("跟随系统").tag("system")
+                    Text("浅色").tag("light")
+                    Text("深色").tag("dark")
+                }
+                .pickerStyle(.segmented)
+                .padding(.vertical, 4)
+            } header: { Text("界面外观") }
+
+            Section {
+                Toggle("今日页默认只看重点", isOn: $focusOnly)
+                Toggle("默认开启 X-Ray 透视", isOn: $xray)
+            } header: { Text("今日页默认显示") } footer: {
+                Text("只看重点：路上和短暂片段自动折叠。X-Ray 透视：卡片显示采集覆盖、外设音频与充电信息；你仍可在「今日」右上角随时临时切换。")
+            }
+        }
+        .navigationTitle("显示与外观").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: 数据来源（v1.4.1 精简：移除 Wi-Fi 名字；自签无原生 HealthKit 时隐藏 Watch 8 项并引导至「健康数据」）
 
 struct SourcesView: View {
-    struct Item { let group: String, key: String, icon: String, color: Color, title: String, sub: String; var new = false }
+    struct Item { let group: String, key: String, icon: String, color: Color, title: String, sub: String }
     static let items: [Item] = [
         Item(group: "Molo 吊坠", key: "audio", icon: "mic.fill", color: .tint, title: String(localized: "声音"), sub: String(localized: "一直在录，转成文字、认出是谁说的")),
         Item(group: "手机", key: "loc", icon: "location.fill", color: .green, title: String(localized: "位置和路线"), sub: String(localized: "走过的路、在哪停留；停下时省电")),
         Item(group: "手机", key: "motion", icon: "figure.walk", color: .green, title: String(localized: "移动方式"), sub: String(localized: "静止、走路、驾乘、骑车")),
-        Item(group: "手机", key: "wifi", icon: "wifi", color: .green, title: String(localized: "Wi-Fi 名字"), sub: String(localized: "分清家、公司、咖啡店，室内比定位准"), new: true),
-        Item(group: "手机", key: "conn", icon: "headphones", color: .green, title: String(localized: "连着什么"), sub: String(localized: "耳机、车载蓝牙、在不在充电"), new: true),
-        Item(group: "手机", key: "cal", icon: "calendar", color: .green, title: String(localized: "日历"), sub: String(localized: "标题、时间、参会人，对得上就直接用"), new: true),
+        Item(group: "手机", key: "conn", icon: "headphones", color: .green, title: String(localized: "音频输出与充电状态"), sub: String(localized: "蓝牙耳机、车载蓝牙与充电状态（开 X-Ray 时展示）")),
+        Item(group: "手机", key: "cal", icon: "calendar", color: .green, title: String(localized: "日历"), sub: String(localized: "标题、时间、参会人，对得上就直接用")),
         Item(group: "Apple Watch", key: "hr", icon: "heart.fill", color: .red, title: String(localized: "心率"), sub: String(localized: "压力和身体状态")),
         Item(group: "Apple Watch", key: "hrv", icon: "waveform.path.ecg", color: .red, title: String(localized: "心率变异性"), sub: String(localized: "压力和恢复")),
-        Item(group: "Apple Watch", key: "sleep", icon: "bed.double.fill", color: .indigo, title: String(localized: "睡眠"), sub: String(localized: "入睡、起床、各阶段（要戴着睡）"), new: true),
-        Item(group: "Apple Watch", key: "work", icon: "figure.run", color: .orange, title: String(localized: "锻炼"), sub: String(localized: "攀岩、跑步、打球自动成一段"), new: true),
-        Item(group: "Apple Watch", key: "noise", icon: "ear.fill", color: Color(red: 0.96, green: 0.62, blue: 0.04), title: String(localized: "环境噪音"), sub: String(localized: "吵不吵，解释哪段转写不准"), new: true),
-        Item(group: "Apple Watch", key: "temp", icon: "thermometer.medium", color: .pink, title: String(localized: "手腕温度"), sub: String(localized: "睡觉时测，看身体变化"), new: true),
-        Item(group: "Apple Watch", key: "sun", icon: "sun.max.fill", color: .yellow, title: String(localized: "日照时间"), sub: String(localized: "在户外待了多久"), new: true),
-        Item(group: "Apple Watch", key: "spo2", icon: "drop.fill", color: .cyan, title: String(localized: "血氧"), sub: String(localized: "睡觉时的血氧"), new: true),
+        Item(group: "Apple Watch", key: "sleep", icon: "bed.double.fill", color: .indigo, title: String(localized: "睡眠"), sub: String(localized: "入睡、起床、各阶段（要戴着睡）")),
+        Item(group: "Apple Watch", key: "work", icon: "figure.run", color: .orange, title: String(localized: "锻炼"), sub: String(localized: "攀岩、跑步、打球自动成一段")),
+        Item(group: "Apple Watch", key: "noise", icon: "ear.fill", color: Color(red: 0.96, green: 0.62, blue: 0.04), title: String(localized: "环境噪音"), sub: String(localized: "吵不吵，解释哪段转写不准")),
+        Item(group: "Apple Watch", key: "temp", icon: "thermometer.medium", color: .pink, title: String(localized: "手腕温度"), sub: String(localized: "睡觉时测，看身体变化")),
+        Item(group: "Apple Watch", key: "sun", icon: "sun.max.fill", color: .yellow, title: String(localized: "日照时间"), sub: String(localized: "在户外待了多久")),
+        Item(group: "Apple Watch", key: "spo2", icon: "drop.fill", color: .cyan, title: String(localized: "血氧"), sub: String(localized: "睡觉时的血氧")),
     ]
+    static func visibleItems(nativeHealth: Bool) -> [Item] {
+        nativeHealth ? items : items.filter { $0.group != "Apple Watch" }
+    }
     @EnvironmentObject var context: ContextCollector
     @AppStorage("trackSaver") private var trackSaver = true
     @State private var tick = 0                       // 开关存在 UserDefaults 里：改了让界面重画
     @State private var calDenied = EKEventStore.authorizationStatus(for: .event) == .denied
 
+    private var groups: [String] {
+        context.nativeHealthSupported ? ["Molo 吊坠", "手机", "Apple Watch"] : ["Molo 吊坠", "手机"]
+    }
+
     var body: some View {
         List {
-            Section {} footer: { Text("打开的会记下来，传回你家里的电脑，用来切场景、算压力、写总结。标「新」的是这一版加的。").font(.system(size: 14)) }
-            ForEach(["Molo 吊坠", "手机", "Apple Watch"], id: \.self) { g in
+            Section {} footer: { Text("打开的会记下来，传回你家里的电脑，用来切场景、画路线、补全上下文。").font(.system(size: 14)) }
+            ForEach(groups, id: \.self) { g in
                 Section(Self.groupName(g)) {
                     ForEach(Self.items.filter { $0.group == g }, id: \.key) { x in
                         row(x)
@@ -191,7 +231,11 @@ struct SourcesView: View {
                     }
                 }
             }
-            Section {} footer: { Text("这里的 Apple Watch 开关仅用于支持原生健康权限的版本。JSON 和快捷指令由「设置 → 健康数据」控制。日历连标题一起传。") }
+            Section {} footer: {
+                Text(context.nativeHealthSupported
+                     ? "这里的 Apple Watch 开关用于原生健康直读；iCloud JSON 与快捷指令同步由「设置 → 健康数据」控制。日历连标题一起传。"
+                     : "Apple Watch 的心率、睡眠与体能训练数据通过「设置 → 健康数据」（iCloud JSON / 快捷指令）同步。日历连标题一起传。")
+            }
         }
         .id(tick)
         .navigationTitle("数据来源").navigationBarTitleDisplayMode(.inline)
@@ -211,7 +255,6 @@ struct SourcesView: View {
         case "audio": return String(localized: "在设备页暂停")
         case "loc": return context.locationDenied ? String(localized: "权限被关了") : context.place
         case "motion": return context.motionNow.map { displayName(moveName($0) ?? "静止") }
-        case "wifi": return context.wifiBlocked ? String(localized: "连着 Wi-Fi，但还读不到名字（要等下一版开权限）") : context.wifiNow ?? String(localized: "现在没连 Wi-Fi")
         case "conn": return context.connNow
         case "cal": return calDenied ? String(localized: "权限被关了，去 iPhone 设置打开") : context.calToday.map { String(localized: "今天 \($0) 件") }
         case "hr": return context.heart.map { String(localized: "\($0) 次/分") }
@@ -233,10 +276,7 @@ struct SourcesView: View {
         HStack(spacing: 12) {
             Image(systemName: x.icon).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white).frame(width: 30, height: 30).background(x.color, in: RoundedRectangle(cornerRadius: 7))
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(x.title)
-                    if x.new { Text("新").font(.system(size: 10.5, weight: .bold)).foregroundStyle(Color.tint).padding(.horizontal, 5).padding(.vertical, 1).background(Color.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 4)) }
-                }
+                Text(x.title)
                 Text(x.sub).font(.footnote).foregroundStyle(Color.secondary)
                 if on, let st = status(x.key) { Text(st).font(.system(size: 12, weight: .medium)).foregroundStyle(warn(x.key) ? Color.orange : Color.tint) }
             }
@@ -250,7 +290,6 @@ struct SourcesView: View {
     private func warn(_ k: String) -> Bool {
         switch k {
         case "loc": return context.locationDenied
-        case "wifi": return context.wifiBlocked
         case "cal": return calDenied
         default: return false
         }
@@ -262,23 +301,18 @@ struct SourcesView: View {
         switch k {
         case "loc": if on { context.askLocation() } else { context.refreshLocation() }
         case "motion": if on { context.pullMotion() }
-        case "wifi": if on { context.pullWifi() }
-        case "conn": if on { context.pullConn() }
+        case "conn": if on { context.pullConn() } else { context.clearConn() }
         case "cal": if on { Task { await context.askCalendar(); calDenied = EKEventStore.authorizationStatus(for: .event) == .denied; tick += 1 } } else { context.calToday = nil }
         default: if on { context.askHealth() }
         }
     }
 }
 
-// MARK: 通知（用户 12-01 定的：要紧的总结卡片 + 设备红色问题都推；夜里 23–7 静音；每天最多 3 条）
+// MARK: 通知（v1.4.1 精简：仅留真实生效的手机本地设备/同步告警与夜间静音；复盘完成由 Mac 端 Bark 推送）
 
 struct PushView: View {
-    @AppStorage("push_card") private var card = true
     @AppStorage("push_dev") private var dev = true
     @AppStorage("push_quiet") private var quiet = true
-    @AppStorage("push_cap") private var cap = true
-    @AppStorage("push_practice") private var practice = true
-    @AppStorage("push_watch") private var watchNight = true
     @State private var denied = false
     @State private var sent: String?
 
@@ -292,18 +326,14 @@ struct PushView: View {
                 }
             }
             Section {
-                Toggle(isOn: $card) { TwoLine(title: "要紧的总结卡片", sub: "今天之内要做的事、现在压力很高") }
-                Toggle(isOn: $dev) { TwoLine(title: "设备的红色问题", sub: "吊坠没连上、声音传不回家") }
-                Toggle(isOn: $practice) { TwoLine(title: "上车时提醒在练的事", sub: "开始坐车或连上 CarPlay 时推一句，3 小时最多一次") }
-                Toggle(isOn: $watchNight) { TwoLine(title: "睡前提醒戴手表", sub: "22 点后手表没心率时提醒一次") }
-            } header: { Text("推什么") } footer: { Text("只推要紧的，其余进 App 里的总结和设备页。") }
-            Section {
-                Toggle(isOn: $quiet) { TwoLine(title: "夜里静音", sub: "23:00 – 7:30 不推，早上一起看") }
-                Toggle(isOn: $cap) { TwoLine(title: "每天最多 3 条", sub: "超过的放进总结里") }
+                Toggle(isOn: $dev) { TwoLine(title: "设备异常与同步通知", sub: "吊坠断连、停流、低电量、写盘异常与录音同步完成") }
+                Toggle(isOn: $quiet) { TwoLine(title: "夜间静音", sub: "23:00 – 7:30 不推（仅控制手机本地通知）") }
+            } header: { Text("手机本地通知") } footer: {
+                Text("自签版本通过手机本地通知提醒吊坠异常与同步状态；晚间复盘完成通知由家里 Mac 通过 Bark 推送。")
             }
             Section {
                 Button("发一条试试") { Notifier.shared.test(); sent = String(localized: "发了。锁屏或回到桌面才看得到横幅。") }
-            } footer: { Text(sent ?? String(localized: "试的这条不算进每天 3 条，夜里也照发。")) }
+            } footer: { Text(sent ?? String(localized: "测试通知不受夜间静音限制。")) }
         }
         .navigationTitle("通知").navigationBarTitleDisplayMode(.inline)
         .task { denied = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .denied }

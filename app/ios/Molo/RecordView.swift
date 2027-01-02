@@ -17,8 +17,10 @@ struct RecordView: View {
     @State private var markToast: String? = nil
     @ObservedObject private var markQ = MoloMarkQueue.shared
     struct GapItem: Identifiable { let a: Int, b: Int; var id: Int { a } }
+    @AppStorage("todayFocusOnly") private var defaultFocusOnly = true
+    @AppStorage("xrayMode") private var defaultXray = false
     @State private var lens: Lens = UserDefaults.standard.object(forKey: "todayFocusOnly") as? Bool == false ? .all : .focus
-    @AppStorage("xrayMode") private var xray = false
+    @State private var xray: Bool = UserDefaults.standard.bool(forKey: "xrayMode")
 
     var isToday: Bool { Calendar.current.isDateInToday(app.date) }
     var day: DayData? { app.day.flatMap { $0.date == app.dateKey ? $0 : nil } }
@@ -126,6 +128,8 @@ struct RecordView: View {
             openPending()
         }
         .onChange(of: xray) { _, on in UIImpactFeedbackGenerator(style: .light).impactOccurred(); _ = on }
+        .onChange(of: defaultFocusOnly) { _, on in lens = on ? .focus : .all }
+        .onChange(of: defaultXray) { _, on in xray = on }
         .onChange(of: markQ.syncNonce) { _, _ in Task { await loadDayMarks(); await app.refresh() } }
         .onChange(of: app.daySession) { _, _ in path = []; editingMark = nil; gap = nil }
     }

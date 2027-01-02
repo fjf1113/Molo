@@ -27,7 +27,9 @@ struct SceneData: Decodable {
     var mark_tag: String? = nil
     var mark_title: String? = nil
     var mark_note: String? = nil
+    var aux: SceneAux? = nil        // Molo v1.4.1：可选外设音频输出与充电摘要（X-Ray 透视展示）
 }
+struct SceneAux: Decodable, Equatable { var audio: [String: Int]? = nil; var charging_min: Int? = nil }
 struct Cov: Decodable, Equatable { var audio: Double; var hr: Double; var phone: Double }
 struct Judge: Decodable, Equatable { var doing: String; var short: String? = nil; var sure: String? = nil; var why: [String]? = nil; var body: String? = nil; var tip: String? = nil }
 struct SummBody: Decodable, Equatable { var title: String; var gist: String; var points: [String]? = nil; var todos: [String]? = nil }
@@ -56,12 +58,14 @@ struct DayScene: Identifiable, Equatable {
     var markTag: String? = nil
     var markTitle: String? = nil
     var markNote: String? = nil
+    var aux: SceneAux? = nil
     var id: Int { a }
     static func == (l: DayScene, r: DayScene) -> Bool {
         l.a == r.a && l.b == r.b && l.name == r.name && l.place == r.place && l.ai == r.ai
             && l.judge == r.judge && l.summ == r.summ && l.fb == r.fb
             && l.trust == r.trust && l.cards == r.cards && l.filled == r.filled && l.v5 == r.v5
             && l.markId == r.markId && l.markTag == r.markTag && l.markTitle == r.markTitle && l.markNote == r.markNote
+            && l.aux == r.aux
             && l.segments.map(\.count) == r.segments.map(\.count)
     }
     var inferred: Bool { trust == "nopend" && fb?.fix == nil && !filled }    // 没录音，判断只是推测
@@ -142,7 +146,7 @@ extension DayData {
                 if name == "路上", let m = moveName(x.mode) { name = "路上 · " + m }
                 return DayScene(a: x.a, b: x.b, name: name, place: x.place == name ? nil : x.place, ai: x.ai, guess: x.source != "label" && x.source != "mark", segments: [],
                                 judge: x.judge, summ: x.summ, fb: x.fb, trust: x.trust ?? "full", why: x.why, cards: x.cards ?? 0, filled: x.filled ?? false, cov: x.cov, sleepGuess: x.guess ?? false, v5: x.v5,
-                                markId: x.mark_id, markTag: x.mark_tag, markTitle: x.mark_title, markNote: x.mark_note)
+                                markId: x.mark_id, markTag: x.mark_tag, markTitle: x.mark_title, markNote: x.mark_note, aux: x.aux)
             }
         } else {
             // 家里没给场景：按地点变了、或者隔了 20 分钟以上来分

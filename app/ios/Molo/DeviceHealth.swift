@@ -233,11 +233,6 @@ final class Watchdog: ObservableObject {
         for id in ["upload", "storage"] where !out.contains(where: { $0.id == id }) {
             Notifier.shared.clear("dev-\(id)")
         }
-        Task { await Cards.watch() }
-        if (22..<23).contains(h), context.healthAsked, !UserDefaults.standard.bool(forKey: "hrOff"), UserDefaults.standard.object(forKey: "push_watch") as? Bool ?? true,
-           context.heartAt.map({ Date().timeIntervalSince($0) > 45 * 60 }) ?? true {
-            Notifier.shared.send(id: "watch-night", title: String(localized: "睡觉戴上手表"), body: String(localized: "明早能看到几点睡着、睡了多久。不戴也会按手机推算，只是粗一点。"), once: "watch-night-\(todayKey)")
-        }
     }
 }
 
@@ -294,7 +289,7 @@ final class Notifier {
     func test() {
         ask()
         let c = UNMutableNotificationContent()
-        c.title = String(localized: "Molo 的通知是通的"); c.body = String(localized: "要紧的卡片和吊坠的红色问题会这样推给你。"); c.sound = .default
+        c.title = String(localized: "Molo 的通知是通的"); c.body = String(localized: "吊坠异常断连、低电量或录音同步完成时会这样推给你。"); c.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "test", content: c, trigger: UNTimeIntervalNotificationTrigger(timeInterval: 3, repeats: false)))
     }
 

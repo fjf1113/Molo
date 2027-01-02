@@ -36,6 +36,36 @@ final class MoloReviewsVM: ObservableObject {
     private var lastPrefetchAt: Date?
     private var lastPrefetchKey: String = ""
     private var prefetchTask: Task<Void, Never>?
+    private var toastID = UUID()
+    private var toastExpiresAt: Date?
+    private var toastTask: Task<Void, Never>?
+
+    func showToast(_ message: String, duration: TimeInterval = 3.5) {
+        let id = UUID()
+        toastID = id
+        toastExpiresAt = Date().addingTimeInterval(duration)
+        toast = message
+        toastTask?.cancel()
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.toastID == id else { return }
+            self.clearToast()
+        }
+    }
+
+    func clearToast() {
+        toastTask?.cancel()
+        toastTask = nil
+        toastID = UUID()
+        toastExpiresAt = nil
+        toast = nil
+    }
+
+    func clearExpiredToast() {
+        if let exp = toastExpiresAt, Date() >= exp {
+            clearToast()
+        }
+    }
 
     private func idemKey(_ prefix: String, _ id: String, _ action: String, _ ver: Int) -> (String, String) {
         let k = "\(prefix):\(id):\(action):\(ver)"
@@ -60,7 +90,7 @@ final class MoloReviewsVM: ObservableObject {
         jobs = []
         duplicate = nil
         reminderErrors = [:]
-        toast = nil
+        clearToast()
         errorMsg = nil
         let revResp = MoloAPI.cached("/v1/molo/reviews?limit=30", as: MoloReviewsListResp.self)
         reviews = revResp?.reviews ?? []
@@ -270,46 +300,46 @@ final class MoloReviewsVM: ObservableObject {
 
     func rerun(date: String, stage: String) async {
         guard DemoV5.on || ServerLink.shared.active != nil else {
-            toast = "当前处于离线模式，回家连 Wi-Fi（或按需开启 Tailscale）后再补跑"
+            showToast("当前处于离线模式，回家连 Wi-Fi（或按需开启 Tailscale）后再补跑")
             return
         }
         if DemoV5.on {
-            toast = "演示模式：已模拟刷新 \(date) 复盘（真机连 M1 时将触发真实双模型补跑）"
+            showToast("演示模式：已模拟刷新 \(date) 复盘（真机连 M1 时将触发真实双模型补跑）")
             await loadDetail(for: date)
             return
         }
         do {
             let r = try await MoloAPI.post("/v1/molo/reviews/rerun", json: ["date": date, "stage": stage], as: MoloSimpleResp.self)
-            toast = r.already_running == true ? "\(date) 正在后台补跑中…" : "已触发 \(date) 后台补跑，稍后自动刷新"
+            showToast(r.already_running == true ? "\(date) 正在后台补跑中…" : "已触发 \(date) 后台补跑，稍后自动刷新")
             await refreshJobs()
         } catch {
-            toast = "触发补跑失败：\(error.localizedDescription)"
+            showToast("触发补跑失败：\(error.localizedDescription)", duration: 5.0)
         }
     }
 
     func generatePeriodic(type: String) async {
         guard DemoV5.on || ServerLink.shared.active != nil else {
-            toast = "当前处于离线模式，回家连 Wi-Fi（或按需开启 Tailscale）后再生成"
+            showToast("当前处于离线模式，回家连 Wi-Fi（或按需开启 Tailscale）后再生成")
             return
         }
         let label = type == "weekly" ? "周" : type == "monthly" ? "月" : type == "yearly" ? "年" : "周期"
         do {
             _ = try await MoloAPI.post("/v1/molo/periodic/generate", json: ["period_type": type, "date": selectedDate], as: MoloSimpleResp.self)
             if DemoV5.on {
-                toast = "演示模式：已即时生成示例\(label)复盘"
+                showToast("演示模式：已即时生成示例\(label)复盘")
                 await loadPeriodic(type: type)
             } else {
-                toast = "已开始生成\(label)复盘，完成后自动同步 iCloud"
+                showToast("已开始生成\(label)复盘，完成后自动同步 iCloud")
                 await refreshJobs(periodicType: type)
             }
         } catch {
-            toast = "生成失败：\(error.localizedDescription)"
+            showToast("生成失败：\(error.localizedDescription)", duration: 5.0)
         }
     }
 
     func generateCustomPeriodic(start: String, end: String, topic: String) async {
         guard DemoV5.on || ServerLink.shared.active != nil else {
-            toast = "当前处于离线模式，回家连 Wi-Fi（或按需开启 Tailscale）后再生成"
+            showToast("当前处于离线模式，回家连 Wi-Fi（或按需开启 Tailscale）后再生成")
             return
         }
         let cleanTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -321,28 +351,28 @@ final class MoloReviewsVM: ObservableObject {
                 "focus_topic": cleanTopic,
             ], as: MoloSimpleResp.self)
             if DemoV5.on {
-                toast = "演示模式：已生成 \(start) ~ \(end) 自定义专项复盘"
+                showToast("演示模式：已生成 \(start) ~ \(end) 自定义专项复盘")
                 await loadPeriodic(type: "custom")
             } else {
-                toast = "已开始生成 \(start) ~ \(end) 自定义专项复盘，完成后自动同步 iCloud"
+                showToast("已开始生成 \(start) ~ \(end) 自定义专项复盘，完成后自动同步 iCloud")
                 await refreshJobs(periodicType: "custom")
             }
         } catch {
-            toast = "生成失败：\(error.localizedDescription)"
+            showToast("生成失败：\(error.localizedDescription)", duration: 5.0)
         }
     }
 
     func deletePeriodic(_ item: MoloPeriodicItem) async {
         guard DemoV5.on || ServerLink.shared.active != nil else {
-            toast = "当前处于离线模式，回家连 Wi-Fi 后再删除"
+            showToast("当前处于离线模式，回家连 Wi-Fi 后再删除")
             return
         }
         do {
             _ = try await MoloAPI.post("/v1/molo/periodic/delete", json: ["period_key": item.period_key], as: MoloSimpleResp.self)
-            toast = "已删除该自定义复盘"
+            showToast("已删除该自定义复盘")
             await loadPeriodic(type: item.period_type)
         } catch {
-            toast = "删除失败：\(error.localizedDescription)"
+            showToast("删除失败：\(error.localizedDescription)", duration: 5.0)
         }
     }
 
@@ -360,7 +390,7 @@ final class MoloReviewsVM: ObservableObject {
                     message = try await phone.perform(td, remove: action == "revoke", chosenDue: chosenDue)
                 }
                 guard epoch == MoloReviewCache.epoch, !DemoV5.on else { return }
-                toast = message
+                showToast(message)
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             } catch is CancellationError { return }
             catch let pair as PhoneDuplicate {
@@ -387,18 +417,18 @@ final class MoloReviewsVM: ObservableObject {
                 "idempotency_key": ik,
             ], as: MoloSimpleResp.self, timeout: 30)
             idemCache.removeValue(forKey: ck)
-            toast = r.message ?? (action == "promote" ? "已加入 iCloud 提醒" : "已撤销提醒")
+            showToast(r.message ?? (action == "promote" ? "已加入 iCloud 提醒" : "已撤销提醒"))
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             await loadDetail(for: selectedDate)
         } catch {
-            toast = "操作失败：\(error.localizedDescription)"
+            showToast("操作失败：\(error.localizedDescription)", duration: 5.0)
         }
     }
 
     func playbookAction(_ card: MoloPlaybookCard, action: String, edits: [String: Any]? = nil) async {
         guard DemoV5.on || ServerLink.shared.active != nil else {
             isOffline = true
-            toast = nil
+            clearToast()
             return
         }
         let (ck, ik) = idemKey("pb", card.card_id, action, card.version)
@@ -412,10 +442,10 @@ final class MoloReviewsVM: ObservableObject {
         do {
             _ = try await MoloAPI.post("/v1/molo/playbooks/action", json: body, as: MoloSimpleResp.self, timeout: 25)
             idemCache.removeValue(forKey: ck)
-            toast = action == "approve" ? "已认可入库并同步 iCloud" : action == "edit" ? "已保存修改" : "已从经验库删除"
+            showToast(action == "approve" ? "已认可入库并同步 iCloud" : action == "edit" ? "已保存修改" : "已从经验库删除")
             await loadOverview(selectDate: selectedDate)
         } catch {
-            toast = "操作失败：\(error.localizedDescription)"
+            showToast("操作失败：\(error.localizedDescription)", duration: 5.0)
         }
     }
 
@@ -434,9 +464,9 @@ final class MoloReviewsVM: ObservableObject {
         if let d = dateStr, !d.isEmpty { body["date"] = d }
         do {
             let r = try await MoloAPI.post("/v1/molo/playbooks/create", json: body, as: MoloSimpleResp.self, timeout: 25)
-            toast = (r.mirror_synced == false)
+            showToast((r.mirror_synced == false)
                 ? "✅ 已存入本地经验库（受人工保护；iCloud 镜像稍后自动重试同步）"
-                : "✅ 已存入经验库并同步 iCloud（受人工保护）"
+                : "✅ 已存入经验库并同步 iCloud（受人工保护）")
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             await loadOverview(selectDate: selectedDate)
             return nil
@@ -448,26 +478,26 @@ final class MoloReviewsVM: ObservableObject {
     func distillPlaybook(category: String) async {
         guard DemoV5.on || ServerLink.shared.active != nil else {
             isOffline = true
-            toast = nil
+            clearToast()
             return
         }
         let catZh = category == "work" ? "工作经验" : (category == "social" ? "社交秘诀" : "亲密关系")
         do {
             _ = try await MoloAPI.post("/v1/molo/playbooks/distill", json: ["category": category], as: MoloSimpleResp.self, timeout: 25)
-            toast = DemoV5.on ? "演示模式：已精炼合并\(catZh)" : "已启动后台「AI 精炼合并\(catZh)」，完成后将自动刷新"
+            showToast(DemoV5.on ? "演示模式：已精炼合并\(catZh)" : "已启动后台「AI 精炼合并\(catZh)」，完成后将自动刷新")
             if DemoV5.on {
                 await loadOverview(selectDate: selectedDate)
             } else {
                 await refreshJobs()
             }
         } catch {
-            toast = "精炼启动失败：\(error.localizedDescription)"
+            showToast("精炼启动失败：\(error.localizedDescription)", duration: 5.0)
         }
     }
 
     func deleteMark(_ mark: MoloContextMark) async {
         let synced = await MoloMarkQueue.shared.deleteMark(mark)
-        toast = synced ? "已删除场景标记" : "已在本地移除，回家连 Wi-Fi 后自动同步删除"
+        showToast(synced ? "已删除场景标记" : "已在本地移除，回家连 Wi-Fi 后自动同步删除")
         await loadDetail(for: selectedDate)
     }
 
@@ -491,9 +521,9 @@ final class MoloReviewsVM: ObservableObject {
             }
             jobs = list
             if let doneJob = newlyDone.first {
-                toast = "✅ \(doneJob.label) 已完成，页面已自动刷新"
+                showToast("✅ \(doneJob.label) 已完成，页面已自动刷新")
             } else if let failJob = newlyFailed.first {
-                toast = "⚠️ \(failJob.label) 未完成：\(failJob.error ?? "受门禁或配额限制")"
+                showToast("⚠️ \(failJob.label) 未完成：\(failJob.error ?? "受门禁或配额限制")", duration: 5.0)
             }
             if (hadRunning && runningJobs.isEmpty) || !newlyDone.isEmpty {
                 await loadOverview(selectDate: selectedDate)
@@ -505,6 +535,7 @@ final class MoloReviewsVM: ObservableObject {
 
 struct MoloReviewsView: View {
     @EnvironmentObject var app: AppModel
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vm = MoloReviewsVM()
     @ObservedObject private var phone = PhoneReminders.shared
     @ObservedObject private var markQ = MoloMarkQueue.shared
@@ -625,6 +656,14 @@ struct MoloReviewsView: View {
                 if topTab == 1 { await vm.loadPeriodic(type: periodicType) }
             }
         }
+        .onChange(of: topTab) { _, _ in vm.clearToast() }
+        .onChange(of: dailyType) { _, _ in vm.clearToast() }
+        .onChange(of: periodicType) { _, _ in vm.clearToast() }
+        .onChange(of: app.tab) { _, _ in vm.clearToast() }
+        .onChange(of: vm.selectedDate) { _, _ in vm.clearToast() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { vm.clearExpiredToast() }
+        }
         .task {
             while !Task.isCancelled {
                 if !vm.runningJobs.isEmpty { await vm.refreshJobs(periodicType: periodicType) }
@@ -724,9 +763,20 @@ struct MoloReviewsView: View {
                 .background(V5.redSoft, in: RoundedRectangle(cornerRadius: 12))
         }
         if let t = vm.toast {
-            Text(t).font(.system(size: 12.5, weight: .medium)).foregroundStyle(V5.accent)
+            Button {
+                withAnimation(.easeOut(duration: 0.18)) { vm.clearToast() }
+            } label: {
+                HStack(spacing: 8) {
+                    Text(t).font(.system(size: 12.5, weight: .medium)).foregroundStyle(V5.accent)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    Image(systemName: "xmark").font(.system(size: 10.5, weight: .bold)).foregroundStyle(V5.accent.opacity(0.65))
+                }
                 .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 .background(V5.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(t)，点击关闭")
         }
     }
 
